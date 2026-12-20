@@ -638,6 +638,7 @@ public:
     // directly on one thread). Each step does no waiting.
     // TX: send every complete captured block. Returns blocks sent.
     unsigned txStep() {
+        if (!open_) return 0;  // closed: no AOO objects
         syncTx();
         tx_.drain([&](char* x, int l, const sockaddr_in& from) {
             for (unsigned i = 0; i < cfg_.peers; ++i) {
@@ -692,6 +693,7 @@ public:
     // RX: run tick k if due. Returns 0 if a tick ran, else the engine-clock
     // time (us) of the next tick (1: no device time yet).
     U rxStep() {
+        if (!open_) return 1;  // closed: no AOO objects
         syncRx();
         rx_.drain([&](char* x, int l, const sockaddr_in& from) {
             for (unsigned i = 0; i < cfg_.peers; ++i) {
