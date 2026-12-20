@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+cmake_minimum_required(VERSION 3.22)
+project(JamRoomAudioEngine VERSION 0.1.0 LANGUAGES C CXX)
+
+# Standalone build of the P2 (direct AOO) audio engine: shared Audio Core,
+# device layer, P2 engine, deterministic tests and real-time tools.
+# Linux and Windows (MSVC x64). No audio device is opened by any test.
+
+option(JAE_BUILD_TOOLS "Build the real-time tools (p2dev; p2win on Windows)" ON)
+option(JAE_WINDOWS_DEVICE "Build the JUCE WASAPI adapter targets (Windows only)" ${WIN32})
+option(JAE_ASIO "JUCE ASIO in the Windows adapter (needs a local official ASIO SDK; not in CI)" OFF)
+set(JAE_ASIO_SDK "" CACHE PATH "Official Steinberg ASIO SDK root (local copy, never committed)")
+set(JAE_SANITIZE "" CACHE STRING "GCC/Clang sanitizers, e.g. address,undefined or thread")
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # Same optimisation as the original research build (-O2 -DNDEBUG).
+    set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
+    set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
+    if(JAE_SANITIZE)
+        add_compile_options(-fsanitize=${JAE_SANITIZE} -fno-omit-frame-pointer -g)
+        add_link_options(-fsanitize=${JAE_SANITIZE})
+    endif()
+elseif(JAE_SANITIZE)
+    message(FATAL_ERROR "JAE_SANITIZE needs GCC or Clang")
+endif()
+if(MSVC)
+    # Static runtime for every target (core, AOO, JUCE tools alike): one runtime per link.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_compile_options(/utf-8 /permissive-)
+endif()
+if(WIN32)
+    add_compile_definitions(NOMINMAX _CRT_SECURE_NO_WARNINGS)
+endif()
+if(JAE_ASIO AND NOT JAE_WINDOWS_DEVICE)
+    message(FATAL_ERROR "JAE_ASIO needs JAE_WINDOWS_DEVICE")
+endif()
+if(JAE_WINDOWS_DEVICE AND NOT (WIN32 AND MSVC))
+    message(FATAL_ERROR "JAE_WINDOWS_DEVICE needs Windows with MSVC")
+endif()
+
+find_package(Threads REQUIRED)
+include(cmake/SonoBus.cmake)
+
+# ------------------------------------------------------------ Audio Core
+add_library(jamroom_audio_core STATIC
+    src/core/audio_core.cpp src/core/engine_control.cpp src/core/control_client.cpp src/core/v1_compat.cpp)
+target_include_directories(jamroom_audio_core PUBLIC include)
+
+# ------------------------------------------- AOO (pinned, unmodified, PCM only)
+add_library(jae_aoo STATIC
+    ${JAE_AOO_DIR}/lib/src/codec_pcm.cpp ${JAE_AOO_DIR}/lib/src/common.cpp
+    ${JAE_AOO_DIR}/lib/src/net_utils.cpp ${JAE_AOO_DIR}/lib/src/sync.cpp
+    ${JAE_AOO_DIR}/lib/src/time.cpp ${JAE_AOO_DIR}/lib/src/source.cpp
+    ${JAE_AOO_DIR}/lib/src/sink.cpp
+    ${JAE_AOO_DIR}/deps/oscpack/osc/OscOutboundPacketStream.cpp
+    ${JAE_AOO_DIR}/deps/oscpack/osc/OscReceivedElements.cpp
+    ${JAE_AOO_DIR}/deps/oscpack/osc/OscTypes.cpp)
+target_compile_definitions(jae_aoo PUBLIC AOO_STATIC AOO_TIMEFILTER_CHECK=0 USE_CODEC_OPUS=0)
+target_include_directories(jae_aoo SYSTEM PUBLIC
+    ${JAE_AOO_DIR}/lib/src ${JAE_AOO_DIR}/lib ${JAE_AOO_DIR}/deps ${JAE_AOO_DIR}/deps/oscpack)
+target_link_libraries(jae_aoo PUBLIC Threads::Threads)
+if(WIN32)
+    target_link_libraries(jae_aoo PUBLIC ws2_32)
+endif()
+
+# ------------------------------------------- device layer + P2 engine (headers)
+add_library(jae_device INTERFACE)
+target_include_directories(jae_device INTERFACE platform/windows platform/windows/device)
+target_link_libraries(jae_device INTERFACE jamroom_audio_core Threads::Threads)
+
+add_library(jae_engine INTERFACE)
+target_include_directories(jae_engine INTERFACE src/engine platform/windows tools)
+target_link_libraries(jae_engine INTERFACE jae_device jae_aoo)
+
+set(jae_warnings $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wshadow>)
+
+if(PROJECT_IS_TOP_LEVEL)
+    include(CTest)  # tests only when built on its own, not as a subproject
+endif()
+if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
+    # Audio Core regression (unchanged suites and scenarios).
+    foreach(suite control_state control_client v1_compat core_pcm)
+        add_executable(${suite} tests/core/${suite}.cpp)
+        target_link_libraries(${suite} PRIVATE jamroom_audio_core Threads::Threads)
+    endforeach()
+    foreach(s timing capacity generations races loss handoff allocation)
+        add_test(NAME control_${s} COMMAND control_state ${s})
+    endforeach()
+    add_test(NAME control_client_lifecycle COMMAND control_client)
+    add_test(NAME control_v1_wire_contract COMMAND v1_compat)
+    foreach(s mono_golden stop isolated_tones formats aliases missing_pcm bounds no_allocation)
+        add_test(NAME core_${s} COMMAND core_pcm ${s})
+    endforeach()
+
+    # Device layer regression (virtual device, DeviceSession gates, timeline).
+    add_executable(device_virtual tests/device/virtual_test.cpp)
+    add_executable(device_session tests/device/session_test.cpp)
+    add_executable(device_timeline tests/device/timeline_test.cpp)
+    foreach(t device_virtual device_session device_timeline)
+        target_include_directories(${t} PRIVATE tests/support)
+        target_link_libraries(${t} PRIVATE jae_device)
+    endforeach()
+    foreach(s 128 256 variable timeline lifecycle timing safety)
+        add_test(NAME virtual_${s} COMMAND device_virtual ${s})
+    endforeach()
+    foreach(s selection negotiation locked faults handoff final_gate 128 256 status)
+        add_test(NAME session_${s} COMMAND device_session ${s})
+    endforeach()
+    # PcmFeed (test-only helper) exercises the session's source gates.
+    foreach(s frames variable underrun stale restart gates silence stall threads generation overflow reuse config claim)
+        add_test(NAME session_feed_${s} COMMAND device_session feed_${s})
+    endforeach()
+    foreach(s rate burst generation threads session boundary restart_floor step)
+        add_test(NAME timeline_${s} COMMAND device_timeline ${s})
+    endforeach()
+
+    # P2 engine: deterministic virtual-time suite (37 checks, real AOO over loopback UDP).
+    add_executable(vdev tests/engine/vdev.cpp)
+    target_link_libraries(vdev PRIVATE jae_engine)
+    target_compile_options(vdev PRIVATE ${jae_warnings})
+    add_test(NAME engine_vdev COMMAND vdev)
+    set_tests_properties(engine_vdev PROPERTIES TIMEOUT 600 LABELS engine)
+endif()
+
+if(JAE_BUILD_TOOLS)
+    add_executable(p2dev tools/p2dev.cpp)
+    target_link_libraries(p2dev PRIVATE jae_engine)
+    target_compile_options(p2dev PRIVATE ${jae_warnings})
+    if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
+        # Real-time loopback: two threaded virtual devices, real AOO over loopback
+        # UDP, synthetic PCM, explicit Recover, 18 s. Wall-clock: label realtime.
+        add_test(NAME engine_loopback_realtime COMMAND p2dev --allow-loopback-and-recover 18)
+        set_tests_properties(engine_loopback_realtime PROPERTIES TIMEOUT 120 LABELS realtime)
+    endif()
+endif()
+
+# ------------------------------------------------------- Windows device adapter
+if(JAE_WINDOWS_DEVICE)
+    include(cmake/VerifyManifest.cmake)
+    set(jae_juce_allow)
+    if(JAE_ASIO)
+        # tools/asio/asio_compat.py retypes 10 declarations in this one file for
+        # the official SDK headers; its result (LF-normalised) is also accepted.
+        set(jae_juce_allow ALLOW deps/juce/modules/juce_audio_devices/native/juce_ASIO_windows.cpp
+            f39b8e9a53ee45bd7e92ebf4c2fe4e1d623c79ae34f27682a42126528e522fdf)
+    endif()
+    jae_verify_manifest("${JAE_SONOBUS_DIR}" "${PROJECT_SOURCE_DIR}/third_party/manifests/juce.sha256" ${jae_juce_allow})
+    if(JAE_ASIO AND (NOT EXISTS "${JAE_ASIO_SDK}/common/iasiodrv.h" OR NOT EXISTS "${JAE_ASIO_SDK}/common/asiosys.h"))
+        message(FATAL_ERROR "JAE_ASIO_SDK must be the official SDK root with common/ headers")
+    endif()
+    add_subdirectory("${JAE_JUCE_DIR}" juce EXCLUDE_FROM_ALL)
+    set(jae_juce_defs JUCE_WASAPI=1 JUCE_DIRECTSOUND=0 JUCE_ASIO=$<BOOL:${JAE_ASIO}> JUCE_ALSA=0 JUCE_JACK=0
+        JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+
+    juce_add_console_app(device_juce PRODUCT_NAME "JamRoom AudioEngine JUCE adapter test")
+    target_sources(device_juce PRIVATE tests/device/juce_test.cpp)
+    target_compile_definitions(device_juce PRIVATE ${jae_juce_defs})
+    target_link_libraries(device_juce PRIVATE jae_device juce::juce_audio_devices)
+    if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
+        add_test(NAME juce_glue COMMAND device_juce glue)
+        add_test(NAME juce_wasapi_list COMMAND device_juce wasapi_list)
+        add_test(NAME juce_asio COMMAND device_juce asio)
+        set_tests_properties(juce_glue juce_wasapi_list juce_asio PROPERTIES LABELS windows-juce)
+    endif()
+
+    if(JAE_BUILD_TOOLS)
+        juce_add_console_app(p2win PRODUCT_NAME "JamRoom AudioEngine P2")
+        target_sources(p2win PRIVATE tools/p2win/p2win.cpp)
+        target_compile_definitions(p2win PRIVATE ${jae_juce_defs})
+        target_link_libraries(p2win PRIVATE jae_engine juce::juce_audio_devices winmm avrt)
+    endif()
+    if(JAE_ASIO)
+        foreach(t device_juce p2win)
+            if(TARGET ${t})
+                target_include_directories(${t} PRIVATE "${JAE_ASIO_SDK}/common")
+            endif()
+        endforeach()
+    endif()
+endif()

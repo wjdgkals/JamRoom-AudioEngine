@@ -1,0 +1,44 @@
+# Third-party notices
+
+This repository contains no third-party source code. The build downloads the
+components below from the SonoBus repository at commit
+`35f1062dab196b9838a4bb529c4bf6592b7f5987` (https://github.com/sonosaurus/sonobus)
+and verifies each compiled file against `third_party/manifests/`. No SonoBus
+application or plugin source is compiled. None of these components is modified
+by the default build.
+
+Full license texts are in `third_party/licenses/`. Anyone distributing a binary
+built from this repository must include this file and those texts.
+
+## AOO (Audio over OSC) — all builds
+
+- Source: SonoBus `deps/aoo` at the commit above (bundled AOO revision as shipped by SonoBus).
+- Compiled: `lib/src/{codec_pcm,common,net_utils,sync,time,source,sink}.cpp` and their headers. PCM codec only (`USE_CODEC_OPUS=0`); the Opus codec, client and server are not compiled.
+- Copyright (c) 2010-Now Winfried Ritsch, Christof Ressi and others.
+- License: "Standard Improved BSD License" (3-clause). Text: `third_party/licenses/AOO-LICENSE.txt`.
+
+## oscpack — all builds
+
+- Source: SonoBus `deps/aoo/deps/oscpack`.
+- Compiled: `osc/OscOutboundPacketStream.cpp`, `osc/OscReceivedElements.cpp`, `osc/OscTypes.cpp`.
+- Copyright (c) 2004-2013 Ross Bencina.
+- License: MIT-style (permission notice must be kept). Text: `third_party/licenses/oscpack-LICENSE.txt`.
+
+## JUCE 7.0.8 modules — Windows device targets only (`p2win`, `device_juce`)
+
+- Source: SonoBus `deps/juce` (JUCE 7.0.8 as bundled by SonoBus).
+- Linked modules: `juce_core`, `juce_events`, `juce_audio_basics`, `juce_audio_devices`.
+- Copyright (c) 2022 Raw Material Software Limited.
+- License of these four modules: ISC (stated in each module header). Text: `third_party/licenses/JUCE-ISC-modules.txt`. JUCE's top-level notice (JUCE 7 EULA / GPLv3 for the other modules): `third_party/licenses/JUCE-LICENSE.md`.
+- The JUCE CMake build also compiles the host build tool `juceaide`, which uses further JUCE modules under the JUCE 7 EULA or GPLv3. `juceaide` runs only during the build and is not part of any output.
+
+## zlib 1.2.3 (inside JUCE `juce_core`) — Windows device targets only
+
+- Copyright (C) 1995-2005 Jean-loup Gailly and Mark Adler.
+- License: zlib license. Text: `third_party/licenses/zlib-1.2.3-JUCE.txt`.
+
+## Not included
+
+- **Steinberg ASIO SDK.** Not downloaded, not compiled and not used in CI. An optional local ASIO build needs the user's own copy of the official SDK (Steinberg proprietary license or GPLv3). See `docs/LICENSING.md` before distributing any ASIO build.
+- **Opus, SonoBus application code, VST3 SDK, md5** (present in the SonoBus tree, not compiled).
+- **Windows system libraries** (`ws2_32`, `winmm`, `avrt`): operating-system components, not redistributed.

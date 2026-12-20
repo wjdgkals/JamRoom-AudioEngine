@@ -1,0 +1,40 @@
+# 라이선스
+
+> 상태: 저장소 소유자가 GPL-3.0-or-later를 승인했다(2026-12-20). 이 문서는 법률 자문이 아니다.
+
+## 1. 이 저장소의 코드
+
+- 모든 자체 소스 파일에는 `SPDX-License-Identifier: GPL-3.0-or-later`가 있다. 분리 전 원본 파일의 선언을 그대로 유지했으며, 새로 만든 파일(CMake, 스크립트, 워크플로)에도 같은 선언을 붙였다.
+- `LICENSE`는 GNU GPL 3.0 원문이다(FSF 배포본, SHA-256 `3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986`).
+- 저장소 전체에 **GPL-3.0-or-later**를 적용한다. 근거는 다음과 같다.
+  1. 원본의 기존 선언과 같다(재라이선스 불필요).
+  2. 모든 의존성(AOO BSD-3, oscpack MIT, JUCE 모듈 ISC, zlib)이 GPLv3와 호환된다.
+  3. 선택적 ASIO 빌드가 Steinberg ASIO SDK의 GPLv3 옵션을 쓸 수 있다.
+- 저작권: `Copyright (C) 2026 wjdgkals`(소유자의 GitHub 별칭). 권리 확인: 분리 원본의 이력에는 저장소 소유자와 AI 공동 작성 표기만 있고, 자체 파일에 외부 저작권 머리말이나 복사된 외부 코드는 없다. 파일별 저작권 줄은 두지 않고 `README.md`의 표기가 저장소 전체에 적용된다.
+
+## 2. 의존성(실제 컴파일 대상, 고정판)
+
+| 구성 | 버전·출처 | 라이선스 | 들어가는 산출물 | 수정 |
+|---|---|---|---|---|
+| AOO | SonoBus `35f1062` `deps/aoo` | BSD 3조항("Standard Improved BSD") | 모든 실행 파일 | 없음 |
+| oscpack | SonoBus `35f1062` `deps/aoo/deps/oscpack` | MIT 계열 | 모든 실행 파일 | 없음 |
+| JUCE 7.0.8: core, events, audio_basics, audio_devices | SonoBus `35f1062` `deps/juce` | ISC | Windows `p2win`, `device_juce` | 기본 없음. ASIO 로컬 빌드에서만 `juce_ASIO_windows.cpp` 선언 10곳 형식 변경(`tools/asio/asio_compat.py`) |
+| zlib 1.2.3 | JUCE `juce_core` 내장 | zlib | Windows JUCE 대상 | 없음 |
+| JUCE `juceaide`(빌드 도구) | 같은 트리 | JUCE 7 EULA 또는 GPLv3 | 산출물에 포함되지 않음 | 없음 |
+| Steinberg ASIO SDK | 포함하지 않음 | Steinberg 독점 또는 GPLv3 | 로컬 ASIO 빌드에만 | — |
+
+파일별 예외: AOO의 `net_utils.cpp`, `net_utils.hpp`, `SLIP.hpp`에는 개별 저작권 머리말이 없다. AOO `LICENSE`의 "all files associated with the software" 조항이 적용된다. 그 밖에 개별 예외를 선언한 컴파일 대상 파일은 없다(확인 범위: AOO `lib`, oscpack `osc`).
+
+## 3. 바이너리 배포 조건
+
+현재는 **바이너리를 공개 배포하지 않는다.** CI는 실행 파일을 Artifact로 올리지 않는다. 배포하려면 다음을 갖춘다.
+
+1. GPL-3.0-or-later로 확정하면: 실행 파일과 함께 `LICENSE`, `THIRD_PARTY_NOTICES.md`, `third_party/licenses/`를 제공한다. 대응 소스(이 저장소의 해당 커밋 + 고정 SonoBus 커밋의 사용 파일 + 빌드 스크립트)를 같은 곳에서 제공하거나 서면 제공을 약속한다(GPLv3 §6). 외부 소스는 정확한 커밋 주소와 체크섬 목록으로 안내하되, 계속 이용할 수 있게 유지할 책임은 배포자에게 있다.
+2. **ASIO 빌드:** GPLv3 옵션을 쓰면 ASIO SDK 자체가 대응 소스에 포함된다. SDK를 재배포하지 않는 방침에서는 ASIO 빌드를 배포하지 않는다. Steinberg 독점 계약을 쓰면 GPL 산출물과의 결합 조건을 따로 검토해야 한다.
+3. JUCE 대상: JUCE 7 EULA 머리말이 있으나, 링크하는 4개 모듈은 ISC다. 다른 JUCE 모듈을 추가하면 이 판단이 바뀐다(EULA 또는 GPLv3).
+
+## 4. ASIO 연동 소스 유지 검토
+
+- 이 저장소의 ASIO 관련 코드는 `JuceWasapi.hpp`의 `makeAsio()`(JUCE 공개 API 호출 1줄)와 `tools/asio/asio_compat.py`(사용자 로컬 사본의 JUCE 파일을 고치는 스크립트)뿐이다. SDK 코드나 헤더는 없다.
+- 둘 다 GPL-3.0-or-later 자체 코드이므로 공개 저장소에 둘 수 있다고 판단한다. `asio_compat.py`는 SDK 원본 ZIP의 해시를 확인할 뿐 SDK 내용을 담지 않는다.
+- CI는 `JAE_ASIO=OFF`로만 빌드한다. 공식 SDK를 자동으로 받지 않는다.

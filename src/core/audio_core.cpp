@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "jamroom/audio_core.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace jamroom::audio {
+namespace {
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
+              "The audio safety revision must be lock-free on this target");
+
+bool sameContext(Context a, Context b) noexcept {
+    return a.engine == b.engine && a.session == b.session && a.format == b.format;
+}
+
+bool inRange(float value, float minimum, float maximum) noexcept {
+    return value >= minimum && value <= maximum;
+}
+
+struct AddressRange {
+    std::uintptr_t begin{}, end{};
+};
+
+bool makeRange(const void* pointer, std::size_t count, std::size_t stride,
+               AddressRange& result) noexcept {
+    result = {};
+    if (count == 0) return true;
+    if (!pointer) return false;
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    if (count > (std::numeric_limits<std::uintptr_t>::max() - begin) / stride) return false;
+    result = {begin, begin + static_cast<std::uintptr_t>(count) * stride};
+    return true;
+}
+
+bool overlaps(AddressRange a, AddressRange b) noexcept {
+    return a.begin < a.end && b.begin < b.end && a.begin < b.end && b.begin < a.end;
+}
+
+// Validate the entire view before any write, including spans from stale or incomplete sources.
+bool safeOutput(StereoOutputView out, SourceBlockView sources,
+                const AudioCore& core, const Workspace* workspace) noexcept {
+    if (out.frames == 0 || out.frames > maxFrames || sources.count > maxSources) return false;
+    AddressRange left, right, descriptors, state, scratch;
+    if (!makeRange(out.left, out.frames, sizeof(float), left)
+        || !makeRange(out.right, out.frames, sizeof(float), right)
+        || !makeRange(sources.data, sources.count, sizeof(SourceBlock), descriptors)
+        || !makeRange(&core, 1, sizeof(AudioCore), state)
+        || !makeRange(workspace, workspace ? 1u : 0u, sizeof(Workspace), scratch)) return false;
+
+    const auto touchesOutput = [&](AddressRange region) noexcept {
+        return overlaps(left, region) || overlaps(right, region);
+    };
+    if (overlaps(left, right) || touchesOutput(descriptors)
+        || touchesOutput(state) || touchesOutput(scratch)
+        || overlaps(descriptors, scratch) || overlaps(descriptors, state)) return false;
+    for (std::size_t i = 0; i < sources.count; ++i) {
+        const auto& input = sources.data[i];
+        if (!input.mono) continue; // An absent plane is a missing source.
+        AddressRange samples;
+        if (!makeRange(input.mono, input.frames, sizeof(float), samples)
+            || touchesOutput(samples) || overlaps(samples, scratch) || overlaps(samples, state)) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool AudioCore::prepare(Format actual, Limits limits, Workspace& workspace, Context generation) noexcept {
+    shutdown();
+    if (actual.sampleRate < 8000 || actual.sampleRate > 192000
+        || limits.sources == 0 || limits.sources > maxSources || limits.frames == 0 || limits.frames > maxFrames
+        || generation.engine == 0 || generation.session == 0 || generation.format == 0
+        || sameContext(context_, generation)) return false;
+    context_ = generation;
+    limits_ = limits;
+    workspace_ = &workspace;
+    return true;
+}
+
+void AudioCore::shutdown() noexcept {
+    stopOutput();
+    openRevision_ = 0;
+    workspace_ = nullptr;
+    slots_.fill({});
+    hasBlock_ = false;
+}
+
+SourceHandle AudioCore::registerMono(float centerPanLaw) noexcept {
+    if (!workspace_ || !inRange(centerPanLaw, 0.0f, 1.0f)
+        || lastIncarnation_ == std::numeric_limits<std::uint64_t>::max()) return {};
+    for (std::size_t i = 0; i < limits_.sources; ++i) {
+        if (slots_[i].incarnation == 0) {
+            slots_[i] = {++lastIncarnation_, {}, centerPanLaw, 0.0f, 0.0f};
+            return {i, lastIncarnation_};
+        }
+    }
+    return {};
+}
+
+AudioCore::Slot* AudioCore::slotFor(SourceHandle source) noexcept {
+    if (!workspace_ || source.slot >= limits_.sources || source.incarnation == 0) return nullptr;
+    auto& slot = slots_[source.slot];
+    return slot.incarnation == source.incarnation ? &slot : nullptr;
+}
+
+bool AudioCore::removeSource(SourceHandle source) noexcept {
+    if (auto* slot = slotFor(source)) {
+        *slot = {};
+        // A replacement sole source must wait for a fresh, explicit recovery.
+        for (std::size_t i = 0; i < limits_.sources; ++i)
+            if (slots_[i].incarnation) return true;
+        stopOutput();
+        openRevision_ = 0;
+        return true;
+    }
+    return false;
+}
+
+bool AudioCore::setMix(SourceHandle source, Mix target) noexcept {
+    auto* slot = slotFor(source);
+    if (!slot || !inRange(target.gain, 0.0f, 1.0f) || !inRange(target.pan, -1.0f, 1.0f)) return false;
+    slot->target = target;
+    return true;
+}
+
+void AudioCore::stopOutput() noexcept {
+    stopRevision_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+std::uint64_t AudioCore::safetyRevision() const noexcept {
+    return stopRevision_.load(std::memory_order_acquire);
+}
+
+void AudioCore::resetRamps() noexcept {
+    for (auto& slot : slots_) slot.previousLeft = slot.previousRight = 0.0f;
+}
+
+BlockReport AudioCore::process(BlockStamp stamp, SourceBlockView sources,
+                               StereoOutputView out, OutputControl control) noexcept {
+    return processWithHooks(stamp, sources, out, control, {});
+}
+
+BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView sources,
+                                        StereoOutputView out, OutputControl control,
+                                        BlockHooks hooks) noexcept {
+    BlockReport report;
+    report.stamp = stamp;
+    const auto initialRevision = safetyRevision();
+    report.safetyRevision = initialRevision;
+
+    const auto fail = [&](BlockStatus reason) noexcept {
+        stopOutput();
+        openRevision_ = 0;
+        resetRamps();
+        report.status = reason;
+        report.safetyRevision = safetyRevision();
+    };
+
+    if (!safeOutput(out, sources, *this, workspace_)) {
+        fail(BlockStatus::invalidView);
+        return report;
+    }
+
+    // With a proven disjoint output we can commit silence for all subsequent failures.
+    const auto silence = [&]() noexcept {
+        std::fill_n(out.left, out.frames, 0.0f);
+        std::fill_n(out.right, out.frames, 0.0f);
+    };
+    silence();
+    report.outputWritten = true;
+
+    if (!workspace_) {
+        report.status = BlockStatus::unprepared;
+        return report;
+    }
+    if (!sameContext(stamp.context, context_)) {
+        fail(BlockStatus::staleContext);
+        return report;
+    }
+    if (stamp.frames != out.frames || stamp.frames > limits_.frames || stamp.number == 0
+        || stamp.firstFrame > std::numeric_limits<std::uint64_t>::max() - stamp.frames) {
+        fail(BlockStatus::invalidBlock);
+        return report;
+    }
+    if (hasBlock_ && (stamp.number <= lastBlock_ || stamp.firstFrame < nextFrame_)) {
+        fail(BlockStatus::timelineDiscontinuity);
+        return report;
+    }
+    const bool gap = hasBlock_ && (stamp.number - lastBlock_ != 1 || stamp.firstFrame != nextFrame_);
+    lastBlock_ = stamp.number;
+    nextFrame_ = stamp.firstFrame + stamp.frames;
+    hasBlock_ = true;
+    if (gap) {
+        // Consume the forward jump as silence. Future contiguous blocks can explicitly recover.
+        fail(BlockStatus::timelineDiscontinuity);
+        return report;
+    }
+
+    std::array<const SourceBlock*, maxSources> bySlot{};
+    for (std::size_t i = 0; i < sources.count; ++i) {
+        const auto& source = sources.data[i];
+        if (!slotFor(source.source)) {
+            ++report.staleSources;
+            continue;
+        }
+        if (bySlot[source.source.slot]) {
+            fail(BlockStatus::duplicateSource);
+            return report;
+        }
+        bySlot[source.source.slot] = &source;
+    }
+
+    if (hooks.begin) hooks.begin(hooks.data, control);
+
+    auto& left = workspace_->left_;
+    auto& right = workspace_->right_;
+    std::fill_n(left.begin(), stamp.frames, 0.0);
+    std::fill_n(right.begin(), stamp.frames, 0.0);
+    std::size_t ready = 0;
+    for (std::size_t i = 0; i < limits_.sources; ++i) {
+        auto& slot = slots_[i];
+        if (!slot.incarnation) continue;
+        auto& meter = report.meters[i];
+        meter.source = {i, slot.incarnation};
+        const auto* source = bySlot[i];
+        if (!source || !source->streamReady || !source->mono || source->frames != stamp.frames) {
+            slot.previousLeft = slot.previousRight = 0.0f;
+            ++report.missingSources;
+            continue;
+        }
+        double energy = 0.0;
+        const auto& mix = slot.target;
+        const float gain = mix.muted ? 0.0f : mix.gain;
+        const float law = slot.centerPanLaw + std::abs(mix.pan) * (1.0f - slot.centerPanLaw);
+        const float targetLeft = gain * law * (1.0f - std::max(0.0f, mix.pan));
+        const float targetRight = gain * law * (1.0f + std::min(0.0f, mix.pan));
+        const float frames = static_cast<float>(stamp.frames);
+        auto& tapLeft = workspace_->tapLeft_;
+        auto& tapRight = workspace_->tapRight_;
+        if (hooks.tap.read) {
+            std::fill_n(tapLeft.begin(), stamp.frames, 0.0f);
+            std::fill_n(tapRight.begin(), stamp.frames, 0.0f);
+        }
+        for (std::size_t sample = 0; sample < stamp.frames; ++sample) {
+            const float input = source->mono[sample];
+            if (!std::isfinite(input)) {
+                ++meter.nonFiniteSamples;
+                continue;
+            }
+            energy += double(input) * input;
+            meter.peak = std::max(meter.peak, std::abs(input));
+            const float ratio = static_cast<float>(sample + 1) / frames;
+            const float leftGain = std::clamp(slot.previousLeft + (targetLeft - slot.previousLeft) * ratio, 0.0f, 1.0f);
+            const float rightGain = std::clamp(slot.previousRight + (targetRight - slot.previousRight) * ratio, 0.0f, 1.0f);
+            const float l = input * leftGain;
+            const float r = input * rightGain;
+            if (hooks.tap.read) {
+                tapLeft[sample] = l;
+                tapRight[sample] = r;
+            }
+            left[sample] += l;
+            right[sample] += r;
+            meter.postPeak = std::max({meter.postPeak, std::abs(l), std::abs(r)});
+        }
+        if (hooks.tap.read)
+            hooks.tap.read(hooks.tap.data, meter.source, tapLeft.data(), tapRight.data(), stamp.frames);
+        meter.rms = static_cast<float>(std::sqrt(energy / stamp.frames));
+        if (meter.nonFiniteSamples == stamp.frames) {
+            slot.previousLeft = slot.previousRight = 0.0f;
+            ++report.missingSources;
+            continue;
+        }
+        meter.ready = true;
+        ++ready;
+        slot.previousLeft = targetLeft;
+        slot.previousRight = targetRight;
+    }
+
+    if (!control.permitted || ready == 0) {
+        fail(control.permitted ? BlockStatus::noReadySources : BlockStatus::notPermitted);
+        return report;
+    }
+
+    const auto revision = safetyRevision();
+    const bool alreadyOpen = openRevision_ == revision && revision != 0;
+    const bool explicitRecovery = control.recoverRevision != 0;
+    const bool recovery = !alreadyOpen && revision == initialRevision && revision != 0
+                          && control.recoverRevision == revision;
+    if (!alreadyOpen && !recovery) {
+        openRevision_ = 0;
+        report.status = BlockStatus::locked;
+        report.safetyRevision = revision;
+        return report;
+    }
+
+    if (hooks.gate && !hooks.gate(hooks.data, explicitRecovery)) {
+        fail(BlockStatus::notPermitted);
+        return report;
+    }
+
+    const auto writeSample = [&](double value) noexcept {
+        if (std::abs(value) > outputCeiling) ++report.clampedSamples;
+        const auto result = static_cast<float>(std::clamp(value, -double(outputCeiling), double(outputCeiling)));
+        report.outputPeak = std::max(report.outputPeak, std::abs(result));
+        return result;
+    };
+    const auto applyRecovery = [](double value, float fade) noexcept {
+        // The legacy monitor applies its recovery envelope to the float mix.
+        // Narrow at this boundary while keeping the unbounded accumulation in double.
+        constexpr auto floatLimit = double(std::numeric_limits<float>::max());
+        const auto mixed = static_cast<float>(std::clamp(value, -floatLimit, floatLimit));
+        return mixed * fade;
+    };
+    for (std::size_t sample = 0; sample < stamp.frames; ++sample) {
+        if (recovery) {
+            const auto fade = static_cast<float>(sample + 1) / static_cast<float>(stamp.frames);
+            out.left[sample] = writeSample(applyRecovery(left[sample], fade));
+            out.right[sample] = writeSample(applyRecovery(right[sample], fade));
+        } else {
+            out.left[sample] = writeSample(left[sample]);
+            out.right[sample] = writeSample(right[sample]);
+        }
+    }
+
+    const bool permittedAtCommit = !hooks.gate || hooks.gate(hooks.data, explicitRecovery);
+    report.safetyRevision = safetyRevision();
+    if (!permittedAtCommit || report.safetyRevision != revision) {
+        silence();
+        openRevision_ = 0;
+        resetRamps();
+        report.outputPeak = 0.0f;
+        report.clampedSamples = 0;
+        report.status = BlockStatus::locked;
+        return report;
+    }
+    openRevision_ = revision;
+    report.status = BlockStatus::rendered;
+    return report;
+}
+
+} // namespace jamroom::audio

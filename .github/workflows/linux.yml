@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Linux build and device-free regression. Manual first; push to main later on.
+name: Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      sanitizers:
+        description: Also run ASan/UBSan and TSan (slower)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Configure (fetches the pinned SonoBus commit, verifies file checksums)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --parallel 4 2>&1 | tee build.log
+      - name: Audio Core, device layer and deterministic P2 tests
+        run: ctest --test-dir build -LE realtime --output-on-failure --timeout 600 2>&1 | tee ctest.log; exit ${PIPESTATUS[0]}
+      - name: Real-time AOO UDP loopback (synthetic PCM, virtual devices)
+        run: ctest --test-dir build -L realtime -V --timeout 120 2>&1 | tee loopback.log; exit ${PIPESTATUS[0]}
+      - name: Keep text logs only (no executables)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: linux-test-logs
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            build.log
+            ctest.log
+            loopback.log
+            build/Testing/Temporary/LastTest.log
+
+  sanitizers:
+    if: ${{ inputs.sanitizers }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitize: [ "address,undefined", "thread" ]
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJAE_SANITIZE=${{ matrix.sanitize }}
+      - run: cmake --build build --parallel 4
+      - name: Device-free tests under the sanitizer
+        run: ctest --test-dir build -LE realtime -V --timeout 1800 2>&1 | tee san.log; exit ${PIPESTATUS[0]}
+      - name: No sanitizer report in the output
+        run: "! grep -E 'runtime error|ERROR: AddressSanitizer|ERROR: LeakSanitizer|WARNING: ThreadSanitizer' san.log"

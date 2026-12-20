@@ -1,0 +1,30 @@
+# CI 운영 원칙
+
+| 항목 | 설정 |
+|---|---|
+| 실행기 | GitHub 표준 호스팅 실행기만 사용한다(`ubuntu-24.04`, `windows-2022`). 공개 저장소에서는 무료다 |
+| 트리거 | 처음에는 `workflow_dispatch`(수동)만 둔다. 안정되면 `push: main`을 추가한다. `pull_request_target`은 쓰지 않는다 |
+| 토큰 권한 | `permissions: contents: read`. 체크아웃 자격 증명은 남기지 않는다(`persist-credentials: false`) |
+| 비밀값 | 필요 없다. 어떤 비밀값도 참조하지 않는다 |
+| 외부 Action | 커밋 SHA로 고정한다: `actions/checkout` v4.2.2 `11bd71901bbe5b1630ceea73d27597364c9af683`, `actions/upload-artifact` v4.6.2 `ea165f8d65b6e75b540449e92b4886f43607fa02` |
+| 시간 제한 | Linux 30분(새니타이저 60분), Windows 60분. 시험마다 CTest 제한 시간도 있다 |
+| 동시 실행 | 같은 브랜치의 이전 실행은 취소한다 |
+| Artifact | 텍스트 로그만(빌드 로그, CTest 로그), 14일 보존. **실행 파일은 올리지 않는다** |
+| ASIO | CI에서 받거나 빌드하지 않는다(`JAE_ASIO=OFF`) |
+
+## 외부 기여자 승인 정책(저장소 설정)
+
+공개 전환 직후 저장소 설정에서 다음을 지정한다. 워크플로 파일로는 강제할 수 없다.
+
+- Settings → Actions → General → "Fork pull request workflows from outside collaborators": **Require approval for all outside collaborators**
+- "Workflow permissions": **Read repository contents and packages permissions**
+- "Allow GitHub Actions to create and approve pull requests": 끔
+
+## 실행 범위
+
+| 워크플로 | 장치 없이 실행 | 실행하지 않음 |
+|---|---|---|
+| Linux | 구성(체크섬), 빌드, 56개 결정적 시험, 실시간 루프백 1개, 선택적 ASan/UBSan·TSan | 실제 오디오 장치 |
+| Windows | MSVC x64 구성(AOO·JUCE 체크섬), 코어·AOO·P2·도구·WASAPI 어댑터·p2win 빌드, 56개 결정적 시험, JUCE 어댑터 시험 3개(이름 열거만), 실시간 루프백 1개 | WASAPI·ASIO 장치 열기, 물리 출력, ASIO 빌드 |
+
+실시간 루프백은 벽시계에 의존하므로 실행기 부하에 따라 간헐적으로 실패할 수 있다(`docs/TESTING.md` 4절). 실패하면 재실행으로 덮지 말고 로그를 보존한다.

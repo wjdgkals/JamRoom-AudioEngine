@@ -1,0 +1,49 @@
+# JamRoom-AudioEngine
+
+A low-latency audio engine for online jamming: a shared Audio Core (personal mix, output ceiling, explicit Recover/Stop), a device layer (`DeviceSession`, device timeline, input path), and the **P2 engine**, which sends and receives PCM directly with [AOO](https://git.iem.at/aoo/aoo) over UDP from separate TX/RX workers clocked by the audio device. It runs against a threaded virtual device, a deterministic virtual-time device and, on Windows, a JUCE WASAPI adapter.
+
+> Status: research engine. Linux build and tests pass; **the Windows MSVC build and all real-device tests are NOT TESTED yet.** License: GPL-3.0-or-later, see `LICENSE` and `docs/LICENSING.md`.
+
+## Build
+
+Requirements: CMake ≥ 3.22, a C++17 compiler (GCC/Clang on Linux, MSVC 2022 x64 on Windows), Git, network access on the first configure.
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release   # fetches SonoBus 35f1062 (AOO, JUCE) and verifies checksums
+cmake --build build --parallel
+ctest --test-dir build -LE realtime --output-on-failure
+```
+
+Windows: `cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_WINDOWS_DEVICE=ON`.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `JAE_BUILD_TOOLS` | ON | `p2dev` (real-time loopback runner); `p2win` on Windows |
+| `JAE_WINDOWS_DEVICE` | ON on Windows | JUCE WASAPI adapter targets (MSVC only) |
+| `JAE_ASIO` / `JAE_ASIO_SDK` | OFF | Local ASIO build with your own official SDK (never in CI, never committed) |
+| `JAE_SONOBUS_SOURCE` | empty | Use an existing checkout of the pinned SonoBus commit instead of fetching |
+| `JAE_SANITIZE` | empty | `address,undefined` or `thread` (GCC/Clang) |
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `include/jamroom/`, `src/core/` | Audio Core and EngineControl |
+| `src/engine/P2Engine.hpp` | P2 engine: loopback UDP port, FrameQueue, StreamClock, TX/RX workers |
+| `platform/windows/` | Device layer (portable despite the name), JUCE WASAPI adapter, threaded virtual device |
+| `tests/` | Audio Core, device layer and deterministic P2 tests |
+| `tools/` | `p2dev`, `p2win`, latency measurement, trial script, optional ASIO compatibility patch |
+| `docs/` | Architecture, testing, PC test guide, licensing, CI policy, integration |
+| `third_party/` | Dependency pins, checksum manifests, license texts |
+
+## 한국어 요약
+
+AOO 기반 저지연 합주 엔진이다. 장치 콜백에서는 할당·잠금·소켓·로그를 하지 않는다. 출력은 열 때마다 잠긴 상태로 시작하며, 명시적 Recover로만 열린다. 결함과 비상 정지는 스스로 재개하지 않는다. 문서는 `docs/`에 있다: 구조 `ARCHITECTURE.md`, 시험 `TESTING.md`, 실제 PC 시험 `PC_TEST_GUIDE.md`, 라이선스 `LICENSING.md`, CI `CI.md`, 연동 `INTEGRATION.md`.
+
+Third-party components and their licenses: `THIRD_PARTY_NOTICES.md`.
+
+## License
+
+Copyright (C) 2026 wjdgkals
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed WITHOUT ANY WARRANTY; see `LICENSE`. Third-party components keep their own licenses; see `THIRD_PARTY_NOTICES.md`.

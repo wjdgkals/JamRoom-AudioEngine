@@ -1,0 +1,24 @@
+# Build trees (the pinned SonoBus checkout lives under build/_deps)
+/build*/
+/out/
+CMakeUserPresets.json
+.vs/
+.vscode/
+*.user
+__pycache__/
+
+# Never commit binaries, SDKs or large measurement data
+*.exe
+*.dll
+*.pdb
+*.lib
+*.a
+*.so
+*.zip
+*.tar
+*.tar.*
+*.7z
+*.f32
+*.wav
+*.pcm
+asiosdk*/

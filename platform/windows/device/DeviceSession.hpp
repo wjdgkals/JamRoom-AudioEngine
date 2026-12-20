@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+// Stage 4.4.1: host-device lifecycle on top of the Stage 4.1 VirtualDevice
+// contract. No JUCE or Windows types here, so the same session logic runs in
+// the Linux and Windows CTest with a scripted backend.
+
+#include "Trace.hpp"
+#include "../VirtualDevice.hpp"
+#include "DeviceTimeline.hpp"
+
+#include <atomic>
+#include <cmath>
+#include <string>
+#include <vector>
+
+namespace jamroom::audio::windows_lab {
+
+// Explicit output endpoint and requested format. A zero rate or buffer asks
+// the driver for its current value; the negotiated value is then reported and
+// checked, never assumed to be 128 or 256.
+struct DeviceRequest {
+    std::string output;
+    unsigned rate{};
+    int buffer{};
+    // Stage 4.5.4a: the first of the two output channels (0: outputs 0-1).
+    // The backend opens exactly that pair; the callback still sees 2 channels.
+    int firstOutput{};
+    // Stage 4.5.4b: capture channels on the same device (full duplex): 0
+    // (default) opens no input, as before; 1 or 2 open exactly the channels
+    // firstInput.. of the same device, driver and lifetime as the output.
+    int inputs{};
+    int firstInput{};
+    // The capture endpoint's name. Empty: the output's name (ASIO: one driver
+    // for both). WASAPI capture is a separate endpoint with its own name.
+    std::string input;
+};
+
+// What the driver actually opened. Inputs only when DeviceRequest::inputs > 0.
+struct Negotiated {
+    double rate{};
+    int buffer{};
+    int outputs{};          // Active output channels.
+    bool exactOutputs{};    // Exactly the requested output pair is active.
+    bool inputsClosed{};    // No input channel is active.
+    int inputs{};           // 4.5.4b: active input channels.
+    bool exactInputs{};     // 4.5.4b: exactly the requested input channels are active.
+};
+
+enum class FormatCheck { ok, inputs, channels, rate, buffer, rateMismatch, bufferMismatch };
+
+inline FormatCheck checkFormat(const DeviceRequest& request, const Negotiated& actual) noexcept {
+    // An input opened without a request, or not exactly the requested ones.
+    if (request.inputs == 0 ? !actual.inputsClosed : (actual.inputs != request.inputs || !actual.exactInputs))
+        return FormatCheck::inputs;
+    if (actual.outputs != 2 || !actual.exactOutputs) return FormatCheck::channels;
+    if (!std::isfinite(actual.rate) || actual.rate < 8000 || actual.rate > 192000 ||
+        std::floor(actual.rate) != actual.rate) return FormatCheck::rate;
+    if (actual.buffer <= 0 || static_cast<std::size_t>(actual.buffer) > maxFrames) return FormatCheck::buffer;
+    if (request.rate && double(request.rate) != actual.rate) return FormatCheck::rateMismatch;
+    if (request.buffer && request.buffer != actual.buffer) return FormatCheck::bufferMismatch;
+    return FormatCheck::ok;
+}
+
+// Sticky until close/open. The first reason wins.
+enum class DeviceFault { none, stopped, error, disconnected, restarted, formatChanged, view, stalled };
+
+// Calls from the device side. started/render/fault may arrive on the driver
+// thread; fault may also arrive on the owner (message) thread.
+class DeviceSink {
+public:
+    virtual void started(double rate, int buffer) noexcept = 0;
+    virtual void render(float* const* outs, int channels, int frames) noexcept = 0;
+    virtual void fault(DeviceFault reason) noexcept = 0;
+    // Stage 4.5.4b: the captured input of the same callback, called before
+    // render() on the driver thread (full duplex). Default: ignored.
+    virtual void capture(const float* const* ins, int channels, int frames) noexcept { (void)ins; (void)channels; (void)frames; }
+protected:
+    ~DeviceSink() = default;
+};
+
+// Owner-thread only. stop() returns after the last render call has left.
+class DeviceBackend {
+public:
+    virtual ~DeviceBackend() = default;
+    virtual std::vector<std::string> outputs() = 0;  // Rescans.
+    virtual bool open(const DeviceRequest& request, Negotiated& actual) = 0;  // Output 0-1 only.
+    virtual bool start(DeviceSink& sink) = 0;
+    virtual void stop() = 0;
+    virtual void close() = 0;
+};
+
+// Fills the two mono planes for `frames` samples, their ready flags and an
+// absolute deadline on the session clock. Runs on the driver thread: no
+// allocation, locks, I/O or logging. A missing feed yields not-ready sources.
+struct SourceFeed {
+    void* data{};
+    void (*fill)(void*, Packet&, std::size_t frames) noexcept{};
+    // Optional, owner thread with the consumer quiescent: drop read state
+    // before a new device generation starts.
+    void (*reset)(void*) noexcept{};
+};
+
+enum class DeviceState { closed, open, faulted };
+
+// Stage 4.5.2a: a reported delivery older than this (or than the stall limit,
+// when set) no longer reads as current output. Status only; the callback
+// gates decide physical output.
+inline constexpr std::uint64_t statusFreshUs = 250000;
+enum class OpenError { none, busy, notListed, ambiguous, backend, format, prepare, start };
+
+// Stage 4.5.4b: where captured input goes, on the driver thread (no
+// allocation, locks, I/O or logging). push gets the opened input channels;
+// monitor may add the operator's local monitor to the copied output block
+// before gate 2 (it must keep every sample within the output ceiling);
+// reset runs on the owner thread before each open, with no callback running.
+struct CaptureFeed {
+    void* data{};
+    void (*push)(void*, const float* const* ins, int channels, std::size_t frames) noexcept{};
+    void (*monitor)(void*, float* left, float* right, std::size_t frames) noexcept{};
+    void (*reset)(void*) noexcept{};
+};
+
+// One serialized owner thread (the JUCE message thread in the real adapter)
+// calls everything except the DeviceSink methods. Output starts locked on
+// every open and only an explicit recover command through EngineControl can
+// unlock it. Faults never reopen or resume by themselves.
+class DeviceSession final : private DeviceSink {
+public:
+    DeviceSession(DeviceBackend& backend, MonotonicClock clock, SourceFeed feed = {}) noexcept
+        : backend_(backend), clock_(clock), feed_(feed), device_(clock) {}
+    ~DeviceSession() { close(); }
+    DeviceSession(const DeviceSession&) = delete;
+    DeviceSession& operator=(const DeviceSession&) = delete;
+
+    std::vector<std::string> list() { return backend_.outputs(); }
+
+    OpenError open(const DeviceRequest& request) {
+        if (state_ != DeviceState::closed) return OpenError::busy;
+        fault_.store(DeviceFault::none);
+        format_ = FormatCheck::ok;
+        // Exact, unique name from a fresh scan. No default or fallback endpoint.
+        std::size_t matches = 0;
+        if (!request.output.empty())
+            for (const auto& name : backend_.outputs()) matches += name == request.output;
+        if (!matches) return OpenError::notListed;
+        if (matches > 1) return OpenError::ambiguous;
+        Negotiated actual{};
+        if (!backend_.open(request, actual)) {
+            backend_.close();
+            return OpenError::backend;
+        }
+        format_ = checkFormat(request, actual);
+        if (format_ != FormatCheck::ok) {
+            backend_.close();
+            return OpenError::format;
+        }
+        // Capacity is the negotiated callback size; prepare always locks output.
+        if (!device_.open(static_cast<unsigned>(actual.rate), static_cast<std::size_t>(actual.buffer))) {
+            backend_.close();
+            return OpenError::prepare;
+        }
+        request_ = request;
+        negotiated_ = actual;
+        number_ = position_ = 0;
+        starts_ = 0;
+        if (feed_.reset) feed_.reset(feed_.data);
+        if (capture_.reset) capture_.reset(capture_.data);
+        delivered_.store(0);
+        lastRender_.store(clock_.now(clock_.data));
+        closing_.store(false);
+        running_.store(false);
+        // Stage 4.5.3b: every open (restart, format change) is a new device time axis.
+        if (timeline_) timeline_->begin(++timelineGeneration_, actual.rate);
+        if (!backend_.start(*this) || !running_.load()) {
+            closing_.store(true);
+            backend_.stop();
+            device_.close();
+            backend_.close();
+            return OpenError::start;
+        }
+        state_ = DeviceState::open;
+        return OpenError::none;
+    }
+
+    // Explicit only. A new generation, new owner and handles, locked output.
+    OpenError restart() {
+        if (state_ == DeviceState::closed) return OpenError::busy;
+        const auto request = request_;
+        close();
+        return open(request);
+    }
+
+    void close() noexcept {
+        closing_.store(true);
+        backend_.stop();          // Joins the last render call.
+        running_.store(false);
+        device_.close();          // Revokes the owner, shuts the core down.
+        backend_.close();
+        state_ = DeviceState::closed;
+    }
+
+    // Owner thread: turn a recorded fault into a closed device. Output was
+    // already silent from the fault onward. Returns the current state.
+    DeviceState service() noexcept {
+        if (const auto limit = stallUs_.load(); state_ == DeviceState::open && limit) {
+            const auto last = lastRender_.load();  // Before now(): a concurrent callback may advance it.
+            const auto now = clock_.now(clock_.data);
+            if (now > last && now - last > limit) record(DeviceFault::stalled);
+        }
+        if (state_ == DeviceState::open && fault_.load() != DeviceFault::none) {
+            closing_.store(true);
+            backend_.stop();
+            running_.store(false);
+            device_.close();
+            backend_.close();
+            state_ = DeviceState::faulted;
+        }
+        return state_;
+    }
+
+    // Owner thread. Zero (default) disables the callback stall watchdog. With a
+    // limit, a gap between callbacks (or since open) longer than it is a
+    // sticky fault: seen by service() while stalled, or by the next callback
+    // if the device resumes first. Output then needs restart and Recover.
+    void setStallLimit(std::uint64_t us) noexcept { stallUs_.store(us); }
+
+    DeviceState state() const noexcept { return state_; }
+    DeviceFault fault() const noexcept { return fault_.load(); }
+    FormatCheck formatCheck() const noexcept { return format_; }
+    const Negotiated& negotiated() const noexcept { return negotiated_; }
+    const DeviceRequest& request() const noexcept { return request_; }
+    std::uint64_t handedOff() const noexcept { return handedOff_.load(); }
+    // Owner thread. Safety revision of the last block handed to the driver, 0
+    // if the last callback ended silent, the device is not open or faulted, or
+    // that delivery is older than the stall limit (statusFreshUs if unset).
+    // For an owner reporting output state without driving the callback
+    // (Stage 4.5.2 IPC); compare with revision(). Status only: it does not
+    // recall PCM the driver already has.
+    std::uint64_t deliveredRevision() const noexcept {
+        if (state_ != DeviceState::open || fault_.load() != DeviceFault::none) return 0;
+        const auto revision = delivered_.load();
+        const auto at = deliveredAt_.load();
+        const auto stall = stallUs_.load();
+        const auto limit = stall ? stall : statusFreshUs;
+        const auto now = clock_.now(clock_.data);
+        if (now > at && now - at > limit) return 0;  // at > now: a callback stored after now().
+        return revision;
+    }
+    std::uint64_t silenced() const noexcept { return silenced_.load(); }
+    // Blocks copied into the driver buffer and zeroed again before returning.
+    std::uint64_t zeroedAfterCopy() const noexcept { return zeroedAfterCopy_.load(); }
+
+    Authority authority() const noexcept { return device_.authority(); }
+    SourceHandle sourceA() const noexcept { return device_.sourceA(); }
+    SourceHandle sourceB() const noexcept { return device_.sourceB(); }
+    // 4.5.4c latency lab: core trace log (owner thread, before start; driver thread writes).
+    void setTraceCore(trace::Log* log) noexcept { traceCore_.store(log); }
+    std::uint64_t renewals(int s) const noexcept { return device_.renewals(s); }
+    std::uint64_t revision() const noexcept { return device_.revision(); }
+    Result submit(const Command& command) noexcept { return device_.submit(command); }
+    // Keeps a transport's earlier receive time (wire queue) on this clock.
+    Result submitAt(const Command& command, std::uint64_t receivedUs) noexcept {
+        return device_.submitAt(command, receivedUs);
+    }
+    bool poll(Result& result) noexcept { return device_.poll(result); }
+    bool heartbeat(Authority caller) noexcept { return device_.heartbeat(caller); }
+    bool stop(Authority caller) noexcept { return device_.stop(caller); }
+    bool revoke(Authority caller) noexcept { return device_.revoke(caller); }
+
+    // Test seams, in callback order:
+    //  render     - VirtualDevice beforeSubmit: after the mix, before its
+    //               deadline and canDeliver checks.
+    //  beforeCopy - after VirtualDevice returned submitted, before gate 1.
+    //  afterCopy  - after the copy into the driver buffer, before gate 2.
+    // Gates 1 and 2 repeat the fault, deadline and canDeliver checks. After
+    // render() returns, JUCE converts or copies the buffer for the driver
+    // (ASIO convertFromFloat, WASAPI copyBuffers); that PCM is not recalled.
+    using Boundary = VirtualDevice::Boundary;
+    // Stage 4.5.3b, owner thread, before open(): publish this device's frame
+    // position and callback entry time (session clock) for AOO time tags.
+    // Optional; status and gates do not depend on it.
+    void setTimeline(DeviceTimeline* timeline) noexcept { timeline_ = timeline; }
+    // Stage 4.5.4b, owner thread, before open(): captured input (request.inputs > 0).
+    void setCapture(CaptureFeed feed) noexcept { capture_ = feed; }
+    std::uint64_t captured() const noexcept { return captured_.load(); }
+    void setBoundary(Boundary hook, void* data) noexcept { boundary_ = hook; boundaryData_ = data; }
+    void setCopySeams(Boundary beforeCopy, Boundary afterCopy, void* data) noexcept {
+        beforeCopy_ = beforeCopy;
+        afterCopy_ = afterCopy;
+        copyData_ = data;
+    }
+    //  handoff    - after gate 2 passed, before the delivery is recorded.
+    void setHandoffSeam(Boundary hook, void* data) noexcept { handoff_ = hook; handoffData_ = data; }
+
+private:
+    void record(DeviceFault reason) noexcept {
+        auto none = DeviceFault::none;
+        fault_.compare_exchange_strong(none, reason);
+    }
+
+    void started(double rate, int buffer) noexcept override {
+        // JUCE calls this again after its own sample-rate restart. Any second
+        // start, or a format other than the negotiated one, is a fault.
+        if (starts_++ || rate != negotiated_.rate || buffer != negotiated_.buffer) {
+            record(starts_ > 1 ? DeviceFault::restarted : DeviceFault::formatChanged);
+            return;
+        }
+        running_.store(true);
+    }
+
+    void fault(DeviceFault reason) noexcept override {
+        if (reason == DeviceFault::stopped && closing_.load()) return;
+        record(reason);
+    }
+
+    // Input of an open, running, fault-free device with exactly the opened
+    // channels; anything else is dropped (the render of the same callback
+    // records the fault).
+    void capture(const float* const* ins, int channels, int frames) noexcept override {
+        // The callback starts here in full duplex: the block deadline counts
+        // the input work too (audit remediation; render() reads it).
+        captureAt_ = clock_.now(clock_.data);
+        captureSeen_ = true;
+        if (!capture_.push) return;
+        bool ok = running_.load() && fault_.load() == DeviceFault::none && ins && channels == negotiated_.inputs && frames > 0 &&
+                  static_cast<std::size_t>(frames) <= maxFrames;
+        for (int c = 0; ok && c < channels; ++c) ok = ins[c] != nullptr;
+        if (!ok) {  // audit H1: an empty push marks this callback as not captured (no stale monitor PCM)
+            capture_.push(capture_.data, nullptr, 0, 0);
+            return;
+        }
+        capture_.push(capture_.data, ins, channels, static_cast<std::size_t>(frames));
+        captured_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    static void silence(float* const* outs, int channels, int frames) noexcept {
+        if (!outs || frames <= 0) return;
+        for (int c = 0; c < channels; ++c)
+            if (outs[c]) for (int i = 0; i < frames; ++i) outs[c][i] = 0.f;
+    }
+
+    void render(float* const* outs, int channels, int frames) noexcept override {
+        const auto entry = clock_.now(clock_.data);
+        const auto start = captureSeen_ && captureAt_ <= entry ? captureAt_ : entry;  // this callback's start
+        captureSeen_ = false;
+        const auto last = lastRender_.exchange(entry);
+        if (const auto limit = stallUs_.load(std::memory_order_relaxed); limit && entry > last && entry - last > limit)
+            record(DeviceFault::stalled);
+        if (!running_.load() || fault_.load() != DeviceFault::none) {
+            delivered_.store(0);
+            silence(outs, channels, frames);
+            silenced_.fetch_add(1);
+            return;
+        }
+        if (!outs || channels != negotiated_.outputs || !outs[0] || !outs[1] || frames <= 0) {
+            record(DeviceFault::view);
+            delivered_.store(0);
+            silence(outs, channels, frames);
+            silenced_.fetch_add(1);
+            return;
+        }
+        const auto n = static_cast<std::size_t>(frames);
+        // Oversized callbacks reach VirtualDevice, which locks the core.
+        packet_.stamp = {device_.authority().context, ++number_, position_, n};
+        // The entry time is this callback's start: pair it with the frame
+        // position before this callback (same boundary). Atomics only.
+        if (timeline_) timeline_->publish(position_, entry);
+        position_ += n;
+        packet_.readyA = packet_.readyB = false;
+        packet_.deadlineUs = start + n * 1000000ULL / static_cast<std::uint64_t>(negotiated_.rate);
+        if (feed_.fill && n <= maxFrames) feed_.fill(feed_.data, packet_, n);
+        const auto receipt = device_.callback(packet_, scratch_, boundary_, boundaryData_);
+        // 4.5.4c latency lab: the common Audio Core mixed this callback.
+        if (auto* tc = traceCore_.load(std::memory_order_relaxed)) tc->add(trace::nowNs(), number_, n);
+        if (receipt.delivery == Delivery::submitted && beforeCopy_) beforeCopy_(copyData_);
+        if (receipt.delivery != Delivery::submitted || !deliverable()) {
+            delivered_.store(0);
+            silence(outs, 2, frames);
+            silenced_.fetch_add(1);
+            return;
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            outs[0][i] = scratch_.left[i];
+            outs[1][i] = scratch_.right[i];
+        }
+        // 4.5.4b: optional local monitor, only on a block the core submitted, before gate 2.
+        if (capture_.monitor) capture_.monitor(capture_.data, outs[0], outs[1], n);
+        if (afterCopy_) afterCopy_(copyData_);
+        // Last point this adapter controls: the driver has not read the buffer yet.
+        if (!deliverable()) {
+            delivered_.store(0);
+            silence(outs, 2, frames);
+            silenced_.fetch_add(1);
+            zeroedAfterCopy_.fetch_add(1);
+            return;
+        }
+        if (handoff_) handoff_(handoffData_);
+        // The revision the block was checked at: a Stop or revoke after gate 2
+        // moves the core on, and must not make this block read as current.
+        deliveredAt_.store(entry);
+        delivered_.store(device_.checkedRevision());
+        handedOff_.fetch_add(1);
+    }
+
+    // Stop, revoke, owner lease and revision via canDeliver; device fault; and
+    // the block deadline, whose miss locks output like VirtualDevice does.
+    bool deliverable() noexcept {
+        if (fault_.load() != DeviceFault::none) return false;
+        if (clock_.now(clock_.data) >= packet_.deadlineUs) {
+            device_.lockOutput();
+            return false;
+        }
+        return device_.stillDeliverable();
+    }
+
+    DeviceBackend& backend_;
+    MonotonicClock clock_;
+    SourceFeed feed_;
+    CaptureFeed capture_{};
+    std::uint64_t captureAt_{0};  // driver thread only: capture() entry of this callback
+    bool captureSeen_{false};
+    VirtualDevice device_;
+    DeviceRequest request_{};
+    Negotiated negotiated_{};
+    FormatCheck format_{FormatCheck::ok};
+    DeviceState state_{DeviceState::closed};
+    Packet packet_{};
+    Output scratch_{};
+    std::uint64_t number_{}, position_{};
+    unsigned starts_{};
+    Boundary boundary_{}, beforeCopy_{}, afterCopy_{}, handoff_{};
+    void* boundaryData_{};
+    void* copyData_{};
+    void* handoffData_{};
+    DeviceTimeline* timeline_{};
+    std::uint64_t timelineGeneration_{};
+    std::atomic<DeviceFault> fault_{DeviceFault::none};
+    std::atomic<bool> running_{false}, closing_{false};
+    std::atomic<std::uint64_t> captured_{};
+    std::atomic<std::uint64_t> handedOff_{}, silenced_{}, zeroedAfterCopy_{}, lastRender_{}, delivered_{}, deliveredAt_{};
+    std::atomic<trace::Log*> traceCore_{nullptr};
+    std::atomic<std::uint64_t> stallUs_{};
+};
+
+} // namespace jamroom::audio::windows_lab
