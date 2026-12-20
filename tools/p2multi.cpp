@@ -6,6 +6,8 @@
 //
 //   p2multi --allow-loopback-and-recover PARTICIPANTS SECONDS [key=value ...]
 //     lead=2  block=256  aoo_ms=10  wake=sleep|hybrid  amp=0.05
+//     mmcss=1 (Windows only: TX/RX workers join MMCSS "Pro Audio", as p2win
+//              does; 0 = normal priority. No effect elsewhere.)
 //
 // Participant i sends the identification signal (seed 1001 + 1000 i) and
 // receives every other participant in its own slot (peers = N - 1), mixed at
@@ -39,6 +41,7 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <psapi.h>
+#include <avrt.h>
 #include "WinTimer.hpp"
 #else
 #include <sys/resource.h>
@@ -79,6 +82,12 @@ static SlotSnap snapSlot(const Side& s, int slot) {
     const auto& p = s.eng->peerStats(unsigned(slot));
     return {p.notReady.load(), p.framesMissing.load(), p.late.load(), p.busy.load(), p.overflow.load(), p.aheadSum.load(), p.aheadN.load()};
 }
+#ifdef _WIN32
+static int joinMmcss() {
+    DWORD task = 0;
+    return AvSetMmThreadCharacteristicsW(L"Pro Audio", &task) != nullptr ? 1 : 0;
+}
+#endif
 static double pct(std::vector<double>& v, double q) {
     if (v.empty()) return 0;
     return v[std::min(v.size() - 1, std::size_t(double(v.size()) * q))];
@@ -100,6 +109,7 @@ int main(int argc, char** argv) {
     if (!(seconds >= 14 && seconds <= 660)) { std::fprintf(stderr, "seconds 14..660\n"); return 2; }
     P2Config cfg{};
     float amp = 0.05f;
+    bool mmcss = true;
     for (int i = 4; i < argc; ++i) {
         std::string kv = argv[i];
         const auto eq = kv.find('=');
@@ -110,6 +120,7 @@ int main(int argc, char** argv) {
         else if (k == "aoo_ms") cfg.aooBufferMs = std::atoi(v.c_str());
         else if (k == "wake") cfg.wake = v == "hybrid" ? Wake::hybrid : Wake::sleep;
         else if (k == "amp") amp = float(std::atof(v.c_str()));
+        else if (k == "mmcss") mmcss = v == "1";
         else { std::fprintf(stderr, "unknown key %s\n", k.c_str()); return 2; }
     }
     // The sum of N-1 participants at the default mix stays under the 0.5 ceiling.
@@ -134,6 +145,9 @@ int main(int argc, char** argv) {
         s.eng = std::make_unique<P2Engine>(*s.dev, c);
 #endif
         s.eng->setTrace(&s.tr);
+#ifdef _WIN32
+        if (mmcss) s.eng->setThreadInit(joinMmcss);
+#endif
     }
     for (int i = 0; i < n; ++i) {
         auto& s = S[std::size_t(i)];
@@ -212,8 +226,18 @@ int main(int argc, char** argv) {
     getrusage(RUSAGE_SELF, &ru);
     peakKb = ru.ru_maxrss;
 #endif
-    std::printf("config participants=%d seconds=%.0f lead=%u block=%u aoo_ms=%d wake=%s amp=%g peers_per_engine=%d\n", n, seconds,
-                cfg.lead, cfg.block, cfg.aooBufferMs, cfg.wake == Wake::hybrid ? "hybrid" : "sleep", double(amp), n - 1);
+    unsigned mmcssThreads = 0;
+    for (auto& s : S) mmcssThreads += s.eng->threadInitOk();
+#ifdef _WIN32
+    const int mmcssAsked = int(mmcss);
+#else
+    const int mmcssAsked = 0;  // Windows only
+    (void)mmcss;
+#endif
+    std::printf("config participants=%d seconds=%.0f lead=%u block=%u aoo_ms=%d wake=%s amp=%g peers_per_engine=%d mmcss=%d "
+                "mmcss_threads=%u/%d\n",
+                n, seconds, cfg.lead, cfg.block, cfg.aooBufferMs, cfg.wake == Wake::hybrid ? "hybrid" : "sleep", double(amp), n - 1,
+                mmcssAsked, mmcssThreads, 2 * n);
     std::printf("process wall_s=%.3f cpu_pct=%.2f peak_rss_kb=%ld (whole process: %d virtual devices, traces included)\n", wall,
                 cpuPct, peakKb, n);
 

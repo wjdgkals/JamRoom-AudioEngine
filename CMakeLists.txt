@@ -157,7 +157,7 @@ if(JAE_BUILD_TOOLS)
     target_link_libraries(p2multi PRIVATE jae_engine)
     target_compile_options(p2multi PRIVATE ${jae_warnings})
     if(WIN32)
-        target_link_libraries(p2multi PRIVATE winmm psapi)  # timeBeginPeriod; peak working set
+        target_link_libraries(p2multi PRIVATE winmm psapi avrt)  # timeBeginPeriod; peak working set; MMCSS
     endif()
     if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         add_test(NAME engine_multi_realtime COMMAND p2multi --allow-loopback-and-recover 4 20)
