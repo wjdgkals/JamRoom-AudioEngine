@@ -23,9 +23,9 @@ struct Fixture {
     Packet& next(std::size_t n = 128) {
         input.stamp = {device.authority().context, ++number, pos, n};
         input.deadlineUs = us + (n * 1000000) / 48000;
-        input.a.fill(.125f);
-        input.b.fill(.25f);
-        input.readyA = input.readyB = true;
+        input.planes[0].fill(.125f);
+        input.planes[1].fill(.25f);
+        input.ready[0] = input.ready[1] = true;
         pos += n;
         return input;
     }
@@ -73,13 +73,13 @@ void continuity(std::size_t fixed) {
     for (std::size_t k = 0; k < 256; ++k) {
         const auto n = fixed ? fixed : variable[k % 8];
         auto& p = f.next(n);
-        float* planes[]{p.a.data(), p.b.data()};
+        float* planes[]{p.planes[0].data(), p.planes[1].data()};
         signal.render(planes, 2, static_cast<int>(n));
         const auto original = p;
         REQUIRE(f.device.heartbeat(f.device.authority()));
         f.render(p, Delivery::submitted);
         if (!k) for (int j = 0; j < 3; ++j) REQUIRE(f.read().block.number == 1);
-        REQUIRE(original.a == p.a && original.b == p.b);
+        REQUIRE(original.planes[0] == p.planes[0] && original.planes[1] == p.planes[1]);
         for (std::size_t i = 0; i < n; ++i, ++checked) {
             // The first block's ramp is inside the probe's silent pre-roll.
             REQUIRE(f.output.left[i] == lab::synthetic(997, checked, 48000));
@@ -182,11 +182,11 @@ void safety() {
     f.read();
     f.recover();
     auto& loud = f.next();
-    loud.a.fill(1); loud.b.fill(1);
+    loud.planes[0].fill(1); loud.planes[1].fill(1);
     f.render(loud, Delivery::submitted);
     REQUIRE(f.output.left[0] == outputCeiling && outputCeiling == .5f);
     auto& missing = f.next();
-    missing.readyA = missing.readyB = false;
+    missing.ready[0] = missing.ready[1] = false;
     REQUIRE(f.render(missing, Delivery::silent).render == BlockStatus::noReadySources);
     f.render(f.next(), Delivery::silent);
     f.recover();

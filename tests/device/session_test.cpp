@@ -61,12 +61,12 @@ struct Fixture {
     static void constant(void* p, Packet& packet, std::size_t n) noexcept {
         auto& f = *static_cast<Fixture*>(p);
         if (f.tone) {
-            float* planes[]{packet.a.data(), packet.b.data()};
+            float* planes[]{packet.planes[0].data(), packet.planes[1].data()};
             f.tone->render(planes, 2, static_cast<int>(n));
         } else {
-            for (std::size_t i = 0; i < n; ++i) { packet.a[i] = f.a; packet.b[i] = f.b; }
+            for (std::size_t i = 0; i < n; ++i) { packet.planes[0][i] = f.a; packet.planes[1][i] = f.b; }
         }
-        packet.readyA = packet.readyB = true;
+        packet.ready[0] = packet.ready[1] = true;
     }
     float a{.125f}, b{.25f};
     lab::Signal* tone{};

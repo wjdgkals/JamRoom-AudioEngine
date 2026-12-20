@@ -7,15 +7,25 @@
 namespace jamroom::audio::windows_lab {
 
 // The producer stamps the packet when it creates PCM, not on delivery.
-// Two independent mono sources and one stereo destination, all caller-owned.
+// Independent mono sources and one stereo destination, all caller-owned.
+// Stage 4.5.5d: a fixed number of source slots (was two: a, b). The device
+// layer capacity (8) is separate from the Audio Core capacity (maxSources,
+// 32); neither is a claim about how many participants play in real time.
+inline constexpr std::size_t packetSources = 8;
+static_assert(packetSources + 1 <= maxSources);
 using Plane = std::array<float, maxFrames>;
+template <class T, T v> constexpr std::array<T, packetSources> filled() noexcept {
+    std::array<T, packetSources> a{};
+    for (auto& x : a) x = v;
+    return a;
+}
 struct Packet {
     BlockStamp stamp{};
     std::uint64_t deadlineUs{};
-    Plane a{}, b{};
-    bool readyA{true}, readyB{true};
-    // Stage 4.5.4c: the participant whose PCM is in a/b (0: unknown, no change).
-    std::uint64_t whoA{}, whoB{};
+    std::array<Plane, packetSources> planes{};
+    std::array<bool, packetSources> ready = filled<bool, true>();
+    // Stage 4.5.4c: the participant whose PCM is in a slot (0: unknown, no change).
+    std::array<std::uint64_t, packetSources> who{};
 };
 
 struct Output {
@@ -34,19 +44,30 @@ class VirtualDevice {
 public:
     explicit VirtualDevice(MonotonicClock clock) noexcept : clock_(clock), control_(core_, clock) {}
 
-    bool open(unsigned rate, std::size_t capacity, unsigned channels = 2) noexcept {
+    // Stage 4.5.5d: `sources` mono sources (1..packetSources; was always 2).
+    // The core gets one spare slot, so a sole source can be replaced without
+    // emptying the core (which would lock output).
+    bool open(unsigned rate, std::size_t capacity, unsigned channels = 2, std::size_t sources = 2) noexcept {
         close();
-        if (!clock_.now || channels != 2 || generation_ == std::numeric_limits<std::uint64_t>::max())
+        if (!clock_.now || channels != 2 || sources == 0 || sources > packetSources ||
+            generation_ == std::numeric_limits<std::uint64_t>::max())
             return false;
         const Context context{1, 1, ++generation_};
-        if (!core_.prepare({rate}, {2, capacity}, workspace_, context)) return false;
-        a_ = core_.registerMono(1.0f);
-        b_ = core_.registerMono(1.0f);
+        if (!core_.prepare({rate}, {sources + 1, capacity}, workspace_, context)) return false;
+        bool ok = true;
+        for (std::size_t i = 0; i < sources; ++i) {
+            h_[i] = core_.registerMono(1.0f);
+            ok &= h_[i].incarnation != 0;
+            who_[i] = 0;
+        }
+        sources_ = sources;
         publish();
-        who_[0] = who_[1] = 0;
         const Authority next{context, generation_};
-        if (!a_.incarnation || !b_.incarnation || !control_.bind(next)) {
+        if (!ok || !control_.bind(next)) {
             core_.shutdown();
+            h_ = {};
+            sources_ = 0;
+            publish();
             return false;
         }
         authority_ = next;
@@ -59,7 +80,8 @@ public:
         if (authority_.owner) control_.revoke(authority_);
         core_.shutdown();
         authority_ = {};
-        a_ = b_ = {};
+        h_ = {};
+        sources_ = 0;
         publish();
         capacity_ = 0;
         last_ = {};
@@ -68,9 +90,20 @@ public:
     Authority authority() const noexcept { return authority_; }
     // Owner thread. Stage 4.5.4c: the callback re-registers a source when its
     // participant changes, so the handles are published atomically.
-    SourceHandle sourceA() const noexcept { return unpack(pubA_.load(std::memory_order_acquire)); }
-    SourceHandle sourceB() const noexcept { return unpack(pubB_.load(std::memory_order_acquire)); }
-    std::uint64_t renewals(int s) const noexcept { return renewals_[s & 1].load(std::memory_order_relaxed); }
+    SourceHandle source(std::size_t s) const noexcept {
+        return s < packetSources ? unpack(pub_[s].load(std::memory_order_acquire)) : SourceHandle{};
+    }
+    SourceHandle sourceA() const noexcept { return source(0); }
+    SourceHandle sourceB() const noexcept { return source(1); }
+    // Stage 4.5.5d: the participant the published source belongs to (0: the
+    // slot's opening source, no participant seen yet). Owner thread.
+    std::uint64_t whoOf(std::size_t s) const noexcept {
+        return s < packetSources ? pubWho_[s].load(std::memory_order_acquire) : 0;
+    }
+    std::size_t sources() const noexcept { return sources_; }
+    std::uint64_t renewals(std::size_t s) const noexcept {
+        return s < packetSources ? renewals_[s].load(std::memory_order_relaxed) : 0;
+    }
     std::uint64_t revision() const noexcept { return core_.safetyRevision(); }
     Result submit(const Command& request) noexcept { return control_.submit(request); }
     Result submitAt(const Command& request, std::uint64_t received) noexcept { return control_.submitAt(request, received); }
@@ -114,15 +147,18 @@ public:
         // command still aimed at the previous source is refused (staleSource)
         // instead of reaching the new participant. Before control_.process,
         // so no command of this callback can apply to the wrong source.
-        renew(0, packet.whoA);
-        renew(1, packet.whoB);
-        const SourceBlock sources[]{{a_, packet.a.data(), n, packet.readyA},
-                                    {b_, packet.b.data(), n, packet.readyB}};
+        SourceBlock sources[packetSources];
+        bool anyReady = false;
+        for (std::size_t s = 0; s < sources_; ++s) {
+            renew(s, packet.who[s]);
+            sources[s] = {h_[s], packet.planes[s].data(), n, packet.ready[s]};
+            anyReady |= packet.ready[s];
+        }
         // A late packet must still consume its block number. Retrying with
         // a fresh deadline may never resubmit its PCM.
         const bool onTime = clock_.now(clock_.data) < packet.deadlineUs;
-        const auto block = control_.process(stamp, {sources, 2},
-            {out.left.data(), out.right.data(), n}, onTime, packet.readyA || packet.readyB);
+        const auto block = control_.process(stamp, {sources, sources_},
+            {out.left.data(), out.right.data(), n}, onTime, anyReady);
         last_ = block;
         const auto status = block.audio.status;
         if (beforeSubmit) beforeSubmit(data);
@@ -143,38 +179,52 @@ private:
     static std::uint64_t pack(SourceHandle h) noexcept { return h.incarnation << 6 | (h.slot & 63u); }
     static SourceHandle unpack(std::uint64_t v) noexcept { return v ? SourceHandle{v & 63u, v >> 6} : SourceHandle{}; }
     void publish() noexcept {
-        pubA_.store(a_.incarnation ? pack(a_) : 0, std::memory_order_release);
-        pubB_.store(b_.incarnation ? pack(b_) : 0, std::memory_order_release);
+        for (std::size_t s = 0; s < packetSources; ++s) publish(s);
+    }
+    // Who first: an owner that reads whoOf, then source, then whoOf again
+    // sees a matching pair (or retries).
+    void publish(std::size_t s) noexcept {
+        pubWho_[s].store(s < sources_ && h_[s].incarnation ? who_[s] : 0, std::memory_order_release);
+        pub_[s].store(s < sources_ && h_[s].incarnation ? pack(h_[s]) : 0, std::memory_order_release);
     }
     // Callback thread (between process calls: the core's consumer).
-    void renew(int s, std::uint64_t who) noexcept {
+    void renew(std::size_t s, std::uint64_t who) noexcept {
         if (!who) return;
         auto& last = who_[s];
         if (last == who) return;
         const bool first = last == 0;
         last = who;
-        if (first) return;  // the slot's first participant keeps the opening source
-        SourceHandle& h = s ? b_ : a_;
-        const auto other = s ? a_ : b_;
-        // The other source stays registered, so removing this one never
-        // closes the output; the new one takes the freed core slot.
-        if (!other.incarnation || !core_.removeSource(h)) return;
-        const auto fresh = core_.registerMono(1.0f);
-        if (!fresh.incarnation) { core_.stopOutput(); h = {}; publish(); return; }
-        h = fresh;
-        publish();
+        if (first) { publish(s); return; }  // the slot's first participant keeps the opening source
+        SourceHandle& h = h_[s];
+        bool other = false;
+        for (std::size_t i = 0; i < sources_; ++i) other |= i != s && h_[i].incarnation;
+        if (other) {
+            // Another source stays registered, so removing this one never
+            // closes the output; the new one takes the freed core slot.
+            if (!core_.removeSource(h)) return;
+            const auto fresh = core_.registerMono(1.0f);
+            if (!fresh.incarnation) { core_.stopOutput(); h = {}; publish(s); return; }
+            h = fresh;
+        } else {
+            // Sole source (Stage 4.5.5d, one-slot devices): register the
+            // fresh source in the spare core slot first, then remove the old.
+            const auto fresh = core_.registerMono(1.0f);
+            if (!fresh.incarnation || !core_.removeSource(h)) { core_.stopOutput(); return; }
+            h = fresh;
+        }
+        publish(s);
         renewals_[s].fetch_add(1, std::memory_order_relaxed);
     }
-    std::atomic<std::uint64_t> pubA_{0}, pubB_{0};
-    std::atomic<std::uint64_t> renewals_[2]{};
-    std::uint64_t who_[2]{};
+    std::array<std::atomic<std::uint64_t>, packetSources> pub_{}, pubWho_{}, renewals_{};
+    std::array<std::uint64_t, packetSources> who_{};
+    std::array<SourceHandle, packetSources> h_{};
+    std::size_t sources_{};
     MonotonicClock clock_;
     Workspace workspace_;
     AudioCore core_;
     EngineControl control_;
     Authority authority_{};
     ControlledBlock last_{};
-    SourceHandle a_{}, b_{};
     std::uint64_t generation_{};
     std::size_t capacity_{};
     bool first_{true};

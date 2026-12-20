@@ -120,8 +120,8 @@ struct Rig {
     std::uint64_t us{100}, id{};
     static std::uint64_t now(void* p) noexcept { return *static_cast<std::uint64_t*>(p); }
     static void feed(void*, Packet& p, std::size_t n) noexcept {
-        for (std::size_t i = 0; i < n; ++i) { p.a[i] = .125f; p.b[i] = .25f; }
-        p.readyA = p.readyB = true;
+        for (std::size_t i = 0; i < n; ++i) { p.planes[0][i] = .125f; p.planes[1][i] = .25f; }
+        p.ready[0] = p.ready[1] = true;
     }
     Script script;
     FakeType* type{new FakeType(script)};

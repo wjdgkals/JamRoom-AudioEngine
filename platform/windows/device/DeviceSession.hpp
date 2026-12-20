@@ -90,8 +90,8 @@ public:
     virtual void close() = 0;
 };
 
-// Fills the two mono planes for `frames` samples, their ready flags and an
-// absolute deadline on the session clock. Runs on the driver thread: no
+// Fills the mono planes of the session's source slots (setSources; two by
+// default) for `frames` samples and their ready flags. Runs on the driver thread: no
 // allocation, locks, I/O or logging. A missing feed yields not-ready sources.
 struct SourceFeed {
     void* data{};
@@ -156,7 +156,7 @@ public:
             return OpenError::format;
         }
         // Capacity is the negotiated callback size; prepare always locks output.
-        if (!device_.open(static_cast<unsigned>(actual.rate), static_cast<std::size_t>(actual.buffer))) {
+        if (!device_.open(static_cast<unsigned>(actual.rate), static_cast<std::size_t>(actual.buffer), 2, sources_)) {
             backend_.close();
             return OpenError::prepare;
         }
@@ -254,9 +254,19 @@ public:
     Authority authority() const noexcept { return device_.authority(); }
     SourceHandle sourceA() const noexcept { return device_.sourceA(); }
     SourceHandle sourceB() const noexcept { return device_.sourceB(); }
+    // Stage 4.5.5d: source slots (owner thread, before open; 1..packetSources,
+    // default 2). Each slot is one Audio Core source of the personal mix.
+    bool setSources(std::size_t n) noexcept {
+        if (state_ != DeviceState::closed || n == 0 || n > packetSources) return false;
+        sources_ = n;
+        return true;
+    }
+    std::size_t sources() const noexcept { return sources_; }
+    SourceHandle source(std::size_t slot) const noexcept { return device_.source(slot); }
+    std::uint64_t whoOf(std::size_t slot) const noexcept { return device_.whoOf(slot); }
     // 4.5.4c latency lab: core trace log (owner thread, before start; driver thread writes).
     void setTraceCore(trace::Log* log) noexcept { traceCore_.store(log); }
-    std::uint64_t renewals(int s) const noexcept { return device_.renewals(s); }
+    std::uint64_t renewals(std::size_t s) const noexcept { return device_.renewals(s); }
     std::uint64_t revision() const noexcept { return device_.revision(); }
     Result submit(const Command& command) noexcept { return device_.submit(command); }
     // Keeps a transport's earlier receive time (wire queue) on this clock.
@@ -367,7 +377,7 @@ private:
         // position before this callback (same boundary). Atomics only.
         if (timeline_) timeline_->publish(position_, entry);
         position_ += n;
-        packet_.readyA = packet_.readyB = false;
+        for (std::size_t s = 0; s < sources_; ++s) packet_.ready[s] = false;
         packet_.deadlineUs = start + n * 1000000ULL / static_cast<std::uint64_t>(negotiated_.rate);
         if (feed_.fill && n <= maxFrames) feed_.fill(feed_.data, packet_, n);
         const auto receipt = device_.callback(packet_, scratch_, boundary_, boundaryData_);
@@ -426,6 +436,7 @@ private:
     FormatCheck format_{FormatCheck::ok};
     DeviceState state_{DeviceState::closed};
     Packet packet_{};
+    std::size_t sources_{2};
     Output scratch_{};
     std::uint64_t number_{}, position_{};
     unsigned starts_{};
