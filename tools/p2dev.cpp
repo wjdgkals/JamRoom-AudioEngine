@@ -24,6 +24,7 @@
 #include <string>
 #ifdef _WIN32
 #include <winsock2.h>
+#include "WinTimer.hpp"
 #else
 #include <sys/resource.h>
 #endif
@@ -57,6 +58,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     WSADATA wsa{};  // Windows port: sockets need Winsock started (as p2win does)
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { std::fprintf(stderr, "winsock\n"); return 2; }
+    const wintimer::TimerResolution timerResolution;  // 1 ms tick for the run (as p2win)
 #endif
     if (argc < 3 || std::string(argv[1]) != "--allow-loopback-and-recover") {
         std::fprintf(stderr, "usage: p2dev --allow-loopback-and-recover SECONDS [key=value ...]\n");
@@ -99,7 +101,11 @@ int main(int argc, char** argv) {
         P2Config c = cfg;
         c.seed = seeds[i];
         c.input = InputSource::device;
+#ifdef _WIN32
+        s.eng = std::make_unique<P2Engine>(*s.dev, c, MonotonicClock{nullptr, steadyUs}, Sleeper{nullptr, wintimer::winSleep});
+#else
         s.eng = std::make_unique<P2Engine>(*s.dev, c);
+#endif
         s.eng->setTrace(&s.tr);  // ring, pull, core, enqueue, produced (other logs)
     }
     if (!A.eng->connect(*B.eng) || !B.eng->connect(*A.eng)) { std::fprintf(stderr, "loopback setup failed\n"); return 2; }
@@ -111,7 +117,11 @@ int main(int argc, char** argv) {
         s->eng->start();
         std::this_thread::sleep_for(std::chrono::microseconds(2667));  // B half a period later
     }
+#ifdef _WIN32
+    const double cpu0 = wintimer::processCpuSeconds();  // std::clock() is wall time on MSVC
+#else
     const auto cpu0 = std::clock();
+#endif
     bool stopped = false;
     for (;;) {
         const U now = steadyUs(nullptr);
@@ -153,7 +163,11 @@ int main(int argc, char** argv) {
     }
     for (auto* s : S) s->nonZeroAfterStop = s->dev->nonZero;
     const double wall = double(steadyUs(nullptr) - t0) / 1e6;
+#ifdef _WIN32
+    const double cpuPct = 100.0 * (wintimer::processCpuSeconds() - cpu0) / wall;
+#else
     const double cpuPct = 100.0 * double(std::clock() - cpu0) / CLOCKS_PER_SEC / wall;
+#endif
     for (auto* s : S) s->eng->stopWorkers();
     for (auto* s : S) s->eng->close();
     long maxrssKb = 0;  // Windows port: not measured there (printed as 0)

@@ -31,6 +31,7 @@
 #include "Measure.hpp"
 #include "device/SimDevice.hpp"
 #include "device/JuceWasapi.hpp"
+#include "WinTimer.hpp"
 
 #include <timeapi.h>
 #include <avrt.h>
@@ -54,34 +55,8 @@ using U = std::uint64_t;
 
 namespace {
 
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
-#endif
-// Worker waits: a high-resolution waitable timer per thread (Windows 10
-// 1803+), as the Stage 4.5.3c-2a producer; Sleep() wakes 1-2 ms late even
-// with timeBeginPeriod(1). Coarse sleep to 0.5 ms before the time, then
-// yield (hybrid) or one more short timer wait (sleep).
-HANDLE waitTimer() {
-    thread_local const HANDLE t = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    return t;
-}
-void timerSleepUs(U us) {
-    const HANDLE t = waitTimer();
-    LARGE_INTEGER due;
-    due.QuadPart = -std::max<LONGLONG>(1, LONGLONG(us) * 10);  // relative, 100 ns units
-    if (t && SetWaitableTimer(t, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(t, INFINITE);
-    else SwitchToThread();
-}
-void winSleep(void*, U until, Wake wake) {
-    for (;;) {
-        const U now = steadyUs(nullptr);
-        if (now >= until) return;
-        const U left = until - now;
-        if (left > 700) timerSleepUs(left - 500);
-        else if (wake == Wake::hybrid) SwitchToThread();
-        else { timerSleepUs(left); return; }
-    }
-}
+// Worker waits: wintimer::winSleep (tools/WinTimer.hpp).
+using wintimer::winSleep;
 int joinMmcss() {
     DWORD task = 0;
     return AvSetMmThreadCharacteristicsW(L"Pro Audio", &task) != nullptr ? 1 : 0;

@@ -132,6 +132,9 @@ if(JAE_BUILD_TOOLS)
     add_executable(p2dev tools/p2dev.cpp)
     target_link_libraries(p2dev PRIVATE jae_engine)
     target_compile_options(p2dev PRIVATE ${jae_warnings})
+    if(WIN32)
+        target_link_libraries(p2dev PRIVATE winmm)  # timeBeginPeriod (tools/WinTimer.hpp)
+    endif()
     if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         # Real-time loopback: two threaded virtual devices, real AOO over loopback
         # UDP, synthetic PCM, explicit Recover, 18 s. Wall-clock: label realtime.
