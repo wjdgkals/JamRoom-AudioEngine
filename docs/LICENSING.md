@@ -16,7 +16,7 @@
 
 | 구성 | 버전·출처 | 라이선스 | 들어가는 산출물 | 수정 |
 |---|---|---|---|---|
-| AOO | SonoBus `35f1062` `deps/aoo` | BSD 3조항("Standard Improved BSD") | 모든 실행 파일 | 없음 |
+| AOO | SonoBus `35f1062` `deps/aoo` | BSD 3조항("Standard Improved BSD") | 모든 실행 파일 | `lib/src/source.cpp` 1줄(Stage 4.5.5d): `send_format()`의 alloca 크기를 `sizeof(aoo::endpoint)`에서 `sizeof(aoo::sink_desc)`로 고침. 받은 원본은 그대로 두고 빌드 트리의 사본에 적용(`cmake/AooPatch.cmake`) |
 | oscpack | SonoBus `35f1062` `deps/aoo/deps/oscpack` | MIT 계열 | 모든 실행 파일 | 없음 |
 | JUCE 7.0.8: core, events, audio_basics, audio_devices | SonoBus `35f1062` `deps/juce` | ISC | Windows `p2win`, `device_juce` | 기본 없음. ASIO 로컬 빌드에서만 `juce_ASIO_windows.cpp` 선언 10곳 형식 변경(`tools/asio/asio_compat.py`) |
 | zlib 1.2.3 | JUCE `juce_core` 내장 | zlib | Windows JUCE 대상 | 없음 |

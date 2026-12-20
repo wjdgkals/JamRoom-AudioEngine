@@ -52,11 +52,13 @@ add_library(jamroom_audio_core STATIC
     src/core/audio_core.cpp src/core/engine_control.cpp src/core/control_client.cpp src/core/v1_compat.cpp)
 target_include_directories(jamroom_audio_core PUBLIC include)
 
-# ------------------------------------------- AOO (pinned, unmodified, PCM only)
+# ------------------------------- AOO (pinned, PCM only; one-line fix: cmake/AooPatch.cmake)
+include(cmake/AooPatch.cmake)
+jae_aoo_patched_source(${JAE_AOO_DIR} JAE_AOO_SOURCE_CPP)
 add_library(jae_aoo STATIC
     ${JAE_AOO_DIR}/lib/src/codec_pcm.cpp ${JAE_AOO_DIR}/lib/src/common.cpp
     ${JAE_AOO_DIR}/lib/src/net_utils.cpp ${JAE_AOO_DIR}/lib/src/sync.cpp
-    ${JAE_AOO_DIR}/lib/src/time.cpp ${JAE_AOO_DIR}/lib/src/source.cpp
+    ${JAE_AOO_DIR}/lib/src/time.cpp ${JAE_AOO_SOURCE_CPP}
     ${JAE_AOO_DIR}/lib/src/sink.cpp
     ${JAE_AOO_DIR}/deps/oscpack/osc/OscOutboundPacketStream.cpp
     ${JAE_AOO_DIR}/deps/oscpack/osc/OscReceivedElements.cpp

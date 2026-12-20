@@ -21,7 +21,9 @@
 
 ## 컴파일되는 외부 파일
 
-- AOO: `lib/src/codec_pcm.cpp`, `common.cpp`, `net_utils.cpp`, `sync.cpp`, `time.cpp`, `source.cpp`, `sink.cpp`
+- AOO: `lib/src/codec_pcm.cpp`, `common.cpp`, `net_utils.cpp`, `sync.cpp`, `time.cpp`, `source.cpp`(수정 1줄, 아래), `sink.cpp`
+
+AOO 수정(Stage 4.5.5d): `source::send_format()`이 알릴 싱크 목록의 스택 사본을 `sizeof(aoo::endpoint)`로 잡고 `aoo::sink_desc*`로 쓴다. MSVC에서는 `sink_desc`가 32바이트, `endpoint`가 24바이트라(GCC·Clang·MinGW는 둘 다 24바이트) 형식 메시지를 받을 싱크가 한 번에 5개 이상이면 버퍼를 넘어 쓴다. Windows에서 8명 결정적 시험이 `0xC0000264`(공유 잠금 해제 실패)로 끝난 원인이다. `cmake/AooPatch.cmake`가 체크섬 검사를 마친 원본을 읽어 그 한 줄만 `sizeof(aoo::sink_desc)`로 바꾼 사본을 빌드 트리에 쓰고, 그 사본을 컴파일한다. 원문이 정확히 한 번 나오지 않으면 구성이 실패한다. 받은 파일과 체크섬 목록은 바뀌지 않는다.
 - oscpack: `osc/OscOutboundPacketStream.cpp`, `osc/OscReceivedElements.cpp`, `osc/OscTypes.cpp`
 - JUCE(Windows): `juce_core`, `juce_events`, `juce_audio_basics`, `juce_audio_devices` 모듈 단위 빌드(JUCE CMake 규칙)
 

@@ -16,6 +16,7 @@ built from this repository must include this file and those texts.
 - Compiled: `lib/src/{codec_pcm,common,net_utils,sync,time,source,sink}.cpp` and their headers. PCM codec only (`USE_CODEC_OPUS=0`); the Opus codec, client and server are not compiled.
 - Copyright (c) 2010-Now Winfried Ritsch, Christof Ressi and others.
 - License: "Standard Improved BSD License" (3-clause). Text: `third_party/licenses/AOO-LICENSE.txt`.
+- Modified: one line of `lib/src/source.cpp` (`source::send_format()` sized its stack copy of the sink list by `aoo::endpoint` instead of `aoo::sink_desc`, a buffer overflow under MSVC). Applied at configure time to a copy in the build tree by `cmake/AooPatch.cmake`; the fetched files are unchanged.
 
 ## oscpack — all builds
 
