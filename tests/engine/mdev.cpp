@@ -16,6 +16,7 @@
 // coefficients estimate the gain and pan the personal mix applied.
 #include "P2Engine.hpp"
 #include "MultiMeasure.hpp"
+#include "WinCrash.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -335,6 +336,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { std::fprintf(stderr, "winsock\n"); return 2; }
+    jamroom::audio::testing::installCrashReport();
 #endif
     aoo_initialize();
     std::map<std::string, std::function<void()>> tests;
@@ -645,6 +647,7 @@ int main(int argc, char** argv) {
     for (auto& n : names) {
         auto it = tests.find(n);
         if (it == tests.end()) { std::printf("unknown scenario %s\n", n.c_str()); return 2; }
+        std::fprintf(stderr, "SCENARIO %s\n", n.c_str());
         it->second();
     }
     std::printf("SUMMARY failures=%d\n", failures);
