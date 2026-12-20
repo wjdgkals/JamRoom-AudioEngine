@@ -15,6 +15,7 @@
 // at >= 0.8 (with one participant this is the vdev criterion). The fitted
 // coefficients estimate the gain and pan the personal mix applied.
 #include "P2Engine.hpp"
+#include "MultiMeasure.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -237,188 +238,23 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
 
 // --------------------------------------------------------------- analysis
 
-static bool solve(std::vector<double>& m, std::vector<double>& b, std::size_t k) {
-    for (std::size_t c = 0; c < k; ++c) {
-        std::size_t piv = c;
-        for (std::size_t r = c + 1; r < k; ++r) if (std::fabs(m[r * k + c]) > std::fabs(m[piv * k + c])) piv = r;
-        if (std::fabs(m[piv * k + c]) < 1e-12) return false;
-        if (piv != c) {
-            for (std::size_t j = 0; j < k; ++j) std::swap(m[c * k + j], m[piv * k + j]);
-            std::swap(b[c], b[piv]);
-        }
-        for (std::size_t r = 0; r < k; ++r) {
-            if (r == c) continue;
-            const double f = m[r * k + c] / m[c * k + c];
-            for (std::size_t j = c; j < k; ++j) m[r * k + j] -= f * m[c * k + j];
-            b[r] -= f * b[c];
-        }
-    }
-    for (std::size_t c = 0; c < k; ++c) b[c] /= m[c * k + c];
-    return true;
-}
+using PerSource = multimeasure::Source;
+using Analysis = multimeasure::Result;
 
-struct PerSource {
-    long lag{-1};
-    U checked{}, failed{};
-    double corrMin{1};
-    double gM{}, gL{}, gR{};  // mean fitted gain over identified blocks (mono, left, right)
-    double gMaxAbs{};         // largest |fitted gain| over all blocks (silence checks)
-    long lagMin{-1}, lagMax{-1};
-};
-struct Analysis {
-    std::vector<PerSource> src;
-    double residualWorst{};  // worst block NMSE of the full fit (mono)
-};
-
-// Output of `listener` against the given participants, global frames [from, to).
-// Each participant is modelled by three taps (lag-1, lag, lag+1): AOO's
-// dynamic resampling delays a stream by a fraction of a frame (linear
-// interpolation), which one integer lag cannot represent; with several
-// participants the unrepresented part of the others would stay in every
-// residual. Gain = sum of a participant's taps. Identified in a block: the
-// residual without the other participants' fitted parts is explained by the
-// participant's own taps with multiple correlation R >= 0.8. Lags are
-// searched at `searchAt` (default: from) and tracked +-2 frames per block.
+// Output of `listener` against the given participants, global frames [from,
+// to): tools/MultiMeasure.hpp (three taps per participant, R >= 0.8), without
+// re-acquisition (the scenarios' failed blocks are deliberate).
 static Analysis analyse(const Sim& s, std::size_t listener, const std::vector<std::size_t>& who, U from, U to, U searchAt = 0) {
-    if (!searchAt) searchAt = from;
     const auto& L = s.p[listener].dev->left;
     const auto& R = s.p[listener].dev->right;
-    const std::size_t k = who.size();
-    Analysis a;
-    a.src.resize(k);
-    if (L.size() < to) to = L.size();
     std::vector<float> mono(L.size());
     for (std::size_t i = 0; i < L.size(); ++i) mono[i] = 0.5f * (L[i] + R[i]);
-    auto x = [&](std::size_t q, U f, long lag) -> double {
-        const auto& P = s.p[who[q]];
-        const long long idx = (long long)f - lag - (long long)P.dev->inOffset;
-        return idx >= 0 && idx < (long long)P.ref.size() ? P.ref[std::size_t(idx)] : 0.0;
-    };
-    std::vector<long> lag(k, -1);
-    for (std::size_t q = 0; q < k; ++q) {
-        // Over 8192 frames the noise floor is ~0.011 (max over 9600 lags ~0.05);
-        // one of 7 equal signals gives ~0.38, a participant at -14 dB in a mix of 3 ~0.13.
-        double best = 0.08;
-        for (long l = 1; l < 9600 && U(l) < searchAt; ++l) {
-            double c = 0, pp = 0, yy = 0;
-            for (U i = 0; i < 8192 && searchAt + i < mono.size(); ++i) {
-                const double xv = x(q, searchAt + i, l), y = mono[searchAt + i];
-                c += xv * y; pp += xv * xv; yy += y * y;
-            }
-            const double r = pp > 0 && yy > 0 ? c / std::sqrt(pp * yy) : 0;
-            if (r > best) { best = r; lag[q] = l; }
-        }
-        a.src[q].lag = a.src[q].lagMin = a.src[q].lagMax = lag[q];
-    }
-    constexpr std::size_t T = 3;
-    const std::size_t K = k * T;
-    std::vector<double> m(K * K), bm(K), bl(K), br(K), gm(K), gl(K), gr(K);
-    std::vector<double> xs(256 * K), fit(256);
-    std::vector<U> idn(k, 0);
-    // Regress `y` on taps cols (256 x n, column-major in xs at offset), returns R (multiple correlation).
-    auto multiR = [&](const double* y, const double* cols, std::size_t n, double* coef) -> double {
-        double mm[9]{}, bb[3]{}, yy = 0;
-        for (U i = 0; i < 256; ++i) {
-            yy += y[i] * y[i];
-            for (std::size_t c = 0; c < n; ++c) {
-                bb[c] += cols[c * 256 + i] * y[i];
-                for (std::size_t d = 0; d < n; ++d) mm[c * n + d] += cols[c * 256 + i] * cols[d * 256 + i];
-            }
-        }
-        std::vector<double> M(mm, mm + n * n), B(bb, bb + n);
-        if (yy <= 0 || !solve(M, B, n)) return 0;
-        double ss = 0;
-        for (std::size_t c = 0; c < n; ++c) { ss += B[c] * bb[c]; if (coef) coef[c] = B[c]; }
-        return ss > 0 ? std::sqrt(std::min(1.0, ss / yy)) : 0;
-    };
-    for (U f0 = from; f0 + 256 <= to; f0 += 256) {
-        // Full fit at the current lags (absent participants: zero columns, pinned).
-        auto build = [&]() {
-            for (std::size_t q = 0; q < k; ++q)
-                for (std::size_t t = 0; t < T; ++t)
-                    for (U i = 0; i < 256; ++i)
-                        xs[(q * T + t) * 256 + i] = lag[q] >= 0 ? x(q, f0 + i, lag[q] - 1 + long(t)) : 0.0;
-            std::fill(m.begin(), m.end(), 0.0);
-            std::fill(bm.begin(), bm.end(), 0.0);
-            std::fill(bl.begin(), bl.end(), 0.0);
-            std::fill(br.begin(), br.end(), 0.0);
-            for (std::size_t c = 0; c < K; ++c) {
-                const double* xc = &xs[c * 256];
-                for (U i = 0; i < 256; ++i) { bm[c] += xc[i] * mono[f0 + i]; bl[c] += xc[i] * L[f0 + i]; br[c] += xc[i] * R[f0 + i]; }
-                for (std::size_t d = c; d < K; ++d) {
-                    const double* xd = &xs[d * 256];
-                    double v = 0;
-                    for (U i = 0; i < 256; ++i) v += xc[i] * xd[i];
-                    m[c * K + d] = m[d * K + c] = v;
-                }
-            }
-            for (std::size_t q = 0; q < k; ++q)
-                if (lag[q] < 0)
-                    for (std::size_t t = 0; t < T; ++t) {
-                        const std::size_t c = q * T + t;
-                        for (std::size_t d = 0; d < K; ++d) m[c * K + d] = m[d * K + c] = 0;
-                        m[c * K + c] = 1;
-                        bm[c] = bl[c] = br[c] = 0;
-                    }
-            auto m1 = m, m2 = m, m3 = m;
-            gm = bm; gl = bl; gr = br;
-            if (!solve(m1, gm, K) || !solve(m2, gl, K) || !solve(m3, gr, K)) {
-                std::fill(gm.begin(), gm.end(), 0.0); std::fill(gl.begin(), gl.end(), 0.0); std::fill(gr.begin(), gr.end(), 0.0);
-            }
-            for (U i = 0; i < 256; ++i) {
-                double v = 0;
-                for (std::size_t c = 0; c < K; ++c) v += gm[c] * xs[c * 256 + i];
-                fit[i] = v;
-            }
-        };
-        build();
-        std::vector<char> okBlock(k, 0);
-        for (std::size_t q = 0; q < k; ++q) {
-            auto& P = a.src[q];
-            ++P.checked;
-            if (lag[q] < 0) { ++P.failed; P.corrMin = 0; continue; }
-            // Residual without the other participants' fitted parts.
-            double res[256];
-            for (U i = 0; i < 256; ++i) {
-                double own = 0;
-                for (std::size_t t = 0; t < T; ++t) own += gm[q * T + t] * xs[(q * T + t) * 256 + i];
-                res[i] = mono[f0 + i] - fit[i] + own;
-            }
-            double bc = -1;
-            long bl2 = lag[q];
-            double cols[3 * 256];
-            for (long d = -2; d <= 2; ++d) {
-                const long l = lag[q] + d;
-                if (l < 1) continue;
-                for (std::size_t t = 0; t < T; ++t)
-                    for (U i = 0; i < 256; ++i) cols[t * 256 + i] = x(q, f0 + i, l - 1 + long(t));
-                const double r = multiR(res, cols, T, nullptr);
-                // Prefer the centred lag on ties (the outer taps carry the fraction).
-                if (r > bc + 1e-9 || (std::fabs(r - bc) <= 1e-9 && std::labs(d) < std::labs(bl2 - lag[q]))) { bc = r; bl2 = l; }
-            }
-            if (bc >= 0.8) lag[q] = bl2;
-            P.corrMin = std::min(P.corrMin, bc);
-            P.lagMin = std::min(P.lagMin, lag[q]);
-            P.lagMax = std::max(P.lagMax, lag[q]);
-            if (bc < 0.8) ++P.failed; else okBlock[q] = 1;
-        }
-        build();  // final fit at the tracked lags
-        double e = 0, py = 0;
-        for (U i = 0; i < 256; ++i) {
-            e += (mono[f0 + i] - fit[i]) * (mono[f0 + i] - fit[i]);
-            py += double(mono[f0 + i]) * mono[f0 + i];
-        }
-        if (py > 1e-12) a.residualWorst = std::max(a.residualWorst, e / py);
-        for (std::size_t q = 0; q < k; ++q) {
-            double sm = 0, sl = 0, sr = 0;
-            for (std::size_t t = 0; t < T; ++t) { sm += gm[q * T + t]; sl += gl[q * T + t]; sr += gr[q * T + t]; }
-            a.src[q].gMaxAbs = std::max({a.src[q].gMaxAbs, std::fabs(sl), std::fabs(sr)});
-            if (okBlock[q]) { ++idn[q]; a.src[q].gM += sm; a.src[q].gL += sl; a.src[q].gR += sr; }
-        }
-    }
-    for (std::size_t q = 0; q < k; ++q)
-        if (idn[q]) { a.src[q].gM /= double(idn[q]); a.src[q].gL /= double(idn[q]); a.src[q].gR /= double(idn[q]); }
-    return a;
+    std::vector<multimeasure::Ref> refs;
+    for (auto q : who) refs.push_back({s.p[q].ref.data(), U(s.p[q].ref.size()), (long long)s.p[q].dev->inOffset});
+    multimeasure::Options o;
+    o.searchAt = searchAt;
+    o.reacquire = false;
+    return multimeasure::analyse(mono.data(), L.data(), R.data(), U(L.size()), refs, from, to, o);
 }
 
 static int failures = 0;
@@ -542,18 +378,18 @@ int main(int argc, char** argv) {
         print("mix-a", 0, who, w1);
         const auto w2 = analyse(*s, 0, who, sec(14), sec(17.5));
         print("mix-b", 0, who, w2);
-        auto near = [](double v, double want) { return std::fabs(v - want) < 0.01; };
-        expect(clean(w1.src[0]) && near(w1.src[0].gL, 0.5) && near(w1.src[0].gR, 0.5), "mix: participant 1 at gain 0.5 on both channels");
-        expect(clean(w1.src[1]) && near(w1.src[1].gL, 1.0) && near(w1.src[1].gR, 0.0), "mix: participant 2 panned hard left (L 1, R 0)");
+        auto approx = [](double v, double want) { return std::fabs(v - want) < 0.01; };
+        expect(clean(w1.src[0]) && approx(w1.src[0].gL, 0.5) && approx(w1.src[0].gR, 0.5), "mix: participant 1 at gain 0.5 on both channels");
+        expect(clean(w1.src[1]) && approx(w1.src[1].gL, 1.0) && approx(w1.src[1].gR, 0.0), "mix: participant 2 panned hard left (L 1, R 0)");
         expect(w1.src[2].failed == w1.src[2].checked && w1.src[2].gMaxAbs < 0.01, "mix: participant 3 muted: absent from every block");
-        expect(clean(w2.src[2]) && near(w2.src[2].gL, 1.0) && near(w2.src[2].gR, 1.0), "mix: participant 3 back at unity after unmute");
-        expect(clean(w2.src[0]) && near(w2.src[0].gL, 0.5) && clean(w2.src[1]) && near(w2.src[1].gR, 0.0),
+        expect(clean(w2.src[2]) && approx(w2.src[2].gL, 1.0) && approx(w2.src[2].gR, 1.0), "mix: participant 3 back at unity after unmute");
+        expect(clean(w2.src[0]) && approx(w2.src[0].gL, 0.5) && clean(w2.src[1]) && approx(w2.src[1].gR, 0.0),
                "mix: participants 1 and 2 keep their mix (unmute of 3 touches only 3)");
         expect(w1.residualWorst < 1e-3 && w2.residualWorst < 1e-3, "mix: nothing but the fitted participants in the output (residual NMSE < 1e-3)");
         // The other listeners' mixes are untouched (personal mix).
         const auto other = analyse(*s, 1, others(4, 1), sec(11), sec(13.4));
         bool unity = true;
-        for (const auto& p : other.src) unity &= clean(p) && near(p.gL, 1.0) && near(p.gR, 1.0);
+        for (const auto& p : other.src) unity &= clean(p) && approx(p.gL, 1.0) && approx(p.gR, 1.0);
         expect(unity, "mix: listener 1 hears everyone at unity (listener 0's mix is personal)");
         if (const auto* st = o.find(idState, Outcome::applied)) {
             SourceHandle h0{}, h2{};
@@ -710,8 +546,8 @@ int main(int argc, char** argv) {
                "reuse: before removal participant 3 played at gain 0.3, pan 0.7 (L 0.09, R 0.3)");
         const auto a2 = analyse(*s, 0, {1, 2, 4}, sec(13.5), sec(17.5));  // participant 4 sends from its Recover (~13.01 s)
         print("reuse-new", 0, {1, 2, 4}, a2);
-        auto near = [](double v, double want) { return std::fabs(v - want) < 0.01; };
-        expect(clean(a2.src[2]) && near(a2.src[2].gL, 1.0) && near(a2.src[2].gR, 1.0),
+        auto approx = [](double v, double want) { return std::fabs(v - want) < 0.01; };
+        expect(clean(a2.src[2]) && approx(a2.src[2].gL, 1.0) && approx(a2.src[2].gR, 1.0),
                "reuse: the new participant plays at the default mix (gain 0.3 / pan 0.7 of the previous one not inherited)");
         expect(clean(a2.src[0]) && clean(a2.src[1]) && clean(gone.src[0]) && clean(gone.src[1]),
                "reuse: participants 1 and 2 unaffected by the removal and the reuse");

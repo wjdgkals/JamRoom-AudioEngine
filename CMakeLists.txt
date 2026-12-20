@@ -143,6 +143,17 @@ if(JAE_BUILD_TOOLS)
     if(WIN32)
         target_link_libraries(p2dev PRIVATE winmm)  # timeBeginPeriod (tools/WinTimer.hpp)
     endif()
+    # Stage 4.5.5d: N participants in a full mesh, same fixture and criteria.
+    add_executable(p2multi tools/p2multi.cpp)
+    target_link_libraries(p2multi PRIVATE jae_engine)
+    target_compile_options(p2multi PRIVATE ${jae_warnings})
+    if(WIN32)
+        target_link_libraries(p2multi PRIVATE winmm psapi)  # timeBeginPeriod; peak working set
+    endif()
+    if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
+        add_test(NAME engine_multi_realtime COMMAND p2multi --allow-loopback-and-recover 4 20)
+        set_tests_properties(engine_multi_realtime PROPERTIES TIMEOUT 300 LABELS realtime)
+    endif()
     if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         # Real-time loopback: two threaded virtual devices, real AOO over loopback
         # UDP, synthetic PCM, explicit Recover, 18 s. Wall-clock: label realtime.

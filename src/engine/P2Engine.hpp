@@ -82,6 +82,7 @@ public:
     static constexpr Sock invalid = -1;
 #endif
     unsigned sent{}, received{}, errors{};
+    std::uint64_t sentBytes{}, receivedBytes{};  // 4.5.5d: payload bytes (network throughput)
 
     Port() = default;
     Port(const Port&) = delete;
@@ -127,7 +128,7 @@ public:
         auto& e = *static_cast<Endpoint*>(ctx);
         auto& p = *e.port;
         const int rc = int(::sendto(p.fd_, bytes, n, 0, reinterpret_cast<const sockaddr*>(&e.to), sizeof(e.to)));
-        if (rc == n) ++p.sent; else ++p.errors;
+        if (rc == n) { ++p.sent; p.sentBytes += std::uint64_t(n); } else ++p.errors;
         return rc;
     }
     // handle(data, size, sender address)
@@ -146,6 +147,7 @@ public:
                 break;
             }
             ++received;
+            receivedBytes += std::uint64_t(size);
             handle(data, size, from);
         }
     }
