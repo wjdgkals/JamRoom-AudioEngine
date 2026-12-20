@@ -2,8 +2,8 @@
 // Stage 4.5.5c CP4: Windows research shell for the P2 direct AOO engine on a
 // real device (JUCE WASAPI shared/exclusive, or ASIO in a build with the
 // official SDK supplied locally). Research only: not the product engine, no
-// UI, no SonoBus processor. NOT TESTED on Windows (no Windows build or
-// device run in this stage; see docs/PC_TEST_GUIDE.md).
+// UI, no SonoBus processor. Builds under MSVC in Windows CI; NOT TESTED on
+// a real device (see docs/PC_TEST_GUIDE.md).
 //
 //   p2win list
 //   p2win run --allow-loopback-and-recover type=wasapi-shared device="<exact output name>" [key=value ...]

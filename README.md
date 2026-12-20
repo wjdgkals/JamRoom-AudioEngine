@@ -2,7 +2,7 @@
 
 A low-latency audio engine for online jamming: a shared Audio Core (personal mix, output ceiling, explicit Recover/Stop), a device layer (`DeviceSession`, device timeline, input path), and the **P2 engine**, which sends and receives PCM directly with [AOO](https://git.iem.at/aoo/aoo) over UDP from separate TX/RX workers clocked by the audio device. It runs against a threaded virtual device, a deterministic virtual-time device and, on Windows, a JUCE WASAPI adapter.
 
-> Status: research engine. Linux build and tests pass; **the Windows MSVC build and all real-device tests are NOT TESTED yet.** License: GPL-3.0-or-later, see `LICENSE` and `docs/LICENSING.md`.
+> Status: research engine. Linux and Windows (MSVC x64) CI pass: build, 56 device-free tests, JUCE WASAPI adapter tests and the real-time UDP loopback (see `docs/TESTING.md`). **Real audio devices and ASIO are NOT TESTED yet.** License: GPL-3.0-or-later, see `LICENSE` and `docs/LICENSING.md`.
 
 ## Build
 
