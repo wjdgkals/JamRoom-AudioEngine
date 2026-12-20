@@ -7,8 +7,12 @@
 name: Multi-participant real-time
 
 on:
-  workflow_dispatch:
+  workflow_dispatch:  # once this file is on the default branch
     inputs:
+      os_list:
+        description: Runner images (JSON list)
+        type: string
+        default: '["ubuntu-24.04", "windows-2022"]'
       repeats4:
         description: Runs of the 4-participant configuration (main target)
         type: string
@@ -22,23 +26,41 @@ on:
         type: string
         default: "20"
       long_seconds:
-        description: One 4-participant long run after every short 4-participant run passed (0 = none)
+        description: One 4-participant long run after every short run passed (0 = none)
+        type: string
+        default: "120"
+  workflow_call:  # from linux.yml / windows.yml (input multi), usable from any branch
+    inputs:
+      os_list:
+        description: Runner images (JSON list)
+        type: string
+        default: '["ubuntu-24.04", "windows-2022"]'
+      repeats4:
+        description: Runs of the 4-participant configuration (main target)
+        type: string
+        default: "10"
+      repeats_other:
+        description: Runs of the 2, 3 and 6-participant configurations
+        type: string
+        default: "3"
+      seconds:
+        description: Length of one short run (seconds)
+        type: string
+        default: "20"
+      long_seconds:
+        description: One 4-participant long run after every short run passed (0 = none)
         type: string
         default: "120"
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   realtime:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-24.04, windows-2022 ]
+        os: ${{ fromJSON(inputs.os_list) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:

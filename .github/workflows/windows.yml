@@ -5,6 +5,11 @@ name: Windows
 
 on:
   workflow_dispatch:
+    inputs:
+      multi:
+        description: Also run the multi-participant real-time series (multi.yml, Stage 4.5.5d)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,3 +52,9 @@ jobs:
             juce.log
             loopback.log
             build/Testing/Temporary/LastTest.log
+
+  multi:
+    if: ${{ inputs.multi }}
+    uses: ./.github/workflows/multi.yml
+    with:
+      os_list: '["windows-2022"]'

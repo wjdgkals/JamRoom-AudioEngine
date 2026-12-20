@@ -9,6 +9,10 @@ on:
         description: Also run ASan/UBSan and TSan (slower)
         type: boolean
         default: false
+      multi:
+        description: Also run the multi-participant real-time series (multi.yml, Stage 4.5.5d)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -66,3 +70,9 @@ jobs:
         run: ctest --test-dir build -LE realtime -V --timeout 1800 2>&1 | tee san.log; exit ${PIPESTATUS[0]}
       - name: No sanitizer report in the output
         run: "! grep -E 'runtime error|ERROR: AddressSanitizer|ERROR: LeakSanitizer|WARNING: ThreadSanitizer' san.log"
+
+  multi:
+    if: ${{ inputs.multi }}
+    uses: ./.github/workflows/multi.yml
+    with:
+      os_list: '["ubuntu-24.04"]'
