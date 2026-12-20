@@ -9,14 +9,14 @@ P2 엔진은 오디오 장치 콜백과 AOO 송수신을 분리한 저지연 합
         │  capture(ins,n) → render(outs,n)          [장치 스레드, RT]
  DeviceSession: 잠금 시작, 결함, 마감, gate, timeline.publish
    ├─ CaptureFeed → InputPath.capture + 캡처 프레임 수(원자)
-   ├─ SourceFeed  → FrameQueue.read(출력 위치, n) → Packet.a
+   ├─ SourceFeed  → 슬롯마다 FrameQueue.read(출력 위치, n) → Packet.planes[슬롯]
    └─ VirtualDevice(Audio Core): 개인 믹스, 출력 천장 0.5, Recover/Stop
  DeviceTimeline ── StreamClock(비RT 리더: TX·RX 작업자마다 하나)
  TX 작업자: 캡처 프레임 ≥ (s+1)·B → InputPath.pull(B)
             → aoo_source_process(tag = 적분형 스트림 시각) → UDP
  RX 작업자: 수신 틱 k의 기한 = clock.timeUs(k·B) + B/4
-            → aoo_sink_process(tag = 그 스트림 시각)
-            → FrameQueue.write(출력 위치 (k+L)·B)
+            → 슬롯마다 aoo_sink_process(tag = 그 스트림 시각, 틱당 태그 하나)
+            → 슬롯 FrameQueue.write(출력 위치 (k+L)·B)
  소유자: open/start/stop/restart/Recover/Stop, 상태 보고
 ```
 
@@ -27,7 +27,7 @@ P2 엔진은 오디오 장치 콜백과 AOO 송수신을 분리한 저지연 합
 | Windows 어댑터 | `platform/windows/device/JuceWasapi.hpp`(JUCE 7 WASAPI, 선택적 ASIO) | JUCE 장치·메시지 |
 | P2 엔진 | `src/engine/P2Engine.hpp`: Port(루프백 UDP), FrameQueue, StreamClock, TagAxis, P2Engine | TX·RX·소유자 |
 | 실시간 가상 장치 | `platform/windows/device/SimDevice.hpp` | 가상 장치 |
-| 측정 | `tools/Measure.hpp`(식별 신호 추적, 종단 지연) | 소유자 |
+| 측정 | `tools/Measure.hpp`(1:1 식별 신호 추적, 종단 지연), `tools/MultiMeasure.hpp`(다중 참가자 동시 식별) | 소유자 |
 
 ## 2. 실시간 경계
 
@@ -68,3 +68,14 @@ P2 엔진은 오디오 장치 콜백과 AOO 송수신을 분리한 저지연 합
 - 출력 레벨은 −60…−12 dBFS로 제한된다(기본 −30).
 - MSVC 빌드는 Windows CI에서 확인했다. 실제 장치 실행은 **NOT TESTED**다. 시험 절차는 `docs/PC_TEST_GUIDE.md`에 있다.
 - Windows에서 작업자 대기는 고해상도 대기 타이머(`tools/WinTimer.hpp`)를 쓴다. 기본 타이머 틱(약 15.6 ms)으로는 5.3 ms 주기를 지킬 수 없다.
+
+## 7. 다중 참가자(Stage 4.5.5d)
+
+자세한 설계와 후보 비교: `docs/MULTIPEER.md`.
+
+- 엔진 하나 = 참가자 슬롯 최대 8개(`P2Config::peers`, 참가자 9명). Audio Core는 슬롯 수 + 1개 소스로 준비한다(재사용 시 새 소스를 먼저 등록할 여유 1개). 코어 한도 32는 용량이며 성능 보장이 아니다.
+- 송신: AOO source 하나가 한 번 인코딩해 슬롯마다 sink를 추가해 보낸다. 수신: 슬롯마다 AOO sink, FrameQueue, 통계. 작업자는 참가자 수와 무관하게 TX 하나, RX 하나다. 비연결 UDP 소켓에서 송신자 주소로 슬롯을 고른다. 모르는 주소의 패킷은 버리고 센다(`txUnknown`, `rxUnknown`).
+- 슬롯 수명: `ctl = epoch<<2 | 상태`(vacant, active, removing). 소유자가 `addPeer`·`removePeer`로 epoch를 올리고, 두 작업자가 각자 다음 단계에서 이를 반영해 확인(ack)한다. `reap`은 두 확인이 끝난 슬롯의 sink만 해제한다. FrameQueue 워드에 epoch 하위 16비트가 들어 있어, 장치는 현재 epoch가 아닌 PCM을 재생하지 않는다.
+- 개인 믹스: 슬롯마다 Audio Core 소스 하나(gain, pan, mute, 계량기). 명령은 참가자의 현재 `SourceHandle`로만 받는다. 슬롯이 재사용되면 새 소스(새 incarnation)가 만들어져 이전 참가자의 설정을 물려받지 않고, 이전 핸들의 명령은 `staleSource`로 거부된다.
+- 안전 계약은 그대로다. 한 슬롯의 공급 부족은 그 슬롯만 0으로 만든다. 모든 슬롯이 준비되지 않으면 `noReadySources`로 전체 출력이 잠기고, 명시적 Recover만 연다. ready 슬롯이 하나도 없으면 Recover는 `streamNotReady`로 거부된다(새 참가자는 합류 후 Recover).
+- 슬롯 재사용 시 장치 스레드가 진행 중이던 콜백 하나의 통계가 새 참가자 통계에 섞일 수 있다(통계만, PCM은 epoch로 걸러짐).

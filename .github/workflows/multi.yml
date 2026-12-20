@@ -26,7 +26,7 @@ on:
         type: string
         default: "20"
       long_seconds:
-        description: One 4-participant long run after every short run passed (0 = none)
+        description: One 4-participant long run after every short 4-participant run passed (0 = none)
         type: string
         default: "120"
   workflow_call:  # from linux.yml / windows.yml (input multi), usable from any branch
@@ -48,7 +48,7 @@ on:
         type: string
         default: "20"
       long_seconds:
-        description: One 4-participant long run after every short run passed (0 = none)
+        description: One 4-participant long run after every short 4-participant run passed (0 = none)
         type: string
         default: "120"
 
@@ -91,6 +91,7 @@ jobs:
             if [ "$RUNNER_OS" = "Windows" ]; then echo "cpus=$NUMBER_OF_PROCESSORS"; else echo "cpus=$(nproc)"; fi
           } | tee runner.log
       - name: Short runs (2, 3, 4, 6 participants)
+        id: short
         run: |
           mkdir -p logs
           bin=build/p2multi; [ "$RUNNER_OS" = "Windows" ] && bin=build/Release/p2multi.exe
@@ -107,11 +108,12 @@ jobs:
             fi
           }
           for r in $(seq 1 "$REPEATS4"); do run 4 "$r" "$SECONDS_SHORT"; done
+          echo "fail4=$fail" >> "$GITHUB_OUTPUT"  # the long run depends on these only
           for n in 2 3 6; do for r in $(seq 1 "$REPEATS_OTHER"); do run "$n" "$r" "$SECONDS_SHORT"; done; done
           echo "short_failures=$fail" | tee -a runs.log
           exit $fail
-      - name: Long run (4 participants, only after every short run passed)
-        if: ${{ success() && inputs.long_seconds != '0' }}
+      - name: Long run (4 participants, only after every short 4-participant run passed)
+        if: ${{ !cancelled() && steps.short.outputs.fail4 == '0' && inputs.long_seconds != '0' }}
         run: |
           bin=build/p2multi; [ "$RUNNER_OS" = "Windows" ] && bin=build/Release/p2multi.exe
           rc=0
