@@ -202,27 +202,10 @@ jobs:
           exit $fail
       - name: 6-participant analysis series (Stage 4.5.5f CP8; recorded, not gating)
         if: ${{ !cancelled() && inputs.analysis6 }}
-        continue-on-error: true
         run: |
-          bin=build/p2multi; [ "$RUNNER_OS" = "Windows" ] && bin=build/Release/p2multi.exe
-          fail=0
-          run() {  # name, options...
-            local name="$1"; shift
-            for r in 1 2; do
-              local out="logs/a6_${name}_r$r.txt" rc=0
-              "$bin" --allow-loopback-and-recover 6 20 "$@" > "$out" 2>&1 || rc=$?
-              echo "a6=$name run=$r rc=$rc $(grep -E '^(process|diag|summary)' "$out" | tr '\n' ' ' || true)" | tee -a analysis6.log
-              grep -E '^vdev' "$out" | tee -a analysis6.log || true
-              grep -E '^peer=' "$out" | grep -oE 'peer=p[0-9]+|rx_wake_late_max_us=[0-9]+|rx_wake_late_ticks=[0-9]+|rx_tick_mean_us=[0-9.]+|rx_tick_max_us=[0-9]+|sim_late=[0-9]+' | paste -sd' ' | tee -a analysis6.log || true
-              [ $rc -ne 0 ] && fail=$((fail + 1))
-            done
-          }
-          run default
-          run vdev_sleep vdev_spin_us=0
-          run no_mmcss mmcss=0
-          run no_guard occ=0
-          echo "analysis6_failures=$fail" | tee -a analysis6.log
-          exit $fail
+          bin=build/p2multi
+          if [ "$RUNNER_OS" = "Windows" ]; then bin=build/Release/p2multi.exe; fi
+          bash tools/analysis6.sh "$bin"
       - name: Keep text logs only (no executables)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
