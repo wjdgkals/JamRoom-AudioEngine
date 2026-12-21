@@ -47,8 +47,8 @@
 // A failed block of another sender at the faulted listener, during the
 // fault, that the engine played whole is `interfered` (the fault disturbs the
 // joint identification): reported apart, neither delivered nor failed.
-// CPU and memory are the whole process: the virtual devices, the traces and
-// the analysis buffers are included.
+// CPU and memory are the whole process: the virtual devices, the traces, before
+// allocation of the offline analysis buffers.
 // Exit: 0 every target held; 3 a target failed; 2 setup error.
 //   verdict: each direction's normal blocks identified >= 99.9 %, no output
 //     lock after Recover, no sample over the ceiling, silence after Stop, no
@@ -160,7 +160,7 @@ static int joinMmcss() {
 }
 #endif
 static double pct(std::vector<double>& v, double q) {
-    if (v.empty()) return 0;
+    if (v.empty()) return measure::Summary::unavailable;
     return v[std::min(v.size() - 1, std::size_t(double(v.size()) * q))];
 }
 // First output frame handed at or after steady time `us` (listener's handoff log).
@@ -452,7 +452,9 @@ int main(int argc, char** argv) {
         for (U f = 0; f < ref[std::size_t(i)].size(); ++f) ref[std::size_t(i)][f] = trace::ident(S[std::size_t(i)].seed, f, amp);
     }
     bool ok = churnOk, strict = churnOk;
-    double worstDelivery = 100, latMaxAll = 0, growthMax = 0;
+    double worstDelivery = 100, worstRaw = 100, latMaxAll = 0, growthMax = 0;
+    U planned = 0, matched = 0, captureMissing = 0, uncovered = 0;
+    unsigned timedDirections = 0, growingDirections = 0;
     U excessDropsAll = 0;
     std::vector<double> allLat;
     const U period = e0.periodUs();
@@ -535,6 +537,11 @@ int main(int argc, char** argv) {
             const auto& o0 = s.slotOpen[std::size_t(j)];
             const auto& o1 = s.slotStop[std::size_t(j)];
             const auto& B = blocks[q];
+            const U expected = to > from ? (to - from) / 256 : 0;
+            peerOk &= expected > 0 && B.size() == expected && r.missingCapture == 0;
+            planned += expected;
+            matched += r.checked - r.failed;
+            captureMissing += r.missingCapture;
             U interfered = 0, silencedOut = 0;
             U normal = 0, normalOk = 0, fb = 0, fFailed = 0, unplayed = 0, playedFail = 0, wide = 0, stall = 0, rxl = 0;
             for (std::size_t b = 0; b < B.size(); ++b) {
@@ -542,7 +549,9 @@ int main(int argc, char** argv) {
                 ++normal;
                 if (B[b].second) { ++normalOk; continue; }
                 const U f0 = B[b].first;
+                if (f0 + 256 > s.tr.output.count()) continue; // missing trace, not evidence of silence
                 const int pf = play.played(f0, f0 + 256, unsigned(slot));
+                if (pf < 0) ++uncovered;
                 // Another sender's fault at this listener disturbs the joint fit
                 // (AOO zero fill, partial blocks): played whole, so not a loss
                 // of this sender. Counted apart, not as delivered or failed.
@@ -563,7 +572,13 @@ int main(int argc, char** argv) {
             diagSilenced += silencedOut;
             diagFailed += normal - normalOk; diagUnplayed += unplayed; diagPlayed += playedFail; diagWide += wide; diagStall += stall; diagRxLate += rxl;
             const double delivery = normal ? 100.0 * double(normalOk) / double(normal) : 0.0;
+            const double raw = normal + interfered ? 100.0 * double(normalOk) / double(normal + interfered) : 0;
+            worstRaw = std::min(worstRaw, raw);
             auto& L = lat[q];
+            timedDirections += !L.empty();
+            std::printf("coverage%s %s->%s planned=%llu identified_all=%llu capture_missing=%llu raw_normal_pct=%.4f adjusted_normal_pct=%.4f latency_status=%s\n",
+                        label, S[std::size_t(j)].name.c_str(), s.name.c_str(), (ull)expected, (ull)(r.checked - r.failed),
+                        (ull)r.missingCapture, raw, delivery, L.empty() ? "NA" : "ok");
             std::sort(L.begin(), L.end());
             allLat.insert(allLat.end(), L.begin(), L.end());
             const U aheadN = o1.aheadN - o0.aheadN;
@@ -587,7 +602,7 @@ int main(int argc, char** argv) {
                         "failed_near_stall=%llu failed_near_rx_late=%llu\n",
                         label, S[std::size_t(j)].name.c_str(), s.name.c_str(), slot, (ull)normal, (ull)normalOk, delivery, r.corrMin,
                         r.lagMin, r.lagMax, r.lagEnd, (ull)r.reacquired, r.gM, L.size(), pct(L, 0.5), pct(L, 0.95), pct(L, 0.99),
-                        L.empty() ? 0.0 : L.back(), L.empty() ? 0.0 : L.front(), (ull)(o1.notReady - o0.notReady),
+                        L.empty() ? measure::Summary::unavailable : L.back(), L.empty() ? measure::Summary::unavailable : L.front(), (ull)(o1.notReady - o0.notReady),
                         (ull)(o1.missing - o0.missing), (ull)(o1.late - o0.late), (ull)(o1.busy - o0.busy),
                         (ull)(o1.overflow - o0.overflow), aheadN ? double(o1.aheadSum - o0.aheadSum) / double(aheadN) : 0.0,
                         (ull)(p.aheadMin.load() == ~U(0) ? 0 : p.aheadMin.load()), (ull)p.aheadMax.load(), (ull)fb, (ull)fFailed,
@@ -604,10 +619,12 @@ int main(int argc, char** argv) {
                 std::map<U, std::vector<double>> win;
                 for (const auto& [f, v] : latAt[q]) win[f / W].push_back(v);
                 double lo = 1e300, growth = 0;
+                unsigned validWindows = 0;
                 std::string meds;
                 for (auto& [k, v] : win) {
                     if (v.size() < 20) continue;
                     std::sort(v.begin(), v.end());
+                    ++validWindows;
                     const double m = pct(v, 0.5);
                     lo = std::min(lo, m);
                     growth = std::max(growth, m - lo);
@@ -615,6 +632,10 @@ int main(int argc, char** argv) {
                     std::snprintf(b, sizeof b, "%s%.2f", meds.empty() ? "" : ",", m);
                     meds += b;
                 }
+                if (validWindows < 2) {
+                    growth = measure::Summary::unavailable;
+                    if (growthLimit > 0) peerOk = false;
+                } else ++growingDirections;
                 std::printf("pairwin%s %s->%s win_s=%g medians_ms=%s growth_ms=%.3f corr_max_ppm=%.1f corr_ppm_end=%.1f guard_acts=%llu "
                             "excess_drops=%llu corr_ticks=%llu fill_mean=%.3f occ_ref=%llu\n",
                             label, S[std::size_t(j)].name.c_str(), s.name.c_str(), winS, meds.c_str(), growth,
@@ -700,6 +721,10 @@ int main(int argc, char** argv) {
     if (faultMode)
         std::printf("faults count=%zu faulted_pairs=%llu extra_silence_ms_per_fault_mean=%.1f max=%.1f\n", faults.size(), (ull)faultPairs,
                     faultPairs ? faultSilenceSum / double(faultPairs) : 0.0, faultSilenceMax);
+    if (allLat.empty()) latMaxAll = measure::Summary::unavailable;
+    if (!growingDirections) growthMax = measure::Summary::unavailable;
+    std::printf("coverage_total planned=%llu identified_all=%llu missing_capture=%llu mask_unknown=%llu raw_worst_pct=%.4f timed_directions=%u latency_status=%s\n",
+                (ull)planned, (ull)matched, (ull)captureMissing, (ull)uncovered, worstRaw, timedDirections, allLat.empty() ? "NA" : "available");
     std::printf("summary participants=%d directions=%d delivery_pct_worst=%.3f latency_ms_all_p50=%.3f p95=%.3f p99=%.3f max=%.3f "
                 "cpu_pct=%.2f peak_rss_kb=%ld latency_growth_ms_max=%.3f excess_drops=%llu\n",
                 n, n * (n - 1), worstDelivery, pct(allLat, 0.5), pct(allLat, 0.95), pct(allLat, 0.99), latMaxAll, cpuPct, peakKb, growthMax,

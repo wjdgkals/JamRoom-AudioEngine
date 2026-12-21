@@ -42,7 +42,7 @@ struct Ref {
 
 struct Source {
     long lag{-1};          // first lag found (frames)
-    U checked{}, failed{}, reacquired{};
+    U checked{}, failed{}, reacquired{}, missingCapture{};
     double corrMin{1};
     double gM{}, gL{}, gR{};  // mean fitted gain over identified blocks
     double gMaxAbs{};         // largest |fitted gain| over all blocks
@@ -126,7 +126,8 @@ inline Result analyse(const float* mono, const float* left, const float* right, 
     const std::size_t k = refs.size();
     Result a;
     a.src.resize(k);
-    if (count < to) to = count;
+    if (from >= to) return a;
+    const U end = std::min(count, to);
     auto x = [&](std::size_t q, U f, long lag) -> double {
         const long long idx = (long long)f - lag - refs[q].offset;
         return idx >= 0 && idx < (long long)refs[q].n ? refs[q].x[std::size_t(idx)] : 0.0;
@@ -134,11 +135,14 @@ inline Result analyse(const float* mono, const float* left, const float* right, 
     // Over 8192 frames the noise floor is ~0.011 (max over 9600 lags ~0.05);
     // one of 7 equal signals gives ~0.38, one at -14 dB in a mix of three ~0.13.
     auto search = [&](std::size_t q, U at) -> long {
+        if (at >= end) return -1;
+        const U n = std::min<U>(8192, end - at);
+        if (std::all_of(mono + at, mono + at + n, [](float v) { return v == 0.f; })) return -1;
         double best = 0.08;
         long found = -1;
         for (long l = 1; l < maxLag && U(l) < at; ++l) {
             double c = 0, pp = 0, yy = 0;
-            for (U i = 0; i < 8192 && at + i < count; ++i) {
+            for (U i = 0; i < n; ++i) {
                 const double xv = x(q, at + i, l), y = mono[at + i];
                 c += xv * y; pp += xv * xv; yy += y * y;
             }
@@ -175,7 +179,19 @@ inline Result analyse(const float* mono, const float* left, const float* right, 
         return ss > 0 ? std::sqrt(std::min(1.0, ss / yy)) : 0;
     };
     std::vector<char> okBlock(k);
-    for (U f0 = from; f0 + 256 <= to; f0 += 256) {
+    // A truncated capture still owes a failure for every scheduled block.
+    for (U f0 = from; f0 <= to && to - f0 >= 256; f0 += 256) {
+        if (f0 + 256 > end) {
+            for (std::size_t q = 0; q < k; ++q) {
+                auto& src = a.src[q];
+                ++src.checked;
+                ++src.failed;
+                ++src.missingCapture;
+                src.corrMin = 0;
+                if (o.onFail) o.onFail(q, f0, -1);
+            }
+            continue;
+        }
         auto build = [&]() {
             for (std::size_t q = 0; q < k; ++q)
                 for (std::size_t t = 0; t < T; ++t)
@@ -219,7 +235,20 @@ inline Result analyse(const float* mono, const float* left, const float* right, 
         for (std::size_t q = 0; q < k; ++q) {
             auto& P = a.src[q];
             ++P.checked;
-            if (lag[q] < 0) { ++P.failed; P.corrMin = 0; continue; }
+            auto fail = [&] {
+                ++P.failed;
+                if (o.onFail) o.onFail(q, f0, lag[q]);
+                if (o.reacquire && ++miss[q] >= refs[q].reacquireAfter && f0 + 512 <= end) {
+                    const long again = search(q, f0 + 256);
+                    if (again >= 0 && again != lag[q]) {
+                        if (P.lag < 0) P.lag = P.lagMin = P.lagMax = again;
+                        lag[q] = again;
+                        ++P.reacquired;
+                    }
+                    miss[q] = 0;
+                }
+            };
+            if (lag[q] < 0) { P.corrMin = 0; fail(); continue; }
             double res[256];
             for (U i = 0; i < 256; ++i) {
                 double own = 0;
@@ -245,13 +274,7 @@ inline Result analyse(const float* mono, const float* left, const float* right, 
                 P.lagMin = std::min(P.lagMin, lag[q]);
                 P.lagMax = std::max(P.lagMax, lag[q]);
             } else {
-                ++P.failed;
-                if (o.onFail) o.onFail(q, f0, lag[q]);
-                if (o.reacquire && ++miss[q] >= refs[q].reacquireAfter && f0 + 256 + 8192 <= to) {
-                    const long again = search(q, f0 + 256);
-                    if (again >= 0 && again != lag[q]) { lag[q] = again; ++P.reacquired; }
-                    miss[q] = 0;
-                }
+                fail();
             }
         }
         build();  // final fit at the tracked lags
