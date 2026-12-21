@@ -401,6 +401,9 @@ struct P2Config {
     int aooBufferMs{10};      // AOO sink buffer, as stage455b dual (n=256: 10)
     int aooId{1};
     double rxPhase{0.25};     // RX tick at deviceTime(k*B) + phase * period
+    // Optional known divisor of every capture size and B. Zero retains
+    // immediate TX. Variable devices can spread batches on the frame axis.
+    unsigned txQuantum{};
     bool zeroLateTx{true};    // a TX block handled after its deadline is sent as zeros
     Wake wake{Wake::sleep};   // RX wait (stage455b dual default; hybrid yields: 134 % CPU on 4 cores, CP5)
     InputSource input{InputSource::device};
@@ -872,6 +875,14 @@ public:
                 const U s = txSent_;
                 const U big = std::max<U>(stats_.maxCallback.load(std::memory_order_relaxed), cfg_.block);
                 const U endFrame = (s + 1) * cfg_.block;
+                // A callback completing block s starts no later than
+                // endFrame - quantum. Do not pull before this position:
+                // the existing ring retains both PCM and approval tokens.
+                // The capture predicate above still wins on a late callback.
+                // No wait here: keep draining feedback on each worker poll.
+                if (cfg_.txQuantum && cfg_.txQuantum < cfg_.block && cfg_.block % cfg_.txQuantum == 0 &&
+                    double(clock_.now(clock_.data)) < txClock_.timeUs(double(endFrame - cfg_.txQuantum)))
+                    break;
                 // Deadline: the device time of the block's end plus the excess
                 // of the largest callback over B. For callbacks of B frames this
                 // is one period after the completing callback began (stage455b

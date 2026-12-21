@@ -24,6 +24,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <string>
 
 using namespace jamroom::audio;
@@ -263,6 +264,7 @@ struct Part {
     std::unique_ptr<trace::Trace> tr;    // 4.5.5e per-callback play mask (set `traced` before make)
     bool traced{};
     Owner own;
+    U prevTx{}, maxInterval{}, bursts{}, longestBurst{};
     U seed{};
     float amp{0.05f};
     bool opened{};
@@ -279,6 +281,8 @@ struct Sim {
     U t0{};
     double seconds{18};
     Event event;
+    U txSettleUs{10000000};
+    bool pace{false};
     bool nominal{false};
     unsigned lead{2};
     int aooMs{10};
@@ -312,6 +316,10 @@ static void make(Sim& s, unsigned slots) {
         q.dev->amp = q.amp;
         if (i < s.sizes.size() && !s.sizes[i].empty()) q.dev->sizes = s.sizes[i];
         P2Config c{};
+        if (s.pace) {
+            c.txQuantum = c.block;
+            for (auto n : q.dev->sizes) c.txQuantum = std::gcd(c.txQuantum, n);
+        }
         c.input = InputSource::device;
         c.seed = q.seed;
         c.amp = q.amp;
@@ -370,7 +378,15 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
         }
         for (auto& q : s.p)
             while (q.dev->next() <= vnow) q.dev->tick();
-        for (auto& q : s.p) q.eng->txStep();
+        for (auto& q : s.p) {
+            const auto sent = q.eng->txStep();
+            if (sent && vnow >= s.t0 + s.txSettleUs) {
+                if (q.prevTx) q.maxInterval = std::max(q.maxInterval, vnow - q.prevTx);
+                q.prevTx = vnow;
+                q.bursts += sent > 1;
+                q.longestBurst = std::max<U>(q.longestBurst, sent);
+            }
+        }
         for (auto& q : s.p) while (q.eng->rxStep() == 0) {}
         if (vnow >= nextOwner) {
             nextOwner += 10000;
@@ -841,6 +857,7 @@ struct ClockCase {
     int stallMode{0};
     double seconds{60}, window{2}, every{10}, settle{10};
     int aooMs{10};
+    bool pace{false};
     bool quiet{false};
 };
 struct ClockPair {
@@ -894,6 +911,7 @@ static ClockResult clockRun(const ClockCase& c) {
     s->aooMs = c.aooMs;
     s->sizes = c.sizes;
     s->noRef = true;
+    s->pace = c.pace && !std::getenv("MDEV_UNPACED");
     for (std::size_t i = 0; i < c.n; ++i) s->p[i].hostPpm = vec(c.host, i);
     make(*s, c.n - 1);
     for (std::size_t i = 0; i < c.n; ++i) {
@@ -1001,6 +1019,26 @@ static ClockResult clockRun(const ClockCase& c) {
     for (std::size_t l = 0; l < c.n; ++l) {
         const auto& E = *s->p[l].eng;
         const auto& D = *s->p[l].dev;
+        auto& q = s->p[l];
+        const auto& input = q.eng->input().probe;
+        if (c.pace) {
+            expect(!input.underrunSending && !input.overflowFrames && !E.stats().txEnqueueFail,
+                   c.name + ": capture and enqueue intact");
+            expect(q.longestBurst == 1 && q.maxInterval <= 5400,
+                   c.name + ": at most one block per poll, gap <= one period plus poll");
+        }
+        using Count = unsigned long long;
+        std::printf("SUPPLY p%zu cb=%llu..%llu captured=%llu input_underrun=%llu overflow=%llu tx_blocks=%llu tx_max_us=%llu bursts=%llu max_batch=%llu rate=%.4f\n",
+                    l, Count(E.stats().minCallback.load()), Count(E.stats().maxCallback.load()), Count(input.frames.load()),
+                    Count(input.underrunSending.load()), Count(input.overflowFrames.load()), Count(E.stats().txBlocks.load()),
+                    Count(q.maxInterval), Count(q.bursts), Count(q.longestBurst), E.rxClock().rate());
+        for (auto sender : others(c.n, l)) {
+            const auto& st = E.peerStats(unsigned(s->slotOf[l][sender]));
+            std::printf("SLOT_LIFETIME p%zu->p%zu aoo_lost=%llu gaps=%llu ahead_mean=%.2f fill=%.3f\n",
+                        sender, l, Count(st.aooLost.load()), Count(st.gaps.load()),
+                        double(st.aheadSum.load()) / std::max(1.0, double(st.aheadN.load())),
+                        double(st.fillSum.load()) / std::max(1.0, double(st.fillN.load())) / 1000);
+        }
         std::printf("CLOCKDEV %s p%zu clock_steps=%llu clock_skipped=%llu not_ready=%llu frames_missing=%llu rx_late=%llu rx_busy=%llu "
                     "rx_overflow=%llu tx_late=%llu rx_wake_late_ticks=%llu reanchors=%llu skipped_frames=%llu\n",
                     c.name.c_str(), l, (unsigned long long)E.stats().clockSteps.load(), (unsigned long long)E.stats().clockSkipped.load(),
@@ -1741,17 +1779,49 @@ int main(int argc, char** argv) {
         c.jitterUs = 2000;
         expectStable(c, clockRun(c));
     };
-    // Variable callback sizes AND deviation: an open problem found here (the
-    // 4.5.5e policy B fails it worse: 12253 lost blocks). Research only, not
-    // in CTest; it checks the safety contracts and prints the counts.
-    tests["clock-variable"] = [] {
-        ClockCase c;
-        c.name = "clock-variable";
-        c.ppm = {0, 100, -100, 50};
-        c.sizes = {{192, 320, 256, 128, 384}, {240, 272, 64, 448}, {128, 384}, {256}};  // as 4.5.5d "variable"
-        const auto r = clockRun(c);
-        expect(r.over == 0 && r.silenced == 0, c.name + ": no output lock, output within the ceiling (supply failures: open, CLOCK_455F.md)");
+    // Short TX-only check with real loopback, before any Recover. The
+    // variable source holds the last partial period at the end of the run.
+    tests["tx-cadence"] = [] {
+        auto s = build(2);
+        s->pace = true;
+        s->sizes = {{240, 272, 64, 448}, {256}};
+        s->seconds = 2;
+        s->txSettleUs = 500000;
+        s->noRef = true;
+        make(*s, 1);
+        mesh(*s, 2);
+        run(*s, {0, 1});
+        for (auto& q : s->p) {
+            const auto& st = q.eng->stats();
+            const auto& in = q.eng->input().probe;
+            expect(st.txBlocks >= 374 && st.txBlocks <= 375 && !st.txEnqueueFail && !st.txLate,
+                   "tx-cadence: 2 s of timely TX");
+            expect(!in.underrunSending && !in.overflowFrames && q.longestBurst == 1 &&
+                   q.maxInterval >= 5300 && q.maxInterval <= 5400, "tx-cadence: continuous frame grid");
+            expect(std::all_of(q.dev->left.begin(), q.dev->left.end(), [](float x) { return x == 0; }) &&
+                   std::all_of(q.dev->right.begin(), q.dev->right.end(), [](float x) { return x == 0; }),
+                   "tx-cadence: no output before Recover");
+        }
     };
+    tests["clock-fixed"] = [] {
+        ClockCase c;
+        c.name = "clock-fixed";
+        expectStable(c, clockRun(c));
+    };
+    for (bool offset : {false, true}) {
+        const std::string name = offset ? "clock-variable" : "clock-variable-same";
+        tests[name] = [name, offset] {
+            ClockCase c;
+            c.name = name;
+            if (offset) c.ppm = {0, 100, -100, 50};
+            c.sizes = {{192, 320, 256, 128, 384}, {240, 272, 64, 448}, {128, 384}, {256}};
+            c.pace = true;
+            const auto r = clockRun(c);
+            expectStable(c, r);
+            expect(r.checked == 22500 && r.failed == 0 && r.late == 0 && r.delayMed <= 35,
+                   name + ": all 22500 blocks identified, no late processing, last-window median <= 35 ms");
+        };
+    }
     // Short device stalls (15 ms, then every callback late: catch-up). The
     // stalled participant's late blocks reach the others in a burst after
     // their stream returned; 4.5.5f drops that burst once (else +15..22 ms

@@ -23,6 +23,19 @@ int main(int argc, char** argv) {
             (test == "gap" && b >= 64 && b < 67)) continue;
         out[i] = src[i - (test == "shift" && b >= 64 ? 70 : 40)];
     }
+    if (test == "joint") {
+        // The louder peer's initial delay is two frames off its window
+        // lag. Its unmodelled energy must not hide the quieter peer.
+        std::vector<float> loud(end);
+        for (unsigned i = 0; i < end; ++i) loud[i] = tr::ident(303, i, .1f);
+        for (unsigned i = start; i < end; ++i)
+            out[i] += loud[i - (i < start + B ? 62 : 60)];
+        mm::Options opt;
+        opt.maxLag = 128;
+        const auto fit = mm::analyse(out.data(), out.data(), out.data(), count,
+            {{src.data(), end, 0}, {loud.data(), end, 0}, {absent.data(), end, 0}}, start, end, opt);
+        return fit.src[0].failed || fit.src[1].failed || fit.src[2].failed != blocks;
+    }
     tr::Log hand, ring;
     hand.reserve(1); ring.reserve(1);
     hand.add(10000000, 0, end); ring.add(0, 0, end);

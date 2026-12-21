@@ -179,6 +179,7 @@ inline Result analyse(const float* mono, const float* left, const float* right, 
         return ss > 0 ? std::sqrt(std::min(1.0, ss / yy)) : 0;
     };
     std::vector<char> okBlock(k);
+    bool refine = true;
     // A truncated capture still owes a failure for every scheduled block.
     for (U f0 = from; f0 <= to && to - f0 >= 256; f0 += 256) {
         if (f0 + 256 > end) {
@@ -230,7 +231,42 @@ inline Result analyse(const float* mono, const float* left, const float* right, 
                 fit[i] = v;
             }
         };
+        const auto localFit = [&](std::size_t q, long& bl2) {
+            double res[256];
+            for (U i = 0; i < 256; ++i) {
+                double own = 0;
+                for (std::size_t t = 0; t < T; ++t) own += gm[q * T + t] * xs[(q * T + t) * 256 + i];
+                res[i] = mono[f0 + i] - fit[i] + own;
+            }
+            double bc = -1;
+            std::vector<double> cols(T * 256);
+            for (long d = -2; d <= 2; ++d) {
+                const long l = lag[q] + d;
+                if (l < 1) continue;
+                for (std::size_t t = 0; t < T; ++t)
+                    for (U i = 0; i < 256; ++i) cols[t * 256 + i] = x(q, f0 + i, l - 1 + long(t));
+                const double r = multiR(res, cols.data(), nullptr);
+                if (r > bc + 1e-9 || (std::fabs(r - bc) <= 1e-9 && std::labs(d) < std::labs(bl2 - lag[q]))) { bc = r; bl2 = l; }
+            }
+            return bc;
+        };
         build();
+        // The 8192-frame search estimates an average lag. With relative
+        // drift that centre can miss a peer's first-block taps, leaving
+        // its energy in every other residual. Refine the nuisance model
+        // once on acquisition. Score once against the original +/-2
+        // neighbourhood and R threshold; do not credit provisional lags.
+        if (refine && k > 1) {
+            auto centres = lag;
+            for (std::size_t q = 0; q < k; ++q)
+                if (lag[q] >= 0) localFit(q, centres[q]);
+            if (centres != lag) {
+                lag.swap(centres);
+                build();
+                lag.swap(centres);
+            }
+        }
+        refine = false;
         std::fill(okBlock.begin(), okBlock.end(), 0);
         for (std::size_t q = 0; q < k; ++q) {
             auto& P = a.src[q];
@@ -244,28 +280,14 @@ inline Result analyse(const float* mono, const float* left, const float* right, 
                         if (P.lag < 0) P.lag = P.lagMin = P.lagMax = again;
                         lag[q] = again;
                         ++P.reacquired;
+                        refine = true;
                     }
                     miss[q] = 0;
                 }
             };
             if (lag[q] < 0) { P.corrMin = 0; fail(); continue; }
-            double res[256];
-            for (U i = 0; i < 256; ++i) {
-                double own = 0;
-                for (std::size_t t = 0; t < T; ++t) own += gm[q * T + t] * xs[(q * T + t) * 256 + i];
-                res[i] = mono[f0 + i] - fit[i] + own;
-            }
-            double bc = -1;
             long bl2 = lag[q];
-            std::vector<double> cols(T * 256);
-            for (long d = -2; d <= 2; ++d) {
-                const long l = lag[q] + d;
-                if (l < 1) continue;
-                for (std::size_t t = 0; t < T; ++t)
-                    for (U i = 0; i < 256; ++i) cols[t * 256 + i] = x(q, f0 + i, l - 1 + long(t));
-                const double r = multiR(res, cols.data(), nullptr);
-                if (r > bc + 1e-9 || (std::fabs(r - bc) <= 1e-9 && std::labs(d) < std::labs(bl2 - lag[q]))) { bc = r; bl2 = l; }
-            }
+            const double bc = localFit(q, bl2);
             P.corrMin = std::min(P.corrMin, bc);
             if (bc >= 0.8) {
                 lag[q] = bl2;
