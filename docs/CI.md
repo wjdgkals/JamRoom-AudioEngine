@@ -7,7 +7,7 @@
 | 토큰 권한 | `permissions: contents: read`. 체크아웃 자격 증명은 남기지 않는다(`persist-credentials: false`) |
 | 비밀값 | 필요 없다. 어떤 비밀값도 참조하지 않는다 |
 | 외부 Action | 커밋 SHA로 고정한다: `actions/checkout` v4.2.2 `11bd71901bbe5b1630ceea73d27597364c9af683`, `actions/upload-artifact` v4.6.2 `ea165f8d65b6e75b540449e92b4886f43607fa02` |
-| 시간 제한 | Linux 30분(새니타이저 60분), Windows 60분. 시험마다 CTest 제한 시간도 있다 |
+| 시간 제한 | Linux 30분(새니타이저 120분, CTest 2개 병렬), Windows 60분. 시험마다 CTest 제한 시간도 있다 |
 | 동시 실행 | 같은 브랜치의 이전 실행은 취소한다 |
 | Artifact | 텍스트 로그만(빌드 로그, CTest 로그), 14일 보존. **실행 파일은 올리지 않는다** |
 | ASIO | CI에서 받거나 빌드하지 않는다(`JAE_ASIO=OFF`) |
@@ -24,9 +24,11 @@
 
 | 워크플로 | 장치 없이 실행 | 실행하지 않음 |
 |---|---|---|
-| Linux | 구성(체크섬), 빌드, 결정적 시험 70개, 실시간 루프백 2개(1:1, 4명), 선택적 ASan/UBSan·TSan, 선택적 다중 참가자 연속 실행(`multi`) | 실제 오디오 장치 |
-| Windows | MSVC x64 구성(AOO·JUCE 체크섬), 코어·AOO·P2·도구·WASAPI 어댑터·p2win 빌드, 결정적 시험 70개, JUCE 어댑터 시험 3개(이름 열거만), 실시간 루프백 2개(1:1, 4명), 선택적 다중 참가자 연속 실행(`multi`) | WASAPI·ASIO 장치 열기, 물리 출력, ASIO 빌드 |
+| Linux | 구성(체크섬), 빌드, 결정적 시험 93개, 실시간 루프백 2개(1:1, 4명), 선택적 ASan/UBSan·TSan, 선택적 다중 참가자 연속 실행(`multi`) | 실제 오디오 장치 |
+| Windows | MSVC x64 구성(AOO·JUCE 체크섬), 코어·AOO·P2·도구·WASAPI 어댑터·p2win 빌드, 결정적 시험 93개, JUCE 어댑터 시험 3개(이름 열거만), 실시간 루프백 2개(1:1, 4명), 선택적 다중 참가자 연속 실행(`multi`) | WASAPI·ASIO 장치 열기, 물리 출력, ASIO 빌드 |
 
 최초 결과는 `docs/TESTING.md` 3a절에 있다. 실시간 루프백은 벽시계에 의존하므로 실행기 부하에 따라 간헐적으로 실패할 수 있다(`docs/TESTING.md` 4절). 실패하면 재실행으로 덮지 말고 로그를 보존한다.
 
 다중 참가자 연속 실행(`multi.yml`, Stage 4.5.5d): 4명 10회, 2·3·6명 각 3회(20 s), 4명 짧은 실행 10회가 모두 통과하면 4명 120 s 1회. Windows에서는 작업자가 MMCSS "Pro Audio"에 들어간다(`p2win`과 같은 구성, `mmcss=0`으로 끔). 기본 브랜치에 없는 워크플로는 API로 직접 실행할 수 없어서, 연구 브랜치에서는 `linux.yml`·`windows.yml`의 입력 `multi`로 재사용 워크플로를 호출한다. 모든 실행을 기록하고 세며, 실패를 재실행으로 덮지 않는다.
+
+Stage 4.5.5e: 정상 연속 실행 뒤 같은 작업에서 장애·참가자 교체 묶음(입력 `faults`, 기본 켬)을 따로 판정한다. 4명 gap 100 ms(은닉 끔/켬), gap 500 ms 2명 동시, gap 3 s, backlog 500 ms, 5 % 손실 2 s(은닉 끔/켬), 6명 gap 100 ms, 참가자 교체 3·4(2회)·6명. 2명 장애 실행은 넣지 않는다(유일한 송신자의 공백은 전역 잠금이 계약이며, 결정적 시험 `engine_recovery_allout`이 확인한다). 장애 묶음의 실패도 모두 기록하며, 정상 묶음의 판정과 섞지 않는다.

@@ -106,4 +106,4 @@
 ## 6. 결과 요약
 
 - 결정론적 결과(CP5)와 실시간 결과(CP6): `docs/TESTING.md`의 Stage 4.5.5d 절.
-- 복구 설계(CP8): `docs/RECOVERY_455E.md`.
+- 복구 설계(CP8)와 그 구현(Stage 4.5.5e): `docs/RECOVERY_455E.md`, 결과는 `docs/TESTING.md` 3c절.
