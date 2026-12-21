@@ -52,14 +52,15 @@ add_library(jamroom_audio_core STATIC
     src/core/audio_core.cpp src/core/engine_control.cpp src/core/control_client.cpp src/core/v1_compat.cpp)
 target_include_directories(jamroom_audio_core PUBLIC include)
 
-# ------------------------------- AOO (pinned, PCM only; one-line fix: cmake/AooPatch.cmake)
+# ------------------------------- AOO (pinned, PCM only; two one-line changes: cmake/AooPatch.cmake)
 include(cmake/AooPatch.cmake)
 jae_aoo_patched_source(${JAE_AOO_DIR} JAE_AOO_SOURCE_CPP)
+jae_aoo_patched_sink(${JAE_AOO_DIR} JAE_AOO_SINK_CPP)
 add_library(jae_aoo STATIC
     ${JAE_AOO_DIR}/lib/src/codec_pcm.cpp ${JAE_AOO_DIR}/lib/src/common.cpp
     ${JAE_AOO_DIR}/lib/src/net_utils.cpp ${JAE_AOO_DIR}/lib/src/sync.cpp
     ${JAE_AOO_DIR}/lib/src/time.cpp ${JAE_AOO_SOURCE_CPP}
-    ${JAE_AOO_DIR}/lib/src/sink.cpp
+    ${JAE_AOO_SINK_CPP}
     ${JAE_AOO_DIR}/deps/oscpack/osc/OscOutboundPacketStream.cpp
     ${JAE_AOO_DIR}/deps/oscpack/osc/OscReceivedElements.cpp
     ${JAE_AOO_DIR}/deps/oscpack/osc/OscTypes.cpp)
@@ -149,6 +150,14 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT 900 LABELS engine)
     endforeach()
+    # Stage 4.5.5f: device clock deviation, stalls and re-anchor (docs/CLOCK_455F.md).
+    foreach(s clock-ppm25 clock-ppm50 clock-ppm100 clock-ppm200 clock-slow clock-host clock-jitter clock-stall
+              reanchor-sim-listener reanchor-sim-sender reanchor-hw-listener reanchor-hw-sender)
+        add_test(NAME engine_clock_${s} COMMAND mdev ${s})
+        set_tests_properties(engine_clock_${s} PROPERTIES TIMEOUT 1800 LABELS engine)
+    endforeach()
+    add_test(NAME engine_clock_hour COMMAND mdev clock-hour)  # one hour of virtual time (~20 min)
+    set_tests_properties(engine_clock_hour PROPERTIES TIMEOUT 7200 LABELS "engine;long")
 endif()
 
 if(JAE_BUILD_TOOLS)

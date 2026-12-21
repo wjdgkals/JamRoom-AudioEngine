@@ -448,6 +448,55 @@ struct P2Config {
     // runs dry, and its underrun recovery then drops the blocks queued behind
     // it; with 0 the missing block becomes one zero block (counted as lost).
     int aooResendLimit{-1};
+    // Stage 4.5.5f: horizon (s) of the device clock fit (StreamClock).
+    double clockHorizonSec{20};
+    // Stage 4.5.5f occupancy guard, per participant (docs/CLOCK_455F.md).
+    // AOO resamples by the ratio of two rate estimates, each measured
+    // against its own machine's clock: a difference between the machines'
+    // clocks (and a stall's backlog) moves that participant's delay, which
+    // AOO does not see. The RX worker reads the participant's AOO queue
+    // (samples, continuous) once per tick. Read at the ticks, the queue also
+    // follows the phase of the arrivals against the ticks (a sawtooth of one
+    // block whose period is set by the device rate difference; the delay is
+    // unchanged), so only a queue outside reference +- (1 block + margin)
+    // is a delay change. Then the tag rate of that participant's sink only
+    // is moved by a bounded, slew-limited amount (AOO's time filter turns it
+    // into its resampling ratio) until the queue is back at the reference:
+    // no block is dropped or repeated. Reference: the queue once the stream
+    // has played `settleSec` after its last resync, at most AOO's nominal
+    // buffer (a backlog is never the reference). AOO keeps estimating the
+    // device rates and resampling; the guard acts only beyond them.
+    struct Occupancy {
+        // 0 off; 1 guard (default); 2 proportional control on the tick-read
+        // queue (research only: rejected, it follows the arrival phase).
+        int mode{1};
+        double maxPpm{250};        // bound of the correction (0.43 cent; drains 15 ms/min)
+        double marginBlocks{0.0};  // beyond the one-block band
+        // Shortage: mean queue under this many blocks is refilled (to +0.5).
+        // 0 = off (default): measured, the healthy steady queue of a link can
+        // be as low as 1.15 blocks, so a trigger high enough to act before an
+        // underrun (the sawtooth reaches it at a mean of ~1 block) raised the
+        // delay of normal links by 3-5 ms. A drift underrun is left to the
+        // fast resync (one gap of 1-3 blocks, counted).
+        double lowBlocks{0};
+        double slewPpmPerSec{20};  // rate of change of the correction
+        double filterSec{0.25};    // queue mean (exponential)
+        double settleSec{1.5};     // playing this long after a resync: reference taken
+        double gainPpm{400};       // mode 2 only: per block of queue error
+        // Bandwidth (Hz) of the participant's AOO sink time filter; 0 (the
+        // default) keeps AOO's 0.008, a second-order lag of ~20 s between a
+        // tag rate change and the resampling ratio - hence the low bound and
+        // slew above. Faster filters (0.02-0.25, research) let a stronger
+        // guard settle, but measured: after every fast resync AOO's resampler
+        // then kept one block more (its ratio dipped under 1 and it truncates
+        // the samples it holds: +5.3 ms), CLOCK_455F.md.
+        float sinkDllHz{0.f};
+        double fixedPpm{0};        // research only: a constant correction (when != 0)
+        // At the end of the resync after an outage of a steadily playing
+        // stream, a queue beyond AOO's nominal buffer + 1.5 blocks that came
+        // in a burst is dropped while still silent (late burst; it resyncs).
+        bool dropExcess{true};
+    } occupancy{};
 };
 
 // Lock-free counters: one writer each, read by the owner.
@@ -492,13 +541,26 @@ struct PeerStats {
     std::atomic<U> recoverTicksSum{}, recoverTicksMax{}, recoverN{}, outageTicksMax{};
     std::atomic<U> faultDropped{}, faultHeld{}, faultReleased{}, faultDiscarded{};
     std::atomic<U> arrivalResets{};  // 4.5.5f: fast resyncs (reset on the first data after an outage)
+    // 4.5.5f RX worker: AOO audio queue fill after each process (1/1000 of
+    // its capacity; AOO counts whole blocks), summed for a mean.
+    std::atomic<U> fillSum{}, fillN{};
+    // 4.5.5f occupancy control (RX worker): correction now (ppm x 1000,
+    // signed), its reference queue (samples), ticks at the bound.
+    std::atomic<std::int64_t> corrMilliPpm{}, corrMaxMilliPpm{};
+    std::atomic<U> occRef{}, corrTicks{}, guardActs{}, excessDrops{};
     void reset() {
         for (auto* a : {&callbacks, &notReady, &framesPresent, &framesMissing, &framesPlayed, &framesHeld, &framesConcealed, &ramps,
                         &ticks, &playing, &late, &busy, &overflow, &aheadSum, &aheadMax, &aheadN, &arrivals, &aooRejected,
                         &aooLost, &aooReordered, &aooResent, &aooGap, &aooStop, &aooPlay, &gaps, &starves, &resyncs, &resumes,
                         &resets, &staleResets, &heldBlocks, &recoverTicksSum, &recoverTicksMax, &recoverN, &outageTicksMax,
-                        &faultDropped, &faultHeld, &faultReleased, &faultDiscarded, &arrivalResets})
+                        &faultDropped, &faultHeld, &faultReleased, &faultDiscarded, &arrivalResets, &fillSum, &fillN})
             a->store(0);
+        corrMilliPpm.store(0);
+        corrMaxMilliPpm.store(0);
+        occRef.store(0);
+        corrTicks.store(0);
+        guardActs.store(0);
+        excessDrops.store(0);
         aheadMin.store(~U(0));
     }
 };
@@ -559,6 +621,7 @@ public:
         shape_ = {cfg_.recovery.rampFrames, cfg_.recovery.conceal ? cfg_.recovery.concealFrames : 0u};
         resendLimit_ = cfg_.aooResendLimit;
         if (resendLimit_ < 0) resendLimit_ = unsigned(std::max(0, cfg_.aooBufferMs)) * 48 < 3 * cfg_.block ? 0 : 5;
+        aooCapacity_ = std::max<U>(1, (U(std::max(0, cfg_.aooBufferMs)) * 48 + cfg_.block - 1) / cfg_.block) * cfg_.block;
         resyncNeed_ = cfg_.recovery.resyncBlocks;
         if (!resyncNeed_) {  // auto: blocks in the AOO sink buffer (at 48 kHz) + 2
             const unsigned frames = unsigned(std::max(0, cfg_.aooBufferMs)) * 48;
@@ -743,7 +806,7 @@ public:
     // ---- owner control (Audio Core and send permission)
     Authority authority() const noexcept { return session_.authority(); }
     bool heartbeat() noexcept {
-        input_.renew(clock_.now(nullptr));
+        input_.renew(clock_.now(clock_.data));
         return session_.heartbeat(session_.authority());
     }
     Result submitRecover(U id) noexcept {
@@ -819,7 +882,7 @@ public:
                 float* in[]{buf};
                 U token{};
                 input_.pull(in, cfg_.block, &token);
-                const U now = clock_.now(nullptr);
+                const U now = clock_.now(clock_.data);
                 const bool late = cfg_.zeroLateTx && double(now) >= deadline;
                 const bool on = !late && input_.sendAllowed(token, now);
                 if (!on) std::fill(buf, buf + cfg_.block, 0.f);
@@ -854,7 +917,7 @@ public:
                 auto& sl = (*slots_)[i];
                 if (sl.rxOn && Port::same(sl.rxEp.to, from)) {
                     if (fault_.verdict) {
-                        const int v = fault_.verdict(fault_.data, i, clock_.now(nullptr));
+                        const int v = fault_.verdict(fault_.data, i, clock_.now(clock_.data));
                         if (v == 1) { sl.stats.faultDropped.fetch_add(1, std::memory_order_relaxed); return; }
                         if (v == 2) { hold(i, sl, x, l); return; }
                     }
@@ -875,26 +938,38 @@ public:
             rxStarted_ = true;
         }
         const double due = rxClock_.timeUs(double(rxK_ * cfg_.block)) + cfg_.rxPhase * double(periodUs());
-        const U now = clock_.now(nullptr);
+        const U now = clock_.now(clock_.data);
         if (double(now) < due) return std::max<U>(2, U(std::ceil(due)));
         const U wakeLate = U(double(now) - due);
         if (wakeLate > stats_.rxWakeLateMaxUs.load(std::memory_order_relaxed))
             stats_.rxWakeLateMaxUs.store(wakeLate, std::memory_order_relaxed);
         stats_.rxWakeLateTicks.fetch_add(wakeLate * 2 > periodUs(), std::memory_order_relaxed);
         if (trace_) trace_->log[trace::decoded].add(trace::nowNs(), rxK_, wakeLate);  // 4.5.5e diagnostics: RX tick
-        // One tag per tick, shared by every slot's sink (one device time axis).
-        const double tagUs = rxAxis_.tag(due, double(cfg_.block), tagRate(rxClock_));
-        const U tag = oscAt(U(std::llround(tagUs * 1000.0)));
+        // One device time axis; 4.5.5f: each slot's sink integrates it at its
+        // own corrected rate (the same tags while no correction applies).
+        const double rate = tagRate(rxClock_);
         bool anyPlaying = false;
         for (unsigned i = 0; i < cfg_.peers; ++i) {
             auto& sl = (*slots_)[i];
+            const double tagUs = sl.axis.tag(due, double(cfg_.block), rate * (1 - sl.u * 1e-6));
             if (!sl.rxOn) continue;
+            const U tag = oscAt(U(std::llround(tagUs * 1000.0)));
             float pcm[maxFrames];
             float* out[]{pcm};
             const bool playable = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
             aoo_sink_handle_events(sl.sink, &P2Engine::sinkEvents, &sl);
+            float fill = -1.f;
+            if (sl.srcId >= 0) {  // 4.5.5f: buffer occupancy (RX worker only; not the device callback)
+                if (aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_buffer_fill_ratio, &fill, sizeof(fill))) {
+                    sl.stats.fillSum.fetch_add(U(std::lround(double(fill) * 1000.0)), std::memory_order_relaxed);
+                    sl.stats.fillN.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    fill = -1.f;
+                }
+            }
             // 4.5.5e: the stream state decides whether this block plays.
-            const bool playing = advance(sl, playable);
+            const bool playing = advance(sl, playable, fill);
+            occupancy(sl, playing && playable, fill);
             if (!playing) std::fill(pcm, pcm + cfg_.block, 0.f);
             anyPlaying |= playing;
             sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
@@ -921,7 +996,7 @@ public:
         stats_.rxTicks.fetch_add(1, std::memory_order_relaxed);
         stats_.clockSteps.store(rxClock_.steps(), std::memory_order_relaxed);
         stats_.clockSkipped.store(rxClock_.skipped(), std::memory_order_relaxed);
-        const U cost = clock_.now(nullptr) - now;  // this tick's work, all slots
+        const U cost = clock_.now(clock_.data) - now;  // this tick's work, all slots
         stats_.rxTickSumUs.fetch_add(cost, std::memory_order_relaxed);
         if (cost > stats_.rxTickMaxUs.load(std::memory_order_relaxed)) stats_.rxTickMaxUs.store(cost, std::memory_order_relaxed);
         return 0;
@@ -965,6 +1040,15 @@ private:
         U downSteps{};     // 4.5.5f: device axis steps when the outage began
         U downGen{};       // 4.5.5f: RX clock generation when the outage began
         int32_t newest{-1};  // 4.5.5f: newest data sequence seen from this participant
+        // 4.5.5f occupancy control: tag axis of this participant's sink, queue
+        // mean, reference (-1: not yet), playing ticks since the resync,
+        // correction (ppm; tag rate x (1 - u))
+        TagAxis axis{};
+        double occF{}, occRef{-1}, u{};
+        U occN{};
+        int occDir{};  // guard: +1 draining a backlog, -1 refilling, 0 idle
+        bool settledBefore{};  // 4.5.5f: the guard reference had settled before the current outage
+        U burst{};       // 4.5.5f: most datagrams in one RX tick since the outage began
         // published: epoch << 8 | StreamState (RX writes, anyone reads)
         std::atomic<U> stream{0};
         // 4.5.5e device thread: fade-in / concealment across callbacks
@@ -1020,6 +1104,11 @@ private:
             sl.okRun = 0;
             sl.srcId = -1;
             sl.newest = -1;
+            sl.occRef = -1;
+            sl.occN = 0;
+            sl.occDir = 0;
+            sl.u = 0;
+            sl.settledBefore = false;
             publish(sl, PeerState(c & 3) == PeerState::removing ? StreamState::retired : StreamState::absent);
             sl.rxAck.store(e, std::memory_order_release);
         }
@@ -1097,7 +1186,7 @@ private:
             if (!first) return;
             const unsigned i = first->slot;
             auto& sl = (*slots_)[i];
-            const U now = clock_.now(nullptr);
+            const U now = clock_.now(clock_.data);
             if (!sl.rxOn || first->epoch != sl.rxSeen) {
                 first->used = false;
                 --heldUsed_;
@@ -1147,11 +1236,12 @@ private:
     //   resync --resyncBlocks playable, no stale backlog--> playing
     //   resync --unplayable--> gap/starved (absent if it never played)
     // Silence the sender sends is playable PCM: it stays `playing`.
-    bool advance(Slot& sl, bool playable) noexcept {
+    bool advance(Slot& sl, bool playable, float fill = -1.f) noexcept {
         const auto& R = cfg_.recovery;
         const unsigned need = resyncNeed_;
         const U arrived = sl.arrived;
         sl.arrived = 0;
+        if (sl.down && arrived > sl.burst) sl.burst = arrived;
         auto& st = sl.stats;
         auto outageEnd = [&] {
             const U ticks = rxK_ - sl.downSince;
@@ -1182,7 +1272,17 @@ private:
                 sl.okRun = 0;
             }
             publish(sl, StreamState::resync);
-            if (sl.okRun >= need) promote();
+            if (sl.okRun >= need) {
+                if (excessAfterBurst(sl, fill)) {
+                    resetSource(sl);
+                    st.staleResets.fetch_add(1, std::memory_order_relaxed);
+                    st.excessDrops.fetch_add(1, std::memory_order_relaxed);
+                    sl.burst = 0;
+                    sl.okRun = 0;
+                } else {
+                    promote();
+                }
+            }
         };
         switch (sl.st) {
         case StreamState::absent:
@@ -1190,6 +1290,8 @@ private:
             break;
         case StreamState::playing:
             if (!playable) {
+                sl.burst = 0;
+                sl.settledBefore = sl.occRef >= 0;
                 sl.down = true;
                 sl.resetDone = false;
                 sl.downSince = rxK_;
@@ -1225,7 +1327,15 @@ private:
                 st.staleResets.fetch_add(1, std::memory_order_relaxed);
                 sl.okRun = 0;
             } else if (++sl.okRun >= need) {
-                promote();
+                if (excessAfterBurst(sl, fill)) {  // 4.5.5f: still silent here, no cut
+                    resetSource(sl);
+                    st.staleResets.fetch_add(1, std::memory_order_relaxed);
+                    st.excessDrops.fetch_add(1, std::memory_order_relaxed);
+                    sl.burst = 0;
+                    sl.okRun = 0;
+                } else {
+                    promote();
+                }
             }
             break;
         default: break;
@@ -1235,12 +1345,76 @@ private:
         return plays;
     }
 
+    // 4.5.5f: at the end of a resync after an outage, AOO's queue is its
+    // nominal buffer of padding plus the block just in (measured: 3 blocks
+    // with the 10 ms buffer); more than half a block beyond that came in a
+    // burst after the stream returned (a sender's stall, a held path): its
+    // play time has passed. Dropped while the slot is still silent (it
+    // resyncs again), never played as a lasting delay. Only after a burst (3
+    // or more datagrams in one RX tick during the outage; 2 occur when the
+    // arrival phase crosses a tick): after a drift underrun AOO's own
+    // recovery and the arrival reset both pad, which is not a backlog. Only
+    // after an outage of a stream that played steadily before (its guard
+    // reference settled, 1.5 s): a sender whose callbacks are so irregular
+    // that it keeps underrunning refills with jitter it will need again
+    // (dropping it measured worse, mdev `burst`).
+    bool excessAfterBurst(const Slot& sl, float fill) const noexcept {
+        const auto& O = cfg_.occupancy;
+        return O.mode && O.dropExcess && sl.down && sl.settledBefore && sl.burst >= 3 && fill >= 0.f &&
+               double(fill) * double(aooCapacity_) > double(aooCapacity_) + 1.5 * double(cfg_.block);
+    }
+    // 4.5.5f occupancy control of one slot, once per RX tick (RX worker).
+    void occupancy(Slot& sl, bool steady, float fill) noexcept {
+        const auto& O = cfg_.occupancy;
+        if (!O.mode) return;
+        if (!steady || fill < 0.f) {  // not playing: the reference is retaken after the resync
+            sl.occN = 0;
+            sl.occRef = -1;
+            sl.occDir = 0;
+            return;
+        }
+        const double tps = (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
+        const double occ = double(fill) * double(aooCapacity_);
+        sl.occF = sl.occN++ ? sl.occF + (occ - sl.occF) / std::max(1.0, O.filterSec * tps) : occ;
+        if (sl.occRef < 0) {
+            if (double(sl.occN) < O.settleSec * tps) return;
+            sl.occRef = std::min(sl.occF, double(aooCapacity_));  // never hold a backlog
+            sl.stats.occRef.store(U(std::lround(sl.occRef)), std::memory_order_relaxed);
+        }
+        const double B = double(cfg_.block);
+        double want = 0;
+        if (O.fixedPpm != 0) {
+            want = O.fixedPpm;
+        } else if (O.mode == 2) {
+            want = std::clamp(O.gainPpm * (sl.occF - sl.occRef) / B, -O.maxPpm, O.maxPpm);
+        } else {
+            // Excess: beyond the reference by more than the sawtooth band.
+            // Shortage (off by default): the mean queue under lowBlocks.
+            const double band = (1 + O.marginBlocks) * B;
+            if (sl.occDir == 0) {
+                if (sl.occF > sl.occRef + band) { sl.occDir = 1; sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed); }
+                else if (O.lowBlocks > 0 && sl.occF < O.lowBlocks * B) { sl.occDir = -1; sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed); }
+            } else if ((sl.occDir > 0 && sl.occF <= sl.occRef) ||
+                       (sl.occDir < 0 && sl.occF >= std::min(sl.occRef, (O.lowBlocks + 0.5) * B))) {
+                sl.occDir = 0;
+            }
+            want = sl.occDir * O.maxPpm;
+        }
+        const double step = O.slewPpmPerSec / tps;
+        sl.u += std::clamp(want - sl.u, -step, step);
+        const auto m = std::int64_t(std::llround(sl.u * 1000.0));
+        sl.stats.corrMilliPpm.store(m, std::memory_order_relaxed);
+        if (std::llabs(m) > sl.stats.corrMaxMilliPpm.load(std::memory_order_relaxed))
+            sl.stats.corrMaxMilliPpm.store(std::llabs(m), std::memory_order_relaxed);
+        if (sl.u != 0) sl.stats.corrTicks.fetch_add(1, std::memory_order_relaxed);
+    }
+
     void resetWorkers() {
         generation_ = timeline_.read(lastPoint_) ? lastPoint_.generation : generation_ + 1;
-        txClock_ = StreamClock{};
-        rxClock_ = StreamClock{};
+        txClock_ = StreamClock{cfg_.clockHorizonSec};
+        rxClock_ = StreamClock{cfg_.clockHorizonSec};
+        for (unsigned i = 0; i < cfg_.peers; ++i) (*slots_)[i].axis = TagAxis{};
         txAxis_ = TagAxis{};
-        rxAxis_ = TagAxis{};
         txSent_ = 0;
         rxK_ = 0;
         rxStarted_ = false;
@@ -1252,7 +1426,9 @@ private:
         return aoo_sink_setup(sl.sink, int32_t(rate_), int32_t(cfg_.block), 1) &&
                aoo_sink_set_buffersize(sl.sink, cfg_.aooBufferMs) &&
                aoo_sink_set_option(sl.sink, aoo_opt_dynamic_resampling, &dyn, sizeof(dyn)) &&
-               aoo_sink_set_option(sl.sink, aoo_opt_resend_limit, &resendLimit_, sizeof(resendLimit_));
+               aoo_sink_set_option(sl.sink, aoo_opt_resend_limit, &resendLimit_, sizeof(resendLimit_)) &&
+               (!cfg_.occupancy.mode || !(cfg_.occupancy.sinkDllHz > 0.f) ||
+                aoo_sink_set_option(sl.sink, aoo_opt_timefilter_bandwidth, &cfg_.occupancy.sinkDllHz, sizeof(float)));
     }
     // Owner, workers stopped: a new source, a new sink per active slot.
     // Removed slots are freed; the workers re-apply every slot at their
@@ -1297,7 +1473,7 @@ private:
         initThread();
         while (!quit_.load(std::memory_order_relaxed)) {
             txStep();
-            sleeper_.until(sleeper_.data, clock_.now(nullptr) + 50, Wake::sleep);
+            sleeper_.until(sleeper_.data, clock_.now(clock_.data) + 50, Wake::sleep);
         }
     }
     void rxWorker() {
@@ -1305,7 +1481,7 @@ private:
         while (!quit_.load(std::memory_order_relaxed)) {
             const U next = rxStep();
             if (next == 0) continue;
-            const U now = clock_.now(nullptr);
+            const U now = clock_.now(clock_.data);
             // No device time yet: poll. Otherwise wait for the tick, at most 5 ms
             // per wait so quit is seen promptly.
             const U until = next == 1 ? now + 500 : std::min(next, now + 5000);
@@ -1449,12 +1625,13 @@ private:
     U generation_{};
     DeviceTimeline::Point lastPoint_{};
     StreamClock txClock_, rxClock_;  // TX and RX worker, one each
-    TagAxis txAxis_, rxAxis_;
+    TagAxis txAxis_;
     U txSent_{}, rxK_{};
     bool rxStarted_{};
     FrameQueue::Shape shape_{};
     unsigned resyncNeed_{1};
     int32_t resendLimit_{};
+    U aooCapacity_{};  // 4.5.5f: AOO sink audio queue (samples): whole blocks of its buffer
     // 4.5.5e research fault injection (RX worker after start)
     RxFault fault_{};
     std::vector<Held> held_;

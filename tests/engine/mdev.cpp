@@ -31,8 +31,14 @@ using U = std::uint64_t;
 
 static U vnow = 1000000000;  // virtual microseconds
 static U g_t0 = 0;           // test origin (global frame 0)
-static U vclock(void*) noexcept { return vnow; }
 static void vsleep(void*, U, Wake) {}
+// 4.5.5f: a participant's own host clock (independent clocks), ppm off virtual time.
+// InputPath takes a clock without context (its input lease): virtual time.
+static U hclock(void* c) noexcept {
+    if (!c) return vnow;
+    const double h = *static_cast<const double*>(c);
+    return U(double(vnow) + (double(vnow) - 1e9) * h * 1e-6);
+}
 
 // ------------------------------------------------------------ manual device
 
@@ -42,8 +48,21 @@ public:
     U seed{};
     float amp{0.05f};
     U origin{};
-    std::vector<float> left, right;  // as handed to the "driver", device frame index
+    std::vector<float> left, right;  // as handed to the "driver", device frame index - base
+    U base{};                        // 4.5.5f: global frame of left[0] (trimmed in long runs)
     U overCeiling{}, nonFinite{};
+    // 4.5.5f clock model (docs/CLOCK_455F.md), deterministic. The device's
+    // sample clock runs at 48000 (1 + ppm(t) 1e-6) against virtual time:
+    // ppm(t) = ppm + ppmSlope t + ppmSine sin(2 pi t / ppmPeriod), t in s.
+    double ppm{}, ppmSlope{}, ppmSine{}, ppmPeriod{600};
+    U jitterUs{};  // callback entry up to this late (the frames are not)
+    struct Stall { double at, ms; };
+    std::vector<Stall> stalls;  // no callback in [at, at + ms)
+    // After a stall: 0 catch up (every callback runs, late); 1 re-anchor like
+    // SimDevice (no catch-up: the frame axis falls behind real time); 2 skip
+    // like a hardware clock (the skipped frames are lost, the axis stays).
+    int stallMode{0};
+    U reanchors{}, skippedFrames{};
 
     std::vector<std::string> outputs() override { return {"manual"}; }
     bool open(const DeviceRequest& r, Negotiated& a) override {
@@ -61,6 +80,7 @@ public:
         s.started(48000, int(cap));
         j_ = pos_ = 0;
         origin = vnow;
+        exact_ = double(vnow);
         // Output and input frames on the global axis: a reopened device
         // continues where the global clock is, not at its old position.
         originFrame_ = U(double(vnow - g_t0) * 48000.0 / 1e6);
@@ -71,10 +91,49 @@ public:
     }
     void stop() override {}
     void close() override { sink_ = nullptr; }
-    U next() const { return sink_ ? origin + U(double(pos_) * 1e6 / 48000.0) : ~U(0); }
+    double ppmAt(double us) const {
+        const double t = (us - double(g_t0)) / 1e6;
+        double v = ppm + ppmSlope * t;
+        if (ppmSine != 0) v += ppmSine * std::sin(2 * 3.14159265358979323846 * t / ppmPeriod);
+        return v;
+    }
+    U next() const {
+        if (!sink_) return ~U(0);
+        U at = U(exact_);
+        if (jitterUs) {
+            U z = (j_ + 1) * 0x9E3779B97F4A7C15ull ^ seed;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            at += (z ^ (z >> 31)) % (jitterUs + 1);
+        }
+        for (const auto& st : stalls) {
+            const U a = g_t0 + U(st.at * 1e6), b = a + U(st.ms * 1e3);
+            if (at < b && at + 1 >= a) at = std::max(at, b);
+        }
+        return at;
+    }
+    // Virtual time of a global output frame (the clock's ideal schedule).
+    double timeOf(double frame) const {
+        if (sched_.empty()) return 0;
+        auto it = std::upper_bound(sched_.begin(), sched_.end(), frame, [](double f, const Sched& s) { return f < double(s.frame); });
+        const Sched& k = it == sched_.begin() ? *it : *(it - 1);
+        return k.us + (frame - double(k.frame)) * k.usPerFrame;
+    }
+    // Global output frame at a virtual time (inverse of timeOf).
+    double frameAt(double us) const {
+        if (sched_.empty()) return 0;
+        auto it = std::upper_bound(sched_.begin(), sched_.end(), us, [](double t, const Sched& s) { return t < s.us; });
+        const Sched& k = it == sched_.begin() ? *it : *(it - 1);
+        return double(k.frame) + (us - k.us) / k.usPerFrame;
+    }
+    double usPerFrame() const { return sched_.empty() ? 1e6 / 48000.0 : sched_.back().usPerFrame; }
     void tick() {
-        const U globalFrame = originFrame_ + pos_;
         const unsigned n = sizes[j_ % sizes.size()];
+        const double upf = 1e6 / (48000.0 * (1 + ppmAt(exact_) * 1e-6));
+        if (sched_.empty() || std::fabs(sched_.back().usPerFrame - upf) > 1e-12 ||
+            std::fabs(sched_.back().us + double(originFrame_ + pos_ - sched_.back().frame) * upf - exact_) > 0.5)
+            sched_.push_back({originFrame_ + pos_, exact_, upf});
+        const U globalFrame = originFrame_ + pos_;
         float in[maxFrames], l[maxFrames], r[maxFrames];
         for (unsigned i = 0; i < n; ++i) in[i] = trace::ident(seed, inFrame_ + i, amp);
         inFrame_ += n;
@@ -83,9 +142,10 @@ public:
         for (unsigned i = 0; i < n; ++i) l[i] = r[i] = 7.f;
         float* outs[]{l, r};
         sink_->render(outs, 2, int(n));
-        if (left.size() < globalFrame) { left.resize(globalFrame, 0.f); right.resize(globalFrame, 0.f); }
-        left.resize(globalFrame);
-        right.resize(globalFrame);
+        const U at = globalFrame - base;
+        if (left.size() < at) { left.resize(at, 0.f); right.resize(at, 0.f); }
+        left.resize(at);
+        right.resize(at);
         for (unsigned i = 0; i < n; ++i) {
             if (!std::isfinite(l[i]) || !std::isfinite(r[i])) ++nonFinite;
             if (std::fabs(l[i]) > 0.5f || std::fabs(r[i]) > 0.5f) ++overCeiling;
@@ -94,12 +154,36 @@ public:
         }
         pos_ += n;
         ++j_;
+        exact_ += double(n) * upf;
+        if (stallMode && double(vnow) > exact_ + 20000) {
+            if (stallMode == 1) {  // SimDevice: re-anchor, the frames continue from where they were
+                exact_ = double(vnow);
+                ++reanchors;
+            } else {  // hardware: the clock went on; the missed frames are lost
+                const U miss = U((double(vnow) - exact_) / upf);
+                pos_ += miss;
+                inFrame_ += miss;
+                exact_ += double(miss) * upf;
+                skippedFrames += miss;
+            }
+        }
+    }
+    // Drop stored output before global frame `keep` (long runs).
+    void trim(U keep) {
+        if (keep <= base) return;
+        const U k = std::min<U>(keep - base, left.size());
+        left.erase(left.begin(), left.begin() + std::ptrdiff_t(k));
+        right.erase(right.begin(), right.begin() + std::ptrdiff_t(k));
+        base += k;
     }
     U inOffset{};  // global frame of input frame 0
 
 private:
+    struct Sched { U frame; double us, usPerFrame; };
+    std::vector<Sched> sched_;  // piecewise schedule: frame -> virtual time
     DeviceSink* sink_{};
     U j_{}, pos_{}, inFrame_{}, originFrame_{};
+    double exact_{};
     bool started_{};
 };
 
@@ -181,6 +265,7 @@ struct Part {
     float amp{0.05f};
     bool opened{};
     double recoverAt{8};
+    double hostPpm{};  // 4.5.5f: this participant's engine clock runs ppm fast against virtual time
     std::vector<float> ref;  // identification signal by its own input frame index
 };
 
@@ -196,6 +281,8 @@ struct Sim {
     unsigned lead{2};
     int aooMs{10};
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
+    std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
+    bool noRef{false};                         // 4.5.5f: no whole-run references (long runs)
 
     double now() const { return double(vnow - t0) / 1e6; }
     U frame() const { return U(double(vnow - t0) * 48000.0 / 1e6); }
@@ -239,7 +326,15 @@ static void make(Sim& s, unsigned slots) {
             if (*e == 'B') { c.recovery.resetOnArrival = false; c.aooResendLimit = 5; }
         }
         if (const char* e = std::getenv("MDEV_RESEND")) c.aooResendLimit = std::atoi(e);
-        q.eng = std::make_unique<P2Engine>(*q.dev, c, MonotonicClock{nullptr, vclock}, Sleeper{nullptr, vsleep});
+        if (const char* e = std::getenv("MDEV_OCC")) c.occupancy.mode = std::atoi(e);  // 4.5.5f candidates: 0 off, 1 guard, 2 proportional
+        if (const char* e = std::getenv("MDEV_OCC_MAX")) c.occupancy.maxPpm = std::atof(e);
+        if (const char* e = std::getenv("MDEV_OCC_GAIN")) c.occupancy.gainPpm = std::atof(e);
+        if (const char* e = std::getenv("MDEV_HORIZON")) c.clockHorizonSec = std::atof(e);
+        if (const char* e = std::getenv("MDEV_DLL")) c.occupancy.sinkDllHz = float(std::atof(e));
+        if (const char* e = std::getenv("MDEV_OCC_FIXED")) c.occupancy.fixedPpm = std::atof(e);
+        if (const char* e = std::getenv("MDEV_DROPX")) c.occupancy.dropExcess = std::atoi(e) != 0;
+        if (const char* e = std::getenv("MDEV_OCC_SLEW")) c.occupancy.slewPpmPerSec = std::atof(e);
+        q.eng = std::make_unique<P2Engine>(*q.dev, c, MonotonicClock{&q.hostPpm, hclock}, Sleeper{nullptr, vsleep});
         q.own.e = q.eng.get();
         if (q.fault) q.fault->eng = q.eng.get();
         if (q.fault) q.eng->setRxFault({q.fault.get(), &FaultPlan::verdict, &FaultPlan::release});
@@ -253,9 +348,10 @@ static void make(Sim& s, unsigned slots) {
 
 // Full mesh among the first n participants.
 static void mesh(Sim& s, unsigned n) {
+    s.slotOf.assign(s.p.size(), std::vector<int>(s.p.size(), -1));
     for (unsigned i = 0; i < n; ++i)
         for (unsigned j = 0; j < n; ++j)
-            if (i != j && s.p[i].eng->addPeer(*s.p[j].eng, j + 1) < 0) { std::printf("setup addPeer failed\n"); std::exit(2); }
+            if (i != j && (s.slotOf[i][j] = s.p[i].eng->addPeer(*s.p[j].eng, j + 1)) < 0) { std::printf("setup addPeer failed\n"); std::exit(2); }
 }
 
 static void run(Sim& s, std::vector<std::size_t> openNow) {
@@ -288,6 +384,7 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
         }
         vnow += 50;
     }
+    if (s.noRef) return;  // 4.5.5f windowed runs build their references per window
     const U total = s.frame() + 48000;
     for (auto& q : s.p) {
         q.ref.resize(total);
@@ -303,7 +400,7 @@ using Analysis = multimeasure::Result;
 // Output of `listener` against the given participants, global frames [from,
 // to): tools/MultiMeasure.hpp (three taps per participant, R >= 0.8), without
 // re-acquisition (the scenarios' failed blocks are deliberate).
-static Analysis analyse(const Sim& s, std::size_t listener, const std::vector<std::size_t>& who, U from, U to, U searchAt = 0) {
+static Analysis analyse(const Sim& s, std::size_t listener, const std::vector<std::size_t>& who, U from, U to, U searchAt = 0, bool reacquire = false) {
     const auto& L = s.p[listener].dev->left;
     const auto& R = s.p[listener].dev->right;
     std::vector<float> mono(L.size());
@@ -312,7 +409,7 @@ static Analysis analyse(const Sim& s, std::size_t listener, const std::vector<st
     for (auto q : who) refs.push_back({s.p[q].ref.data(), U(s.p[q].ref.size()), (long long)s.p[q].dev->inOffset});
     multimeasure::Options o;
     o.searchAt = searchAt;
-    o.reacquire = false;
+    o.reacquire = reacquire;
     return multimeasure::analyse(mono.data(), L.data(), R.data(), U(L.size()), refs, from, to, o);
 }
 
@@ -465,6 +562,7 @@ struct GapCase {
     double at{11}, ms{100};
     int mode{1};                      // 1 drop, 2 hold
     double loss{};                    // instead of an outage: drop this fraction for `ms`
+    double ppm{};                     // 4.5.5f: device deviation of the other participants
     bool conceal{false};
     bool nominal{false};
     unsigned lead{2};
@@ -483,7 +581,7 @@ struct GapResult {
 
 // No policy override in the environment: the engine defaults are under test.
 static bool defaultPolicy() {
-    for (const char* v : {"MDEV_POLICY", "MDEV_RESEND", "MDEV_RAMP", "MDEV_RESYNC", "MDEV_RESET"})
+    for (const char* v : {"MDEV_POLICY", "MDEV_RESEND", "MDEV_RAMP", "MDEV_RESYNC", "MDEV_RESET", "MDEV_OCC", "MDEV_OCC_MAX", "MDEV_OCC_GAIN", "MDEV_HORIZON", "MDEV_DLL", "MDEV_OCC_FIXED", "MDEV_DROPX", "MDEV_OCC_SLEW", "MDEV_GAP_PPM"})
         if (std::getenv(v)) return false;
     return true;
 }
@@ -504,6 +602,10 @@ static GapResult gapRun(const GapCase& c) {
     L0.fault = std::make_unique<FaultPlan>();
     for (auto q : c.out) L0.fault->rules.push_back({unsigned(q - 1), c.at, c.at + c.ms / 1000.0, c.mode, c.loss});
     make(*s, c.n - 1);
+    // 4.5.5f: device deviation under the faults (ppm, -ppm, ppm/2, ... per participant).
+    double gapPpm = c.ppm;
+    if (const char* e = std::getenv("MDEV_GAP_PPM")) gapPpm = std::atof(e);
+    for (std::size_t i = 1; i < s->p.size(); ++i) s->p[i].dev->ppm = (i % 2 ? 1 : -1) * gapPpm / double((i + 1) / 2);
     mesh(*s, c.n);
     U silencedAt = 0, silencedEnd = 0;
     std::vector<U> base(c.n * 9, 0);  // slot counters at 10.5 s (the start-up of the stream is not the fault)
@@ -616,6 +718,13 @@ static GapResult gapRun(const GapCase& c) {
     return r;
 }
 
+static bool occGuardOn() {
+    P2Config c;
+    if (const char* e = std::getenv("MDEV_OCC")) c.occupancy.mode = std::atoi(e);
+    if (const char* e = std::getenv("MDEV_OCC_MAX")) c.occupancy.maxPpm = std::atof(e);
+    return c.occupancy.mode != 0 && c.occupancy.maxPpm > 0;
+}
+
 // Shared verdict of an outage that one or more (not all) participants suffer.
 static void expectOutage(const GapCase& c, const GapResult& r) {
     const std::string n = c.name + ": ";
@@ -623,8 +732,12 @@ static void expectOutage(const GapCase& c, const GapResult& r) {
     expect(r.othersFailed == 0, n + "the participants without the fault played and identified in every block (independent streams; "
                                     "blocks beside a concealed tail counted apart)");
     expect(r.silencedDuring == 0 && r.open && r.over == 0, n + "no output lock, output within the ceiling");
-    expect(r.recoverMs > -1e9 && r.postFailed == 0 && r.preFailed == 0 && r.lagShift <= 2 && r.lagFreshShift <= 2,
-           n + "the faulted stream returns and stays identified, its delay not grown (<= +2 frames: no stale or old PCM)");
+    // 4.5.5f: with the occupancy guard on, the resampling it applies moves a
+    // stream's delay by a few frames (250 ppm: 12 frames a second); stale or
+    // old PCM moves it by a block or more. Without the guard, +2 frames.
+    const long tol = occGuardOn() ? 32 : 2;
+    expect(r.recoverMs > -1e9 && r.postFailed == 0 && r.preFailed == 0 && r.lagShift <= tol && r.lagFreshShift <= tol,
+           n + "the faulted stream returns and stays identified, its delay not grown (<= +2 frames, +32 with the guard: no stale or old PCM)");
     // 4.5.5f: AOO zero-fills a block it lost (resend limit 0) and reports it;
     // such a block plays as silence. Any other played-but-unidentified block fails.
     expect(r.measurementOnly <= r.aooLost,
@@ -640,6 +753,285 @@ static void expectOutage(const GapCase& c, const GapResult& r) {
         const double hold = (std::ceil(c.aooMs * 48.0 / 256) + 2) * blockMs;
         expect(r.recoverMs <= hold + 2 * blockMs, n + "extra silence beyond the fault within the resync hold + 2 blocks");
     }
+}
+
+
+// ------------------------------------------------- 4.5.5f clock deviation
+
+// Real (virtual-time) delay of participant q's signal at listener l over the
+// output window [W0, W1) (global frames of l): per identified block, the
+// virtual time l's device played the block minus the time q's device took
+// it in (each device's own schedule: its ppm, stalls). Bounded memory: local
+// copies of the window and references made for it; the lag is searched near
+// the previous window's delay (`expUs`, < 0: unknown), so a frame axis that
+// drifts by hours of ppm stays within the search range.
+struct WinPair {
+    bool found{};
+    double delayMs{}, minMs{}, maxMs{};
+    U checked{}, failed{};
+};
+static std::vector<WinPair> windowDelay(const Sim& s, std::size_t l, const std::vector<std::size_t>& who, U W0, U W1,
+                                        std::vector<double>& expUs) {
+    const auto& D = *s.p[l].dev;
+    constexpr U pre = 9700;
+    std::vector<WinPair> out(who.size());
+    if (W0 < D.base + pre || W1 > D.base + D.left.size()) return out;
+    const U A = W0 - pre, cnt = W1 - A;
+    std::vector<float> mono(cnt), L(cnt), R(cnt);
+    for (U j = 0; j < cnt; ++j) {
+        L[j] = D.left[A + j - D.base];
+        R[j] = D.right[A + j - D.base];
+        mono[j] = 0.5f * (L[j] + R[j]);
+    }
+    std::vector<std::vector<float>> xs(who.size());
+    std::vector<multimeasure::Ref> refs;
+    std::vector<long long> shift(who.size());
+    for (std::size_t k = 0; k < who.size(); ++k) {
+        const auto& S = *s.p[who[k]].dev;
+        long long expLag = 0;
+        if (expUs[k] >= 0) expLag = (long long)std::llround(double(W0) - S.frameAt(D.timeOf(double(W0)) - expUs[k]));
+        const long long d = expUs[k] >= 0 ? expLag - 2000 : 0;  // the searched lag stays near 2000
+        shift[k] = d;
+        const long long io = (long long)S.inOffset;
+        long long I0 = (long long)A - 9700 - d - io;
+        if (I0 < 0) I0 = 0;
+        const long long I1 = (long long)W1 - d - io + 16;
+        if (I1 <= I0) return out;
+        xs[k].resize(std::size_t(I1 - I0));
+        for (long long i = 0; i < I1 - I0; ++i) xs[k][std::size_t(i)] = trace::ident(s.p[who[k]].seed, U(I0 + i), s.p[who[k]].amp);
+        refs.push_back({xs[k].data(), U(xs[k].size()), d + io + I0 - (long long)A});
+    }
+    std::vector<double> sum(who.size()), mn(who.size(), 1e300), mx(who.size(), -1e300);
+    std::vector<U> n(who.size());
+    multimeasure::Options o;
+    o.searchAt = pre;
+    o.reacquire = true;
+    o.onBlock = [&](std::size_t k, U f0, long lag) {
+        const double f = double(A + f0);
+        const double sf = f - double(lag + shift[k]);  // q's global frame (output f - lag)
+        const double us = D.timeOf(f) - s.p[who[k]].dev->timeOf(sf);
+        sum[k] += us; mn[k] = std::min(mn[k], us); mx[k] = std::max(mx[k], us); ++n[k];
+    };
+    const auto a = multimeasure::analyse(mono.data(), L.data(), R.data(), cnt, refs, pre, cnt, o);
+    for (std::size_t k = 0; k < who.size(); ++k) {
+        out[k].checked = a.src[k].checked;
+        out[k].failed = a.src[k].failed;
+        out[k].found = n[k] > 0;
+        if (n[k]) {
+            out[k].delayMs = sum[k] / double(n[k]) / 1000.0;
+            out[k].minMs = mn[k] / 1000.0;
+            out[k].maxMs = mx[k] / 1000.0;
+            expUs[k] = sum[k] / double(n[k]);
+        }
+    }
+    return out;
+}
+
+struct ClockCase {
+    std::string name;
+    unsigned n{4};
+    std::vector<double> ppm, slope, sine, host;  // per participant (missing: 0)
+    double sinePeriod{600};
+    U jitterUs{};
+    std::vector<std::vector<unsigned>> sizes;
+    struct St { std::size_t who; double at, ms; };
+    std::vector<St> stalls;
+    int stallMode{0};
+    double seconds{60}, window{2}, every{10}, settle{10};
+    int aooMs{10};
+    bool quiet{false};
+};
+struct ClockPair {
+    std::size_t l{}, q{};
+    std::vector<double> t, delay;
+    U checked{}, failed{}, windows{}, missing{};
+    double first{}, last{}, lo{1e300}, hi{-1e300};
+    double growth() const {  // largest rise of the delay above its lowest earlier value
+        double g = 0, m = 1e300;
+        for (double d : delay) { m = std::min(m, d); g = std::max(g, d - m); }
+        return g;
+    }
+};
+struct ClockResult {
+    std::vector<ClockPair> pairs;
+    double rangeMax{}, growthMax{}, endGrowthMax{}, delayMax{}, delayMed{}, estErrMax{};
+    U excessDrops{}, guardActs{}, corrTicks{};
+    double corrMax{};
+    U failed{}, checked{}, missingWindows{}, aooLost{}, gaps{}, resets{}, missing{}, steps{}, over{}, silenced{}, late{};
+    double fillMean{};
+};
+static double vec(const std::vector<double>& v, std::size_t i) { return i < v.size() ? v[i] : 0.0; }
+
+
+struct ClockCount { U aooLost{}, gaps{}, resets{}, missing{}, steps{}, over{}, silenced{}, late{}, excessDrops{}, guardActs{}, corrTicks{}; };
+static ClockCount clockCount(const Sim& s) {
+    ClockCount k;
+    for (std::size_t l = 0; l < s.p.size(); ++l) {
+        const auto& E = *s.p[l].eng;
+        for (unsigned j = 0; j < E.peerSlots(); ++j) {
+            const auto& st = E.peerStats(j);
+            k.aooLost += st.aooLost.load();
+            k.gaps += st.gaps.load();
+            k.resets += st.resets.load();
+            k.missing += st.framesMissing.load();
+            k.excessDrops += st.excessDrops.load();
+            k.guardActs += st.guardActs.load();
+            k.corrTicks += st.corrTicks.load();
+        }
+        k.steps += E.stats().clockSteps.load();
+        k.over += s.p[l].dev->overCeiling + s.p[l].dev->nonFinite;
+        k.silenced += E.session().silenced();
+        k.late += E.stats().txLate + E.stats().rxLate + E.stats().rxBusy + E.stats().rxOverflow;
+    }
+    return k;
+}
+
+static ClockResult clockRun(const ClockCase& c) {
+    auto s = build(c.n);
+    s->seconds = c.seconds;
+    s->aooMs = c.aooMs;
+    s->sizes = c.sizes;
+    s->noRef = true;
+    for (std::size_t i = 0; i < c.n; ++i) s->p[i].hostPpm = vec(c.host, i);
+    make(*s, c.n - 1);
+    for (std::size_t i = 0; i < c.n; ++i) {
+        auto& d = *s->p[i].dev;
+        d.ppm = vec(c.ppm, i);
+        d.ppmSlope = vec(c.slope, i);
+        d.ppmSine = vec(c.sine, i);
+        d.ppmPeriod = c.sinePeriod;
+        d.jitterUs = c.jitterUs;
+        d.stallMode = c.stallMode;
+        for (const auto& st : c.stalls) if (st.who == i) d.stalls.push_back({st.at, st.ms});
+    }
+    mesh(*s, c.n);
+    ClockResult res;
+    std::vector<std::vector<double>> exp(c.n, std::vector<double>(c.n - 1, -1.0));
+    for (std::size_t l = 0; l < c.n; ++l)
+        for (auto q : others(c.n, l)) { ClockPair p; p.l = l; p.q = q; res.pairs.push_back(p); }
+    std::vector<U> fillS0(c.n * c.n), fillN0(c.n * c.n);
+    double nextWin = c.settle;
+    U fs = 0, fn = 0;
+    ClockCount base;
+    bool based = false;
+    s->event = [&](double t, Sim& m) {
+        if (!based && t >= c.settle) { based = true; base = clockCount(m); }
+        if (t < nextWin + c.window + 0.3) return;
+        const double w0 = nextWin;
+        nextWin += c.every;
+        for (std::size_t l = 0; l < c.n; ++l) {
+            auto& D = *m.p[l].dev;
+            const U W0 = U(D.frameAt(double(g_t0) + w0 * 1e6)) / 256 * 256, W1 = W0 + U(c.window * 48000);
+            const auto who = others(c.n, l);
+            const auto w = windowDelay(m, l, who, W0, W1, exp[l]);
+            const auto& E = *m.p[l].eng;
+            // Estimated device rate (engine clock units) against the true one.
+            const double trueRate = 48000.0 * (1 + D.ppmAt(double(vnow)) * 1e-6) / (1 + m.p[l].hostPpm * 1e-6);
+            const double err = (E.rxClock().rate() / trueRate - 1) * 1e6;
+            if (t > c.settle + 5) res.estErrMax = std::max(res.estErrMax, std::fabs(err));
+            for (std::size_t k = 0; k < who.size(); ++k) {
+                auto& P = *std::find_if(res.pairs.begin(), res.pairs.end(), [&](const ClockPair& x) { return x.l == l && x.q == who[k]; });
+                ++P.windows;
+                P.checked += w[k].checked;
+                P.failed += w[k].failed;
+                const int slot = m.slotOf[l][who[k]];
+                const auto& st = E.peerStats(unsigned(slot));
+                const U s1 = st.fillSum.load(), n1 = st.fillN.load();
+                const std::size_t key = l * c.n + who[k];
+                const double fill = n1 > fillN0[key] ? double(s1 - fillS0[key]) / double(n1 - fillN0[key]) / 1000.0 : -1;
+                fs += s1 - fillS0[key]; fn += n1 - fillN0[key];
+                fillS0[key] = s1; fillN0[key] = n1;
+                if (!w[k].found) { ++P.missing; continue; }
+                P.t.push_back(w0);
+                P.delay.push_back(w[k].delayMs);
+                if (P.delay.size() == 1) P.first = w[k].delayMs;
+                P.last = w[k].delayMs;
+                P.lo = std::min(P.lo, w[k].delayMs);
+                P.hi = std::max(P.hi, w[k].delayMs);
+                if (!c.quiet || l == 0)
+                    std::printf("CLOCKWIN %s t=%.0f p%zu->p%zu delay_ms=%.3f in_window=%.3f..%.3f failed=%llu/%llu fill=%.3f est_err_ppm=%.2f "
+                                "corr_ppm=%.1f occ_ref=%llu\n",
+                                c.name.c_str(), w0, who[k], l, w[k].delayMs, w[k].minMs, w[k].maxMs, (unsigned long long)w[k].failed,
+                                (unsigned long long)w[k].checked, fill, err, double(st.corrMilliPpm.load()) / 1000.0,
+                                (unsigned long long)st.occRef.load());
+            }
+            D.trim(W1 > 2 * 48000 ? W1 - 2 * 48000 : 0);
+        }
+    };
+    std::vector<std::size_t> all;
+    for (std::size_t i = 0; i < c.n; ++i) all.push_back(i);
+    run(*s, all);
+    std::vector<double> lat;
+    for (auto& P : res.pairs) {
+        res.failed += P.failed;
+        res.checked += P.checked;
+        res.missingWindows += P.missing;
+        if (!P.delay.empty()) {
+            res.rangeMax = std::max(res.rangeMax, P.hi - P.lo);
+            res.growthMax = std::max(res.growthMax, P.growth());
+            res.endGrowthMax = std::max(res.endGrowthMax, P.last - P.first);
+            res.delayMax = std::max(res.delayMax, P.hi);
+            lat.push_back(P.last);
+        }
+        std::printf("CLOCKPAIR %s p%zu->p%zu windows=%llu first_ms=%.3f last_ms=%.3f range_ms=%.3f growth_ms=%.3f failed=%llu/%llu missing_windows=%llu\n",
+                    c.name.c_str(), P.q, P.l, (unsigned long long)P.windows, P.first, P.last, P.delay.empty() ? -1.0 : P.hi - P.lo, P.growth(),
+                    (unsigned long long)P.failed, (unsigned long long)P.checked, (unsigned long long)P.missing);
+    }
+    if (!lat.empty()) { std::sort(lat.begin(), lat.end()); res.delayMed = lat[lat.size() / 2]; }
+    // Counters from the first window on (the start, the locked output before
+    // Recover and the joins are not part of the deviation test).
+    const auto end = clockCount(*s);
+    res.aooLost = end.aooLost - base.aooLost;
+    res.gaps = end.gaps - base.gaps;
+    res.resets = end.resets - base.resets;
+    res.missing = end.missing - base.missing;
+    res.steps = end.steps - base.steps;
+    res.over = end.over;
+    res.silenced = end.silenced - base.silenced;
+    res.late = end.late - base.late;
+    res.excessDrops = end.excessDrops - base.excessDrops;
+    res.guardActs = end.guardActs - base.guardActs;
+    res.corrTicks = end.corrTicks - base.corrTicks;
+    for (std::size_t l = 0; l < c.n; ++l)
+        for (unsigned j = 0; j < s->p[l].eng->peerSlots(); ++j)
+            res.corrMax = std::max(res.corrMax, double(s->p[l].eng->peerStats(j).corrMaxMilliPpm.load()) / 1000.0);
+    res.fillMean = fn ? double(fs) / double(fn) / 1000.0 : -1;
+    for (std::size_t l = 0; l < c.n; ++l) {
+        const auto& E = *s->p[l].eng;
+        const auto& D = *s->p[l].dev;
+        std::printf("CLOCKDEV %s p%zu clock_steps=%llu clock_skipped=%llu not_ready=%llu frames_missing=%llu rx_late=%llu rx_busy=%llu "
+                    "rx_overflow=%llu tx_late=%llu rx_wake_late_ticks=%llu reanchors=%llu skipped_frames=%llu\n",
+                    c.name.c_str(), l, (unsigned long long)E.stats().clockSteps.load(), (unsigned long long)E.stats().clockSkipped.load(),
+                    (unsigned long long)E.stats().notReady.load(), (unsigned long long)E.stats().framesMissing.load(),
+                    (unsigned long long)E.stats().rxLate.load(), (unsigned long long)E.stats().rxBusy.load(),
+                    (unsigned long long)E.stats().rxOverflow.load(), (unsigned long long)E.stats().txLate.load(),
+                    (unsigned long long)E.stats().rxWakeLateTicks.load(), (unsigned long long)D.reanchors,
+                    (unsigned long long)D.skippedFrames);
+    }
+    std::printf("CLOCK %s seconds=%.0f windows_every=%.0f window_s=%.1f delay_med_ms=%.3f delay_max_ms=%.3f range_max_ms=%.3f growth_max_ms=%.3f failed=%llu/%llu "
+                "missing_windows=%llu aoo_lost=%llu gaps=%llu resets=%llu missing_frames=%llu clock_steps=%llu est_err_max_ppm=%.2f fill_mean=%.3f "
+                "over=%llu silenced=%llu late=%llu excess_drops=%llu guard_acts=%llu corr_ticks=%llu corr_max_ppm=%.1f\n",
+                c.name.c_str(), c.seconds, c.every, c.window, res.delayMed, res.delayMax, res.rangeMax, res.growthMax, (unsigned long long)res.failed,
+                (unsigned long long)res.checked, (unsigned long long)res.missingWindows, (unsigned long long)res.aooLost,
+                (unsigned long long)res.gaps, (unsigned long long)res.resets, (unsigned long long)res.missing, (unsigned long long)res.steps,
+                res.estErrMax, res.fillMean, (unsigned long long)res.over, (unsigned long long)res.silenced, (unsigned long long)res.late,
+                (unsigned long long)res.excessDrops, (unsigned long long)res.guardActs, (unsigned long long)res.corrTicks, res.corrMax);
+    return res;
+}
+// Stable under the deviation: every window identified, no supply failure, the
+// delay of every pair within `range` ms over the run (no persistent growth).
+static void expectStable(const ClockCase& c, const ClockResult& r, double range = 1.0) {
+    const std::string n = c.name + ": ";
+    // At 200 ppm a few blocks are played but not identified: the 3-tap fit
+    // of a fractional delay moving 0.05 frame per block (no lost block,
+    // gap or missing frame: checked below). At most 1 in 1000.
+    expect(r.missingWindows == 0 && r.checked > 0 && r.failed * 1000 <= r.checked,
+           n + "every pair identified in every window, at most 1/1000 blocks not (" + std::to_string(r.failed) + "/" +
+               std::to_string(r.checked) + ")");
+    expect(r.aooLost == 0 && r.gaps == 0 && r.missing == 0, n + "no lost block, stream gap or missing frame after the start");
+    expect(r.growthMax <= range, n + "delay of every pair never rose more than " + std::to_string(range).substr(0, 4) +
+                                     " ms above an earlier value (no growth; a drained start-up excess is a fall)");
+    expect(r.over == 0 && r.silenced == 0, n + "no output lock, output within the ceiling");
 }
 
 int main(int argc, char** argv) {
@@ -755,7 +1147,10 @@ int main(int argc, char** argv) {
         mesh(*s, 4);
         run(*s, {0, 1, 2, 3});
         const auto who = others(4, 0);
-        const auto a = analyse(*s, 0, who, sec(10), sec(17.5));
+        // 4.5.5f: participant 3 resyncs (a backlog after its stalls is
+        // dropped): it plays again at a new lag. Tracked there (re-acquired),
+        // or its mistimed reference would be counted against the others.
+        const auto a = analyse(*s, 0, who, sec(10), sec(17.5), 0, true);
         print("burst", 0, who, a);
         expect(clean(a.src[0]) && clean(a.src[1]), "burst: participants 1 and 2 clean at listener 0 while 3 is bursty");
         const auto& e = *s->p[0].eng;
@@ -951,6 +1346,120 @@ int main(int argc, char** argv) {
         expect(over == 0, "ceiling: five loud participants summed: every output sample within 0.5");
     };
 
+
+    // ---- Stage 4.5.5f: device clock deviation (docs/CLOCK_455F.md). Four
+    // participants, delays measured in virtual time per window (all 12 pairs).
+    for (double x : {25.0, 50.0, 100.0, 200.0}) {
+        const std::string name = "clock-ppm" + std::to_string(int(x));
+        tests[name] = [x, name] {
+            ClockCase c;
+            c.name = name;
+            c.ppm = {0, x, -x, x / 2};
+            expectStable(c, clockRun(c), x >= 200 ? 2.0 : 1.0);  // 200 ppm: AOO alone 1.6 ms
+        };
+    }
+    // Deviation that changes: a slope and a slow swing. The 20 s clock fit
+    // lags (up to 77 ppm here, 1 ppm/s is extreme): within the guard band.
+    tests["clock-slow"] = [] {
+        ClockCase c;
+        c.name = "clock-slow";
+        c.seconds = 90;
+        c.slope = {0, 1.0, -1.0, 0};       // ppm per second: 0 -> +-80 ppm
+        c.sine = {0, 0, 0, 60};            // +-60 ppm, period 60 s
+        c.sinePeriod = 60;
+        expectStable(c, clockRun(c), 4.0);
+    };
+    // Independent host clocks as well as device clocks: AOO's ratio is off by
+    // the host clocks' difference (up to 100 ppm here); the guard bounds the
+    // delay to its band (1.25 blocks = 6.7 ms) instead of letting it run.
+    tests["clock-host"] = [] {
+        ClockCase c;
+        c.name = "clock-host";
+        c.seconds = 150;
+        c.ppm = {0, 30, -20, 10};
+        c.host = {0, 50, -50, 20};
+        const auto r = clockRun(c);
+        // The excess side is drained by the guard; a link drifting toward
+        // shortage runs dry once (the queue read at the ticks cannot tell it
+        // from a link at the bottom of its arrival-phase sawtooth, CLOCK_455F.md)
+        // and the fast resync restores it: counted gaps, then back in band.
+        std::printf("INFO %s: largest rise %.3f ms, at the end %.3f ms against the first window, gaps %llu\n", c.name.c_str(), r.growthMax,
+                    r.endGrowthMax, (unsigned long long)r.gaps);
+        expect(r.missingWindows == 0 && r.over == 0 && r.silenced == 0 && r.failed * 500 <= r.checked,
+               c.name + ": every window identified, no output lock, at most 1/500 blocks not identified");
+        // Bound: the band (1 block) + the phase sawtooth (1 block) = 10.7 ms.
+        expect(r.endGrowthMax <= 2 * 256 / 48.0, c.name + ": at the end every pair within 2 blocks (10.7 ms) of its first delay");
+        expect(r.gaps <= 4 && r.aooLost == 0, c.name + ": at most 4 drift underruns in 150 s (12 links, up to 100 ppm), no lost block");
+        if (defaultPolicy()) expect(r.guardActs > 0 && r.corrMax <= 250.001, c.name + ": the guard acted, within its 250 ppm bound");
+    };
+    tests["clock-jitter"] = [] {  // callback entry up to 2 ms late (frames on time)
+        ClockCase c;
+        c.name = "clock-jitter";
+        c.ppm = {0, 100, -100, 50};
+        c.jitterUs = 2000;
+        expectStable(c, clockRun(c));
+    };
+    // Variable callback sizes AND deviation: an open problem found here (the
+    // 4.5.5e policy B fails it worse: 12253 lost blocks). Research only, not
+    // in CTest; it checks the safety contracts and prints the counts.
+    tests["clock-variable"] = [] {
+        ClockCase c;
+        c.name = "clock-variable";
+        c.ppm = {0, 100, -100, 50};
+        c.sizes = {{192, 320, 256, 128, 384}, {240, 272, 64, 448}, {128, 384}, {256}};  // as 4.5.5d "variable"
+        const auto r = clockRun(c);
+        expect(r.over == 0 && r.silenced == 0, c.name + ": no output lock, output within the ceiling (supply failures: open, CLOCK_455F.md)");
+    };
+    // Short device stalls (15 ms, then every callback late: catch-up). The
+    // stalled participant's late blocks reach the others in a burst after
+    // their stream returned; 4.5.5f drops that burst once (else +15..22 ms
+    // stayed, CLOCK_455F.md).
+    tests["clock-stall"] = [] {
+        ClockCase c;
+        c.name = "clock-stall";
+        c.ppm = {0, 50, -50, 25};
+        c.stalls = {{0, 30.0, 15}, {1, 40.0, 15}};
+        const auto r = clockRun(c);
+        expect(r.missingWindows == 0 && r.over == 0 && r.silenced == 0, c.name + ": every window identified, no output lock");
+        expect(r.growthMax <= 7.5, c.name + ": delay of every pair at most the guard band (7.5 ms) above its earlier value after the stalls");
+        if (defaultPolicy()) expect(r.excessDrops > 0, c.name + ": the late burst after a stall was dropped (not played as delay)");
+    };
+    // CP7: one hour of deviation (deterministic; windows every 60 s, bounded
+    // memory). Label "long" in CTest: not in the default run.
+    tests["clock-hour"] = [] {
+        ClockCase c;
+        c.name = "clock-hour";
+        c.seconds = 3600;
+        c.every = 60;
+        c.quiet = true;
+        c.ppm = {0, 100, -50, 25};
+        c.sine = {20, 0, 30, 0};  // slow swings on top (period 15 min)
+        c.sinePeriod = 900;
+        const auto r = clockRun(c);
+        expectStable(c, r, 2.0);
+    };
+    // CP5: a stall over 20 ms. mode 1 = the virtual device's re-anchor (its
+    // frame axis falls behind real time by the stall: SimDevice); mode 2 = a
+    // hardware clock (the frames of the stall are lost, the axis continues).
+    for (int mode : {1, 2}) {
+        for (int who : {0, 1}) {  // the listener's own device, or a sender's
+            const std::string name = std::string("reanchor-") + (mode == 1 ? "sim" : "hw") + (who ? "-sender" : "-listener");
+            tests[name] = [mode, who, name] {
+                ClockCase c;
+                c.name = name;
+                c.seconds = 180;
+                c.ppm = {0, 30, -30, 10};
+                c.stallMode = mode;
+                c.stalls = {{std::size_t(who), 30.0, 35}};
+                const auto r = clockRun(c);
+                expect(r.missingWindows == 0 && r.over == 0 && r.silenced == 0, c.name + ": every window identified, no output lock");
+                std::printf("INFO %s: largest rise right after the stall %.3f ms; at the end %.3f ms above the first window\n", c.name.c_str(),
+                            r.growthMax, r.endGrowthMax);
+                expect(r.endGrowthMax <= 7.5, c.name + ": 140 s after the stall every pair is back within the guard band (7.5 ms) of its delay before");
+                if (defaultPolicy()) expect(r.guardActs > 0 && r.corrMax <= 250.001, c.name + ": drained by the guard (no drop or repeat), within 250 ppm");
+            };
+        }
+    }
 
     // ---- Stage 4.5.5e: per-participant faults and recovery (listener 0)
     struct Named { const char* name; double ms; };
