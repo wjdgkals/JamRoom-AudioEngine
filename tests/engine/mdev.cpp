@@ -231,6 +231,14 @@ static void make(Sim& s, unsigned slots) {
         c.nominalTags = s.nominal;
         c.peers = slots;
         c.recovery = q.rec;
+        // Policy comparison only (docs/CLOCK_455F.md); unset in CTest: the defaults.
+        //   A: 4.5.5d (no reset, hold 1, no ramp, AOO resend 5); B: 4.5.5e
+        //   (reset at the first playable tick, hold, ramp, resend 5); C: 4.5.5f.
+        if (const char* e = std::getenv("MDEV_POLICY")) {
+            if (*e == 'A') { c.recovery.resetOnArrival = false; c.recovery.resetOnResume = false; c.recovery.resyncBlocks = 1; c.recovery.rampFrames = 0; c.aooResendLimit = 5; }
+            if (*e == 'B') { c.recovery.resetOnArrival = false; c.aooResendLimit = 5; }
+        }
+        if (const char* e = std::getenv("MDEV_RESEND")) c.aooResendLimit = std::atoi(e);
         q.eng = std::make_unique<P2Engine>(*q.dev, c, MonotonicClock{nullptr, vclock}, Sleeper{nullptr, vsleep});
         q.own.e = q.eng.get();
         if (q.fault) q.fault->eng = q.eng.get();
@@ -468,10 +476,17 @@ struct GapResult {
     double recoverMs{-1};  // fault end -> first identified block of every faulted participant (worst)
     long lagShift{-100000};       // lag after - lag before (worst; > 0: the delay grew, stale PCM)
     long lagFreshShift{-100000};  // the same with the lag searched again after the fault
-    U silencedDuring{}, over{}, gaps{}, starves{}, resumes{}, resets{}, staleResets{}, concealed{}, recoverTicksMax{}, aooLost{};
+    U silencedDuring{}, over{}, gaps{}, starves{}, resumes{}, resets{}, staleResets{}, concealed{}, recoverTicksMax{}, aooLost{}, arrivalResets{};
     U played{}, held{}, missing{};
     bool open{};
 };
+
+// No policy override in the environment: the engine defaults are under test.
+static bool defaultPolicy() {
+    for (const char* v : {"MDEV_POLICY", "MDEV_RESEND", "MDEV_RAMP", "MDEV_RESYNC", "MDEV_RESET"})
+        if (std::getenv(v)) return false;
+    return true;
+}
 
 static GapResult gapRun(const GapCase& c) {
     auto s = build(c.n);
@@ -491,15 +506,16 @@ static GapResult gapRun(const GapCase& c) {
     make(*s, c.n - 1);
     mesh(*s, c.n);
     U silencedAt = 0, silencedEnd = 0;
-    std::vector<U> base(c.n * 8, 0);  // slot counters at 10.5 s (the start-up of the stream is not the fault)
+    std::vector<U> base(c.n * 9, 0);  // slot counters at 10.5 s (the start-up of the stream is not the fault)
     bool based = false;
     s->event = [&](double t, Sim& m) {
         if (!silencedAt && t >= 10) silencedAt = m.p[0].eng->session().silenced();
         if (!based && t >= 10.5 && (based = true))
             for (unsigned k = 0; k + 1 < c.n; ++k) {
                 const auto& st = m.p[0].eng->peerStats(k);
-                base[k * 8 + 0] = st.gaps; base[k * 8 + 1] = st.starves; base[k * 8 + 2] = st.resumes; base[k * 8 + 3] = st.resets;
-                base[k * 8 + 4] = st.staleResets; base[k * 8 + 5] = st.framesConcealed; base[k * 8 + 6] = st.aooLost; base[k * 8 + 7] = 1;
+                base[k * 9 + 0] = st.gaps; base[k * 9 + 1] = st.starves; base[k * 9 + 2] = st.resumes; base[k * 9 + 3] = st.resets;
+                base[k * 9 + 4] = st.staleResets; base[k * 9 + 5] = st.framesConcealed; base[k * 9 + 6] = st.aooLost; base[k * 9 + 7] = 1;
+                base[k * 9 + 8] = st.arrivalResets;
             }
         if (!silencedEnd && t >= 17.5) silencedEnd = m.p[0].eng->session().silenced();
     };
@@ -563,10 +579,11 @@ static GapResult gapRun(const GapCase& c) {
         else if (r.recoverMs > -1e9) r.recoverMs = std::max(r.recoverMs, double(lost) * 256 / 48.0 - (c.loss > 0 ? 0 : c.ms));
         const unsigned k = unsigned(who[q] - 1);
         const auto& st = s->p[0].eng->peerStats(k);
-        const U* b = &base[k * 8];
+        const U* b = &base[k * 9];
         r.gaps += st.gaps - b[0]; r.starves += st.starves - b[1]; r.resumes += st.resumes - b[2]; r.resets += st.resets - b[3];
         r.staleResets += st.staleResets - b[4]; r.concealed += st.framesConcealed - b[5]; r.aooLost += st.aooLost - b[6];
         r.recoverTicksMax = std::max<U>(r.recoverTicksMax, st.recoverTicksMax);
+        r.arrivalResets += st.arrivalResets - b[8];
         r.played += st.framesPlayed; r.held += st.framesHeld; r.missing += st.framesMissing;
     }
     // An independent lag search well after the fault: the stream's delay
@@ -587,13 +604,13 @@ static GapResult gapRun(const GapCase& c) {
     slotLine(c.name.c_str(), 0, *s->p[0].eng);
     std::printf("FAULT %s ms=%.1f mode=%s conceal=%d failed=%llu engine_unplayed=%llu measurement_only=%llu uncovered=%llu post_failed=%llu "
                 "others_failed=%llu others_interfered=%llu pre_failed=%llu extra_silence_ms=%.2f lag_shift=%ld lag_fresh_shift=%ld locked_callbacks=%llu gaps=%llu starves=%llu resumes=%llu resets=%llu "
-                "stale_resets=%llu recover_ticks_max=%llu concealed=%llu aoo_lost=%llu over=%llu\n",
+                "stale_resets=%llu arrival_resets=%llu recover_ticks_max=%llu concealed=%llu aoo_lost=%llu over=%llu\n",
                 c.name.c_str(), c.ms, c.loss > 0 ? "loss" : c.mode == 2 ? "hold" : "drop", int(c.conceal), (unsigned long long)r.failedOut,
                 (unsigned long long)r.engineUnplayed, (unsigned long long)r.measurementOnly, (unsigned long long)r.uncovered,
                 (unsigned long long)r.postFailed, (unsigned long long)r.othersFailed, (unsigned long long)r.othersInterfered,
                 (unsigned long long)r.preFailed, r.recoverMs, r.lagShift, r.lagFreshShift,
                 (unsigned long long)r.silencedDuring, (unsigned long long)r.gaps, (unsigned long long)r.starves,
-                (unsigned long long)r.resumes, (unsigned long long)r.resets, (unsigned long long)r.staleResets,
+                (unsigned long long)r.resumes, (unsigned long long)r.resets, (unsigned long long)r.staleResets, (unsigned long long)r.arrivalResets,
                 (unsigned long long)r.recoverTicksMax, (unsigned long long)r.concealed, (unsigned long long)r.aooLost,
                 (unsigned long long)r.over);
     return r;
@@ -608,7 +625,10 @@ static void expectOutage(const GapCase& c, const GapResult& r) {
     expect(r.silencedDuring == 0 && r.open && r.over == 0, n + "no output lock, output within the ceiling");
     expect(r.recoverMs > -1e9 && r.postFailed == 0 && r.preFailed == 0 && r.lagShift <= 2 && r.lagFreshShift <= 2,
            n + "the faulted stream returns and stays identified, its delay not grown (<= +2 frames: no stale or old PCM)");
-    expect(r.measurementOnly == 0, n + "every failed block is one the engine did not play (no measurement-only failure)");
+    // 4.5.5f: AOO zero-fills a block it lost (resend limit 0) and reports it;
+    // such a block plays as silence. Any other played-but-unidentified block fails.
+    expect(r.measurementOnly <= r.aooLost,
+           n + "every failed block is one the engine did not play or AOO reported lost (no unexplained failure)");
     expect(c.conceal ? r.concealed <= 256 * std::max<U>(1, r.gaps) : r.concealed == 0,
            n + (c.conceal ? "concealment within one block per gap" : "no concealment (off)"));
     if (c.ms >= 30 && c.loss <= 0) {
@@ -941,7 +961,16 @@ int main(int argc, char** argv) {
             GapCase c;
             c.name = g.name;
             c.ms = g.ms;
-            expectOutage(c, gapRun(c));
+            const auto r = gapRun(c);
+            expectOutage(c, r);
+            if (defaultPolicy()) {  // 4.5.5f fast resync (docs/CLOCK_455F.md)
+                const double blockMs = 256 / 48.0;
+                const U faultBlocks = U(std::ceil(g.ms / blockMs - 1e-9));
+                expect(r.recoverMs <= 3 * blockMs + 0.01,
+                       c.name + ": fast resync: extra silence beyond the fault at most 3 blocks");
+                expect(r.failedOut <= faultBlocks + 4,
+                       c.name + ": fast resync: silent blocks at most the fault + 4 (one straddled block, 3 to resync)");
+            }
         };
     }
     for (const auto& g : {Named{"conceal1", 256 / 48.0}, Named{"conceal10", 10 * 256 / 48.0}, Named{"conceal500ms", 500}}) {
@@ -977,6 +1006,8 @@ int main(int argc, char** argv) {
         c.mode = 2;
         const auto r = gapRun(c);
         expectOutage(c, r);
+        if (defaultPolicy())  // 4.5.5f: the arrival reset alone would play the backlog; the stale rule drops it
+            expect(r.arrivalResets >= 1 && r.staleResets >= 1, "backlog: fast resync fell back to dropping the stale backlog");
     };
     tests["multi"] = [] {
         GapCase c;

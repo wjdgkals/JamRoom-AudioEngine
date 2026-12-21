@@ -429,7 +429,25 @@ struct P2Config {
         unsigned rampFrames{64};   // fade-in when a slot plays after unplayed frames (0: off)
         bool conceal{false};       // hold-and-fade over a gap (research, default off)
         unsigned concealFrames{256};  // at most one block
+        // Stage 4.5.5f fast resync: reset the participant's AOO source when
+        // the first data datagram after an outage arrives, before AOO handles
+        // it (docs/CLOCK_455F.md). AOO's own underrun recovery pads one block
+        // less than its nominal buffer and plays what was left in its
+        // resampler (PCM from before the outage); a reset here restarts the
+        // source at the nominal buffer with an empty resampler, so the stream
+        // keeps its time alignment and the returning data is not discarded.
+        // Only while the device axis is unchanged since the outage began
+        // (same clock generation, no axis step); otherwise the 4.5.5e
+        // rule (reset at the first playable tick) applies.
+        bool resetOnArrival{true};
     } recovery{};
+    // Stage 4.5.5f: AOO sink resend limit. -1 (auto): 0 when a resend cannot
+    // arrive before the sink buffer runs out (AOO requests a resend only once
+    // 3 later blocks are queued: 3 blocks > buffer), else AOO's default (5).
+    // While a missing block is still resendable AOO waits for it, the buffer
+    // runs dry, and its underrun recovery then drops the blocks queued behind
+    // it; with 0 the missing block becomes one zero block (counted as lost).
+    int aooResendLimit{-1};
 };
 
 // Lock-free counters: one writer each, read by the owner.
@@ -473,12 +491,13 @@ struct PeerStats {
     std::atomic<U> gaps{}, starves{}, resyncs{}, resumes{}, resets{}, staleResets{}, heldBlocks{};
     std::atomic<U> recoverTicksSum{}, recoverTicksMax{}, recoverN{}, outageTicksMax{};
     std::atomic<U> faultDropped{}, faultHeld{}, faultReleased{}, faultDiscarded{};
+    std::atomic<U> arrivalResets{};  // 4.5.5f: fast resyncs (reset on the first data after an outage)
     void reset() {
         for (auto* a : {&callbacks, &notReady, &framesPresent, &framesMissing, &framesPlayed, &framesHeld, &framesConcealed, &ramps,
                         &ticks, &playing, &late, &busy, &overflow, &aheadSum, &aheadMax, &aheadN, &arrivals, &aooRejected,
                         &aooLost, &aooReordered, &aooResent, &aooGap, &aooStop, &aooPlay, &gaps, &starves, &resyncs, &resumes,
                         &resets, &staleResets, &heldBlocks, &recoverTicksSum, &recoverTicksMax, &recoverN, &outageTicksMax,
-                        &faultDropped, &faultHeld, &faultReleased, &faultDiscarded})
+                        &faultDropped, &faultHeld, &faultReleased, &faultDiscarded, &arrivalResets})
             a->store(0);
         aheadMin.store(~U(0));
     }
@@ -538,6 +557,8 @@ public:
         cfg_.recovery.rampFrames = std::min(cfg_.recovery.rampFrames, cfg_.block);
         cfg_.recovery.concealFrames = std::clamp(cfg_.recovery.concealFrames, 1u, cfg_.block);  // at most one block
         shape_ = {cfg_.recovery.rampFrames, cfg_.recovery.conceal ? cfg_.recovery.concealFrames : 0u};
+        resendLimit_ = cfg_.aooResendLimit;
+        if (resendLimit_ < 0) resendLimit_ = unsigned(std::max(0, cfg_.aooBufferMs)) * 48 < 3 * cfg_.block ? 0 : 5;
         resyncNeed_ = cfg_.recovery.resyncBlocks;
         if (!resyncNeed_) {  // auto: blocks in the AOO sink buffer (at 48 kHz) + 2
             const unsigned frames = unsigned(std::max(0, cfg_.aooBufferMs)) * 48;
@@ -753,6 +774,7 @@ public:
     const Port& rxPort() const noexcept { return rx_; }
     U generation() const noexcept { return generation_; }
     unsigned resyncBlocks() const noexcept { return resyncNeed_; }  // 4.5.5e: the resync hold in use
+    int resendLimit() const noexcept { return resendLimit_; }        // 4.5.5f: the AOO sink resend limit in use
     // Worker thread setup (before start), e.g. Windows MMCSS "Pro Audio".
     // Returns 1 if applied; counted in threadInitOk.
     void setThreadInit(int (*f)()) noexcept { threadInit_ = f; }
@@ -940,6 +962,9 @@ private:
                            // itself makes the next tick unplayable)
         unsigned okRun{};  // consecutive playable ticks in resync
         int32_t srcId{-1}; // AOO source id (from the sink's add event)
+        U downSteps{};     // 4.5.5f: device axis steps when the outage began
+        U downGen{};       // 4.5.5f: RX clock generation when the outage began
+        int32_t newest{-1};  // 4.5.5f: newest data sequence seen from this participant
         // published: epoch << 8 | StreamState (RX writes, anyone reads)
         std::atomic<U> stream{0};
         // 4.5.5e device thread: fade-in / concealment across callbacks
@@ -994,9 +1019,34 @@ private:
             sl.resetDone = false;
             sl.okRun = 0;
             sl.srcId = -1;
+            sl.newest = -1;
             publish(sl, PeerState(c & 3) == PeerState::removing ? StreamState::retired : StreamState::absent);
             sl.rxAck.store(e, std::memory_order_release);
         }
+    }
+    // 4.5.5f: the sequence number of an AOO data message ("/aoo/sink/<id>/data"
+    // <id> <salt> <seq> ..., or the compact "/d" <salt> <seq> ...), else -1.
+    // Reads the OSC address, type tags and one big-endian int32 only.
+    static int32_t dataSequence(const char* x, int l) noexcept {
+        if (l < 16 || x[0] != '/') return -1;
+        int a = 0;
+        while (a < l && x[a]) ++a;
+        if (a >= l) return -1;
+        const bool compact = a == 2 && x[1] == 'd';
+        const bool full = a > 5 && std::memcmp(x + a - 5, "/data", 5) == 0;
+        if (!compact && !full) return -1;
+        int t = (a + 4) & ~3;  // type tags
+        if (t >= l || x[t] != ',') return -1;
+        const int idx = compact ? 1 : 2;
+        for (int i = 1; i <= idx + 1; ++i)
+            if (t + i >= l || x[t + i] != 'i') return -1;
+        int v = t;
+        while (v < l && x[v]) ++v;
+        v = (v + 4) & ~3;      // arguments
+        const int at = v + 4 * idx;
+        if (at + 4 > l) return -1;
+        const auto* b = reinterpret_cast<const unsigned char*>(x + at);
+        return int32_t((std::uint32_t(b[0]) << 24) | (std::uint32_t(b[1]) << 16) | (std::uint32_t(b[2]) << 8) | std::uint32_t(b[3]));
     }
     // ---- 4.5.5e RX worker: stream state
     void publish(Slot& sl, StreamState st) noexcept {
@@ -1004,6 +1054,18 @@ private:
         sl.stream.store((sl.rxSeen << 8) | U(st), std::memory_order_release);
     }
     void deliver(Slot& sl, const char* x, int l) {
+        const int32_t seq = dataSequence(x, l);
+        if (seq >= 0) {
+            // 4.5.5f fast resync: the first data after an outage, while the
+            // device axis is the one the outage began on.
+            if (sl.down && !sl.resetDone && cfg_.recovery.resetOnArrival && sl.srcId >= 0 &&
+                rxClock_.generation() == sl.downGen && rxClock_.steps() == sl.downSteps) {
+                sl.resetDone = true;
+                resetSource(sl);
+                sl.stats.arrivalResets.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (seq > sl.newest) sl.newest = seq;
+        }
         if (!aoo_sink_handle_message(sl.sink, x, l, &sl.rxEp, Port::reply))
             sl.stats.aooRejected.fetch_add(1, std::memory_order_relaxed);
         ++sl.arrived;
@@ -1131,6 +1193,8 @@ private:
                 sl.down = true;
                 sl.resetDone = false;
                 sl.downSince = rxK_;
+                sl.downGen = rxClock_.generation();
+                sl.downSteps = rxClock_.steps();
                 st.gaps.fetch_add(1, std::memory_order_relaxed);
                 publish(sl, StreamState::gap);
             }
@@ -1140,7 +1204,13 @@ private:
             if (playable) {
                 outageEnd();
                 enterResync(true);
-            } else if (sl.st == StreamState::gap && rxK_ + 1 - sl.downSince >= R.starveBlocks) {
+                break;
+            }
+            if (arrived > R.staleArrivals) {  // 4.5.5f: a backlog that came in a tick still unplayable
+                resetSource(sl);
+                st.staleResets.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (sl.st == StreamState::gap && rxK_ + 1 - sl.downSince >= R.starveBlocks) {
                 st.starves.fetch_add(1, std::memory_order_relaxed);
                 publish(sl, StreamState::starved);
             }
@@ -1181,7 +1251,8 @@ private:
         int dyn = 1;
         return aoo_sink_setup(sl.sink, int32_t(rate_), int32_t(cfg_.block), 1) &&
                aoo_sink_set_buffersize(sl.sink, cfg_.aooBufferMs) &&
-               aoo_sink_set_option(sl.sink, aoo_opt_dynamic_resampling, &dyn, sizeof(dyn));
+               aoo_sink_set_option(sl.sink, aoo_opt_dynamic_resampling, &dyn, sizeof(dyn)) &&
+               aoo_sink_set_option(sl.sink, aoo_opt_resend_limit, &resendLimit_, sizeof(resendLimit_));
     }
     // Owner, workers stopped: a new source, a new sink per active slot.
     // Removed slots are freed; the workers re-apply every slot at their
@@ -1383,6 +1454,7 @@ private:
     bool rxStarted_{};
     FrameQueue::Shape shape_{};
     unsigned resyncNeed_{1};
+    int32_t resendLimit_{};
     // 4.5.5e research fault injection (RX worker after start)
     RxFault fault_{};
     std::vector<Held> held_;
