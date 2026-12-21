@@ -66,6 +66,10 @@ public:
     void setTrace(trace::Trace* t) { trace_ = t; }
     // 4.5.4c lab: the device clock runs ppm fast (+) or slow (-) (before start).
     void setPpm(double ppm) { periodScale_ = 1.0 / (1.0 + ppm * 1e-6); }
+    // 4.5.5f CP8: how the device thread waits for its next callback (before
+    // start): yield-spin over the last `spinUs` (1500: the default hybrid,
+    // 0: sleep only, at the OS timer's resolution).
+    void setSpinUs(std::uint64_t spinUs) { spinUs_ = spinUs; }
     bool start(DeviceSink& sink) override {
         sink_ = &sink;
         sink.started(48000, int(capacity()));
@@ -83,6 +87,9 @@ public:
 
     // Relaxed counters (device thread writes, owner reads).
     std::atomic<std::uint64_t> callbacks{}, overCeiling{}, nonZero{}, late{};
+    // 4.5.5f CP8: callback entry after its due time (the device thread's own
+    // wake, OS scheduling) apart from the time the engine spent in render.
+    std::atomic<std::uint64_t> entryLateMaxUs{}, entryLate2ms{}, renderMaxUs{}, renderSumUs{};
     std::atomic<float> peak{0.f};
     void clearMeters() { peak = 0.f; nonZero = 0; }
 
@@ -109,9 +116,13 @@ private:
             for (;;) {
                 const auto now = ilab::steadyUs();
                 if (now >= next) break;
-                if (next - now > 1500) std::this_thread::sleep_for(std::chrono::microseconds(500));
+                if (next - now > spinUs_) std::this_thread::sleep_for(std::chrono::microseconds(500));
                 else std::this_thread::yield();
             }
+            const auto entry = ilab::steadyUs();
+            const std::uint64_t lateUs = entry > next ? entry - next : 0;
+            if (lateUs > entryLateMaxUs.load(std::memory_order_relaxed)) entryLateMaxUs.store(lateUs, std::memory_order_relaxed);
+            if (lateUs > 2000) entryLate2ms.fetch_add(1, std::memory_order_relaxed);
             if (trace_ && inputs_ > 0) trace_->log[trace::capture].add(trace::nowNs(), inFrame_, n);
             if (inputs_ > 0) {  // full duplex: the input of this callback first
                 const int kind = inKind_.load(std::memory_order_relaxed);
@@ -132,7 +143,11 @@ private:
             }
             float* outs[]{left, right};
             for (unsigned i = 0; i < n; ++i) left[i] = right[i] = 7.f;  // sentinel: an untouched sample is over the ceiling
+            const auto r0 = ilab::steadyUs();
             sink_->render(outs, 2, int(n));
+            const auto rUs = ilab::steadyUs() - r0;
+            renderSumUs.fetch_add(rUs, std::memory_order_relaxed);
+            if (rUs > renderMaxUs.load(std::memory_order_relaxed)) renderMaxUs.store(rUs, std::memory_order_relaxed);
             if (trace_) {  // the output as handed to the (virtual) driver, (L+R)/2
                 const auto at = trace_->output.add(left, n, 0.5f, right);
                 trace_->log[trace::handoff].add(trace::nowNs(), outFrame_, at);
@@ -170,6 +185,7 @@ private:
     std::uint64_t inFrame_{};  // device thread: input frame index (continues across opens)
     std::uint64_t outFrame_{};  // device thread: output frame index
     double nextExact_{0}, periodScale_{1.0};
+    std::uint64_t spinUs_{1500};
     trace::Trace* trace_{};
     std::atomic<std::uint64_t> inSeed_{0};
     std::atomic<int> inKind_{0};

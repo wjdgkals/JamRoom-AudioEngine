@@ -34,6 +34,10 @@ struct Ref {
     const float* x{};      // reference by the participant's input frame
     U n{};
     long long offset{};    // output frame f, lag l -> input frame f - l - offset
+    // Failed blocks in a row before the lag is searched again (Options::
+    // reacquire). A negative control, never identified, is searched rarely
+    // (4.5.5f: every 8 blocks made the analysis of a 10-minute run take hours).
+    unsigned reacquireAfter{8};
 };
 
 struct Source {
@@ -243,7 +247,7 @@ inline Result analyse(const float* mono, const float* left, const float* right, 
             } else {
                 ++P.failed;
                 if (o.onFail) o.onFail(q, f0, lag[q]);
-                if (o.reacquire && ++miss[q] >= 8 && f0 + 256 + 8192 <= to) {
+                if (o.reacquire && ++miss[q] >= refs[q].reacquireAfter && f0 + 256 + 8192 <= to) {
                     const long again = search(q, f0 + 256);
                     if (again >= 0 && again != lag[q]) { lag[q] = again; ++P.reacquired; }
                     miss[q] = 0;

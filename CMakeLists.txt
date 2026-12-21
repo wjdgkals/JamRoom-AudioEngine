@@ -156,6 +156,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         add_test(NAME engine_clock_${s} COMMAND mdev ${s})
         set_tests_properties(engine_clock_${s} PROPERTIES TIMEOUT 1800 LABELS engine)
     endforeach()
+    add_test(NAME engine_quality COMMAND mdev quality)  # 4.5.5f CP6: synthetic signals through the path
+    set_tests_properties(engine_quality PROPERTIES TIMEOUT 1800 LABELS engine)
     add_test(NAME engine_clock_hour COMMAND mdev clock-hour)  # one hour of virtual time (~20 min)
     set_tests_properties(engine_clock_hour PROPERTIES TIMEOUT 7200 LABELS "engine;long")
 endif()

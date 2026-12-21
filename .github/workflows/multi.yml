@@ -8,6 +8,12 @@
 # PCM, virtual devices, loopback UDP only; no audio device, no external
 # network, no executable uploaded (text logs only). Every run is kept and
 # counted: a failed run is not repeated or hidden.
+# Stage 4.5.5f CP7/CP8: the long 4-participant runs report the latency per
+# 60 s window (growth: a pair whose window median rose more than 2 blocks,
+# 10.7 ms, above an earlier one fails), the occupancy guard and the virtual
+# devices' own wake apart from the engine's render time; a 10-minute run
+# follows the 120 s one; a 6-participant analysis series (virtual device
+# wait, MMCSS, guard) is recorded apart and does not gate the job.
 name: Multi-participant real-time
 
 on:
@@ -37,6 +43,14 @@ on:
         description: Also run the scripted fault and churn series (Stage 4.5.5e)
         type: boolean
         default: true
+      very_long_seconds:
+        description: One 4-participant run after the long run passed (0 = none; Stage 4.5.5f)
+        type: string
+        default: "600"
+      analysis6:
+        description: Also run the 6-participant analysis series (Stage 4.5.5f CP8; recorded, not gating)
+        type: boolean
+        default: true
   workflow_call:  # from linux.yml / windows.yml (input multi), usable from any branch
     inputs:
       os_list:
@@ -63,6 +77,14 @@ on:
         description: Also run the scripted fault and churn series (Stage 4.5.5e)
         type: boolean
         default: true
+      very_long_seconds:
+        description: One 4-participant run after the long run passed (0 = none; Stage 4.5.5f)
+        type: string
+        default: "600"
+      analysis6:
+        description: Also run the 6-participant analysis series (Stage 4.5.5f CP8; recorded, not gating)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -74,7 +96,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(inputs.os_list) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -83,6 +105,7 @@ jobs:
       REPEATS_OTHER: ${{ inputs.repeats_other }}
       SECONDS_SHORT: ${{ inputs.seconds }}
       SECONDS_LONG: ${{ inputs.long_seconds }}
+      SECONDS_VERY_LONG: ${{ inputs.very_long_seconds }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -125,13 +148,25 @@ jobs:
           echo "short_failures=$fail" | tee -a runs.log
           exit $fail
       - name: Long run (4 participants, only after every short 4-participant run passed)
+        id: long
         if: ${{ !cancelled() && steps.short.outputs.fail4 == '0' && inputs.long_seconds != '0' }}
         run: |
           bin=build/p2multi; [ "$RUNNER_OS" = "Windows" ] && bin=build/Release/p2multi.exe
           rc=0
-          "$bin" --allow-loopback-and-recover 4 "$SECONDS_LONG" > logs/n4_long.txt 2>&1 || rc=$?
+          "$bin" --allow-loopback-and-recover 4 "$SECONDS_LONG" growth_limit_ms=10.7 > logs/n4_long.txt 2>&1 || rc=$?
           echo "n=4 run=long seconds=$SECONDS_LONG rc=$rc $(grep '^summary' logs/n4_long.txt || true)" | tee -a runs.log
+          grep -E '^(pairwin|vdev)' logs/n4_long.txt || true
           if [ $rc -ne 0 ]; then grep -E '^(config|process|peer=|analysis|pair|verdict)' logs/n4_long.txt || true; fi
+          exit $rc
+      - name: Very long run (4 participants, 10 minutes, only after the long run passed; Stage 4.5.5f)
+        if: ${{ !cancelled() && steps.long.outcome == 'success' && inputs.very_long_seconds != '0' }}
+        run: |
+          bin=build/p2multi; [ "$RUNNER_OS" = "Windows" ] && bin=build/Release/p2multi.exe
+          rc=0
+          "$bin" --allow-loopback-and-recover 4 "$SECONDS_VERY_LONG" growth_limit_ms=10.7 > logs/n4_very_long.txt 2>&1 || rc=$?
+          echo "n=4 run=very_long seconds=$SECONDS_VERY_LONG rc=$rc $(grep '^summary' logs/n4_very_long.txt || true)" | tee -a runs.log
+          grep -E '^(process|pairwin|vdev)' logs/n4_very_long.txt || true
+          if [ $rc -ne 0 ]; then grep -E '^(config|peer=|analysis|pair|verdict)' logs/n4_very_long.txt || true; fi
           exit $rc
       - name: Fault and churn series (Stage 4.5.5e; after the normal series, judged apart)
         if: ${{ !cancelled() && inputs.faults }}
@@ -165,6 +200,29 @@ jobs:
           run churn_n6 6 24 churn=1
           echo "fault_failures=$fail" | tee -a faults.log
           exit $fail
+      - name: 6-participant analysis series (Stage 4.5.5f CP8; recorded, not gating)
+        if: ${{ !cancelled() && inputs.analysis6 }}
+        continue-on-error: true
+        run: |
+          bin=build/p2multi; [ "$RUNNER_OS" = "Windows" ] && bin=build/Release/p2multi.exe
+          fail=0
+          run() {  # name, options...
+            local name="$1"; shift
+            for r in 1 2; do
+              local out="logs/a6_${name}_r$r.txt" rc=0
+              "$bin" --allow-loopback-and-recover 6 20 "$@" > "$out" 2>&1 || rc=$?
+              echo "a6=$name run=$r rc=$rc $(grep -E '^(process|diag|summary)' "$out" | tr '\n' ' ' || true)" | tee -a analysis6.log
+              grep -E '^vdev' "$out" | tee -a analysis6.log || true
+              grep -E '^peer=' "$out" | grep -oE 'peer=p[0-9]+|rx_wake_late_max_us=[0-9]+|rx_wake_late_ticks=[0-9]+|rx_tick_mean_us=[0-9.]+|rx_tick_max_us=[0-9]+|sim_late=[0-9]+' | paste -sd' ' | tee -a analysis6.log || true
+              [ $rc -ne 0 ] && fail=$((fail + 1))
+            done
+          }
+          run default
+          run vdev_sleep vdev_spin_us=0
+          run no_mmcss mmcss=0
+          run no_guard occ=0
+          echo "analysis6_failures=$fail" | tee -a analysis6.log
+          exit $fail
       - name: Keep text logs only (no executables)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
@@ -177,4 +235,5 @@ jobs:
             runner.log
             runs.log
             faults.log
+            analysis6.log
             logs/*.txt

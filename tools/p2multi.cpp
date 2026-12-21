@@ -20,6 +20,13 @@
 //              and takes the freed slot at every listener (slot reuse while
 //              the workers run); its Recover from 12.5 s
 //     conceal=0|1  resync=0 (0: auto)  reset=1   (P2Config::recovery)
+//     4.5.5f:
+//     occ=1 (occupancy guard mode, P2Config::occupancy; 0 off)
+//     vdev_spin_us=1500 (virtual device wait: yield-spin over the last so
+//              many us before a callback, sleep before; 0 = sleep only)
+//     win_s=60 (latency medians per window of so many seconds: growth)
+//     growth_limit_ms=0 (> 0: a pair whose window median rose more than
+//              this above an earlier window fails the run)
 //
 // Participant i sends the identification signal (seed 1001 + 1000 i) and
 // receives every other participant in its own slot (peers = N - 1), mixed at
@@ -209,6 +216,8 @@ int main(int argc, char** argv) {
     P2Config cfg{};
     float amp = 0.05f;
     bool mmcss = true, churn = false;
+    U spinUs = 1500;
+    double winS = 60, growthLimit = 0;
     std::string fault = "none";
     double faultMs = 100, faultEvery = 2, loss = 0.05;
     int faultWidth = 1;
@@ -223,6 +232,10 @@ int main(int argc, char** argv) {
         else if (k == "wake") cfg.wake = v == "hybrid" ? Wake::hybrid : Wake::sleep;
         else if (k == "amp") amp = float(std::atof(v.c_str()));
         else if (k == "mmcss") mmcss = v == "1";
+        else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());
+        else if (k == "vdev_spin_us") spinUs = U(std::atoll(v.c_str()));
+        else if (k == "win_s") winS = std::atof(v.c_str());
+        else if (k == "growth_limit_ms") growthLimit = std::atof(v.c_str());
         else if (k == "fault") fault = v;
         else if (k == "fault_ms") faultMs = std::atof(v.c_str());
         else if (k == "fault_every") faultEvery = std::atof(v.c_str());
@@ -253,6 +266,7 @@ int main(int argc, char** argv) {
         s.seed = U(1001 + 1000 * i);
         s.dev = std::make_unique<eng::SimDevice>(std::vector<unsigned>{256});
         s.dev->setInput(3, 0, amp, s.seed);
+        s.dev->setSpinUs(spinUs);
         s.tr.reserve(seconds + 1, 64);
         s.dev->setTrace(&s.tr);
         P2Config c = cfg;
@@ -414,11 +428,11 @@ int main(int argc, char** argv) {
     const P2Engine& e0 = *S[0].eng;
     std::printf("config participants=%d seconds=%.0f lead=%u block=%u aoo_ms=%d wake=%s amp=%g peers_per_engine=%d mmcss=%d "
                 "mmcss_threads=%u/%d fault=%s fault_ms=%g fault_every=%g fault_width=%d loss=%g faults=%zu churn=%d conceal=%d "
-                "resync_blocks=%u reset_on_resume=%d ramp_frames=%u\n",
+                "resync_blocks=%u reset_on_resume=%d ramp_frames=%u occ=%d occ_max_ppm=%g vdev_spin_us=%llu win_s=%g growth_limit_ms=%g\n",
                 n, seconds, cfg.lead, cfg.block, cfg.aooBufferMs, cfg.wake == Wake::hybrid ? "hybrid" : "sleep", double(amp), n - 1,
                 mmcssAsked, mmcssThreads, 2 * engines, fault.c_str(), faultMs, faultEvery, faultWidth, faultMode == 3 ? loss : 0.0,
                 faults.size(), int(churn), int(cfg.recovery.conceal), e0.resyncBlocks(), int(cfg.recovery.resetOnResume),
-                e0.config().recovery.rampFrames);
+                e0.config().recovery.rampFrames, cfg.occupancy.mode, cfg.occupancy.maxPpm, (ull)spinUs, winS, growthLimit);
     std::printf("process wall_s=%.3f cpu_pct=%.2f peak_rss_kb=%ld (whole process: %d virtual devices, traces included)\n", wall,
                 cpuPct, peakKb, engines);
     bool churnOk = true;
@@ -438,7 +452,8 @@ int main(int argc, char** argv) {
         for (U f = 0; f < ref[std::size_t(i)].size(); ++f) ref[std::size_t(i)][f] = trace::ident(S[std::size_t(i)].seed, f, amp);
     }
     bool ok = churnOk, strict = churnOk;
-    double worstDelivery = 100, latMaxAll = 0;
+    double worstDelivery = 100, latMaxAll = 0, growthMax = 0;
+    U excessDropsAll = 0;
     std::vector<double> allLat;
     const U period = e0.periodUs();
     U diagSilenced = 0, diagInterfered = 0, diagFailed = 0, diagUnplayed = 0, diagPlayed = 0, diagWide = 0, diagStall = 0, diagRxLate = 0;
@@ -452,8 +467,9 @@ int main(int argc, char** argv) {
         auto& s = S[std::size_t(i)];
         std::vector<mm::Ref> refs;
         for (int j : who) refs.push_back({ref[std::size_t(j)].data(), U(ref[std::size_t(j)].size()), 0});
-        for (int j : controls) refs.push_back({ref[std::size_t(j)].data(), U(ref[std::size_t(j)].size()), 0});
+        for (int j : controls) refs.push_back({ref[std::size_t(j)].data(), U(ref[std::size_t(j)].size()), 0, 375});  // controls: every 2 s
         std::vector<std::vector<double>> lat(who.size());
+        std::vector<std::vector<std::pair<U, double>>> latAt(who.size());  // 4.5.5f: (output frame, latency) for windows
         std::vector<std::vector<std::pair<U, char>>> blocks(refs.size());
         mm::Options o;
         o.maxLag = 19200;
@@ -464,7 +480,10 @@ int main(int argc, char** argv) {
             const auto& ring = S[std::size_t(who[q])].tr.log[trace::ring];
             if (f0 >= U(lag) && measure::frameTime(s.tr.log[trace::handoff], f0, 48000, tOut, false) &&
                 measure::frameTime(ring, f0 - U(lag), 48000, tIn, true))
+            {
                 lat[q].push_back((tOut - tIn) / 1e6);
+                latAt[q].push_back({f0, (tOut - tIn) / 1e6});
+            }
         };
         o.onFail = [&](std::size_t q, U f0, long) { blocks[q].push_back({f0, 0}); };
         const float* out = s.tr.output.data();
@@ -578,6 +597,34 @@ int main(int argc, char** argv) {
                         (ull)p.aooLost.load(), (ull)p.aooStop.load(), (ull)p.aooPlay.load(), (ull)p.heldBlocks.load(),
                         (ull)p.resyncs.load(), (ull)p.faultDropped.load(), (ull)p.faultHeld.load(), (ull)interfered, (ull)silencedOut, (ull)unplayed, (ull)playedFail,
                         (ull)wide, (ull)stall, (ull)rxl);
+            // 4.5.5f: latency median per window; growth = the largest rise of
+            // a window median above an earlier one (a drained excess is a fall).
+            {
+                const U W = U(std::max(1.0, winS) * 48000);
+                std::map<U, std::vector<double>> win;
+                for (const auto& [f, v] : latAt[q]) win[f / W].push_back(v);
+                double lo = 1e300, growth = 0;
+                std::string meds;
+                for (auto& [k, v] : win) {
+                    if (v.size() < 20) continue;
+                    std::sort(v.begin(), v.end());
+                    const double m = pct(v, 0.5);
+                    lo = std::min(lo, m);
+                    growth = std::max(growth, m - lo);
+                    char b[32];
+                    std::snprintf(b, sizeof b, "%s%.2f", meds.empty() ? "" : ",", m);
+                    meds += b;
+                }
+                std::printf("pairwin%s %s->%s win_s=%g medians_ms=%s growth_ms=%.3f corr_max_ppm=%.1f corr_ppm_end=%.1f guard_acts=%llu "
+                            "excess_drops=%llu corr_ticks=%llu fill_mean=%.3f occ_ref=%llu\n",
+                            label, S[std::size_t(j)].name.c_str(), s.name.c_str(), winS, meds.c_str(), growth,
+                            double(p.corrMaxMilliPpm.load()) / 1000, double(p.corrMilliPpm.load()) / 1000, (ull)p.guardActs.load(),
+                            (ull)p.excessDrops.load(), (ull)p.corrTicks.load(),
+                            p.fillN ? double(p.fillSum.load()) / 1000 / double(p.fillN.load()) : 0.0, (ull)p.occRef.load());
+                growthMax = std::max(growthMax, growth);
+                excessDropsAll += p.excessDrops.load();
+                if (growthLimit > 0 && growth > growthLimit) peerOk = false;
+            }
             worstDelivery = std::min(worstDelivery, delivery);
             if (!L.empty()) latMaxAll = std::max(latMaxAll, L.back());
             peerOk &= normal > 0 && delivery >= 99.9 && !L.empty();
@@ -609,6 +656,12 @@ int main(int argc, char** argv) {
                     (ull)st.rxTickMaxUs.load(), (s.eng->rxClock().rate() / 48000 - 1) * 1e6, (ull)st.clockSteps.load(),
                     (ull)s.dev->overCeiling.load(), (ull)s.nonZeroAfterStop, double(s.dev->peak.load()), (ull)s.dev->late.load(),
                     txKbps, rxKbps, s.eng->txPort().sent, s.eng->rxPort().received, (ull)ioErr, (ull)s.tr.lost());
+        // 4.5.5f CP8: the virtual device's own wake (entry after its due time)
+        // apart from the engine's time in render.
+        const U cb = s.dev->callbacks.load();
+        std::printf("vdev peer=%s callbacks=%llu reanchors=%llu entry_late_max_us=%llu entry_late_over_2ms=%llu render_mean_us=%.1f render_max_us=%llu\n",
+                    s.name.c_str(), (ull)cb, (ull)s.dev->late.load(), (ull)s.dev->entryLateMaxUs.load(), (ull)s.dev->entryLate2ms.load(),
+                    cb ? double(s.dev->renderSumUs.load()) / double(cb) : 0.0, (ull)s.dev->renderMaxUs.load());
         bool peerOk = s.applied && s.stopAck && locked == 0 && s.dev->overCeiling == 0 && s.nonZeroAfterStop == 0 &&
                       s.tr.lost() == 0 && ioErr == 0 && st.txEnqueueFail == 0;
         bool peerStrict = !faultMode && !churn ? nrAfter == 0 && missAfter == 0 && txLateAfter == 0 && rxLateAfter == 0 : true;
@@ -648,8 +701,9 @@ int main(int argc, char** argv) {
         std::printf("faults count=%zu faulted_pairs=%llu extra_silence_ms_per_fault_mean=%.1f max=%.1f\n", faults.size(), (ull)faultPairs,
                     faultPairs ? faultSilenceSum / double(faultPairs) : 0.0, faultSilenceMax);
     std::printf("summary participants=%d directions=%d delivery_pct_worst=%.3f latency_ms_all_p50=%.3f p95=%.3f p99=%.3f max=%.3f "
-                "cpu_pct=%.2f peak_rss_kb=%ld\n",
-                n, n * (n - 1), worstDelivery, pct(allLat, 0.5), pct(allLat, 0.95), pct(allLat, 0.99), latMaxAll, cpuPct, peakKb);
+                "cpu_pct=%.2f peak_rss_kb=%ld latency_growth_ms_max=%.3f excess_drops=%llu\n",
+                n, n * (n - 1), worstDelivery, pct(allLat, 0.5), pct(allLat, 0.95), pct(allLat, 0.99), latMaxAll, cpuPct, peakKb, growthMax,
+                (ull)excessDropsAll);
     std::printf("verdict %s strict=%s\n", ok ? "PASS" : "FAIL", strict ? "PASS" : "FAIL");
     return ok ? 0 : 3;
 }

@@ -18,6 +18,7 @@
 #include "MultiMeasure.hpp"
 #include "WinCrash.hpp"
 
+#include <complex>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -47,6 +48,7 @@ public:
     std::vector<unsigned> sizes{256};
     U seed{};
     float amp{0.05f};
+    std::function<float(U)> gen;  // 4.5.5f quality signals by input frame (empty: identification noise)
     U origin{};
     std::vector<float> left, right;  // as handed to the "driver", device frame index - base
     U base{};                        // 4.5.5f: global frame of left[0] (trimmed in long runs)
@@ -135,7 +137,7 @@ public:
             sched_.push_back({originFrame_ + pos_, exact_, upf});
         const U globalFrame = originFrame_ + pos_;
         float in[maxFrames], l[maxFrames], r[maxFrames];
-        for (unsigned i = 0; i < n; ++i) in[i] = trace::ident(seed, inFrame_ + i, amp);
+        for (unsigned i = 0; i < n; ++i) in[i] = gen ? gen(inFrame_ + i) : trace::ident(seed, inFrame_ + i, amp);
         inFrame_ += n;
         const float* ins[]{in};
         sink_->capture(ins, 1, int(n));
@@ -1008,10 +1010,10 @@ static ClockResult clockRun(const ClockCase& c) {
                     (unsigned long long)E.stats().rxWakeLateTicks.load(), (unsigned long long)D.reanchors,
                     (unsigned long long)D.skippedFrames);
     }
-    std::printf("CLOCK %s seconds=%.0f windows_every=%.0f window_s=%.1f delay_med_ms=%.3f delay_max_ms=%.3f range_max_ms=%.3f growth_max_ms=%.3f failed=%llu/%llu "
+    std::printf("CLOCK %s seconds=%.0f windows_every=%.0f window_s=%.1f delay_med_ms=%.3f delay_max_ms=%.3f range_max_ms=%.3f growth_max_ms=%.3f end_growth_max_ms=%.3f failed=%llu/%llu "
                 "missing_windows=%llu aoo_lost=%llu gaps=%llu resets=%llu missing_frames=%llu clock_steps=%llu est_err_max_ppm=%.2f fill_mean=%.3f "
                 "over=%llu silenced=%llu late=%llu excess_drops=%llu guard_acts=%llu corr_ticks=%llu corr_max_ppm=%.1f\n",
-                c.name.c_str(), c.seconds, c.every, c.window, res.delayMed, res.delayMax, res.rangeMax, res.growthMax, (unsigned long long)res.failed,
+                c.name.c_str(), c.seconds, c.every, c.window, res.delayMed, res.delayMax, res.rangeMax, res.growthMax, res.endGrowthMax, (unsigned long long)res.failed,
                 (unsigned long long)res.checked, (unsigned long long)res.missingWindows, (unsigned long long)res.aooLost,
                 (unsigned long long)res.gaps, (unsigned long long)res.resets, (unsigned long long)res.missing, (unsigned long long)res.steps,
                 res.estErrMax, res.fillMean, (unsigned long long)res.over, (unsigned long long)res.silenced, (unsigned long long)res.late,
@@ -1033,6 +1035,346 @@ static void expectStable(const ClockCase& c, const ClockResult& r, double range 
                                      " ms above an earlier value (no growth; a drained start-up excess is a fall)");
     expect(r.over == 0 && r.silenced == 0, n + "no output lock, output within the ceiling");
 }
+
+// ------------------------------------------- 4.5.5f CP6: audio quality
+// Synthetic signals only (no recording): sine, exponential sweep, impulses,
+// a drum-like pattern (pitched kick, noise snare), multitone, silence; 4 s
+// each after 10 s of identification noise on which the delay is found. One
+// sender, one listener; the listener's output is measured against the
+// signal (docs/CLOCK_455F.md, CP6).
+namespace quality {
+constexpr double Fs = 48000;
+constexpr U Pre = 480000;  // 10 s identification noise (the output opens at 8 s: Recover)
+constexpr U Seg = 192000;  // 4 s per signal
+enum Kind { sine, sweep, impulse, drum, multitone, silence, kinds };
+const char* const kindName[] = {"sine", "sweep", "impulse", "drum", "multitone", "silence"};
+constexpr double tones[] = {100, 315, 1000, 3150, 6300, 10000, 15000};
+constexpr double sineHz = 997, sineAmp = 0.25;
+constexpr double twoPi = 6.283185307179586;
+
+inline double noise(U i) {
+    U z = (i + 77) * 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return double((z ^ (z >> 31)) >> 11) / double(1ull << 53) * 2 - 1;
+}
+inline double sig(U f, U seed) {
+    if (f < Pre) return trace::ident(seed, f, 0.05f);
+    const U k = (f - Pre) / Seg % kinds, j = (f - Pre) % Seg;
+    const double t = double(j) / Fs;
+    switch (k) {
+    case sine: return sineAmp * std::sin(twoPi * sineHz * t);
+    case sweep: {
+        const double T = double(Seg) / Fs, L = std::log(20000.0 / 20.0);
+        return 0.25 * std::sin(twoPi * 20.0 * T / L * (std::exp(t / T * L) - 1));
+    }
+    case impulse: return j % 4800 == 2400 ? 0.4 : 0.0;
+    case drum: {
+        const U h = j % 12000;
+        const double th = double(h) / Fs;
+        const double kick = 0.3 * std::sin(twoPi * (60 * th + 100 * 0.01 * (1 - std::exp(-th / 0.01)))) * std::exp(-th / 0.15);
+        const double snare = h >= 6000 ? 0.15 * noise(f) * std::exp(-double(h - 6000) / Fs / 0.05) : 0.0;
+        return kick + snare;
+    }
+    case multitone: {
+        double v = 0;
+        for (std::size_t i = 0; i < 7; ++i) v += 0.04 * std::sin(twoPi * tones[i] * t + double(i));
+        return v;
+    }
+    default: return 0;
+    }
+}
+
+// Least-squares fit of DC + sines at the given frequencies (Hz, output frame
+// rate) to x[0..n): amplitudes and the residual power.
+struct Fit { std::vector<double> amp; double resid{}; };
+inline Fit fit(const float* x, std::size_t n, const std::vector<double>& hz) {
+    const std::size_t k = 1 + 2 * hz.size();
+    std::vector<double> m(k * k), b(k), row(k);
+    for (std::size_t i = 0; i < n; ++i) {
+        row[0] = 1;
+        for (std::size_t q = 0; q < hz.size(); ++q) {
+            const double ph = twoPi * hz[q] * double(i) / Fs;
+            row[1 + 2 * q] = std::cos(ph);
+            row[2 + 2 * q] = std::sin(ph);
+        }
+        for (std::size_t r = 0; r < k; ++r) {
+            b[r] += row[r] * x[i];
+            for (std::size_t c = 0; c < k; ++c) m[r * k + c] += row[r] * row[c];
+        }
+    }
+    std::vector<double> c = b;
+    Fit F;
+    if (!multimeasure::solve(m, c, k)) { F.resid = 1e9; return F; }
+    double e = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        double y = c[0];
+        for (std::size_t q = 0; q < hz.size(); ++q) {
+            const double ph = twoPi * hz[q] * double(i) / Fs;
+            y += c[1 + 2 * q] * std::cos(ph) + c[2 + 2 * q] * std::sin(ph);
+        }
+        e += (x[i] - y) * (x[i] - y);
+    }
+    F.resid = e / double(n);
+    for (std::size_t q = 0; q < hz.size(); ++q) F.amp.push_back(std::hypot(c[1 + 2 * q], c[2 + 2 * q]));
+    return F;
+}
+// Frequency of the strongest sine near `hz` (+-0.5 Hz): grid, then golden section.
+inline double findHz(const float* x, std::size_t n, double hz) {
+    auto cost = [&](double f) { return fit(x, n, {f}).resid; };
+    double best = hz, bc = 1e300;
+    for (double f = hz - 0.5; f <= hz + 0.5; f += 0.02) {
+        const double c = cost(f);
+        if (c < bc) { bc = c; best = f; }
+    }
+    double a = best - 0.02, d = best + 0.02;
+    const double g = 0.6180339887498949;
+    double b = d - g * (d - a), c = a + g * (d - a), fb = cost(b), fc = cost(c);
+    for (int i = 0; i < 40; ++i) {
+        if (fb < fc) { d = c; c = b; fc = fb; b = d - g * (d - a); fb = cost(b); }
+        else { a = b; b = c; fb = fc; c = a + g * (d - a); fc = cost(c); }
+    }
+    return 0.5 * (a + d);
+}
+inline void fft(std::vector<std::complex<double>>& a) {
+    const std::size_t n = a.size();
+    for (std::size_t i = 1, j = 0; i < n; ++i) {
+        std::size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(a[i], a[j]);
+    }
+    for (std::size_t len = 2; len <= n; len <<= 1) {
+        const double ang = -twoPi / double(len);
+        const std::complex<double> w(std::cos(ang), std::sin(ang));
+        for (std::size_t i = 0; i < n; i += len) {
+            std::complex<double> v(1);
+            for (std::size_t j = 0; j < len / 2; ++j) {
+                const auto u = a[i + j], t = a[i + j + len / 2] * v;
+                a[i + j] = u + t;
+                a[i + j + len / 2] = u - t;
+                v *= w;
+            }
+        }
+    }
+}
+// Third-octave band energies (25 Hz - 16 kHz) of x[0..n).
+inline std::vector<double> bands(const std::vector<double>& x) {
+    std::size_t N = 1;
+    while (N < x.size()) N <<= 1;
+    std::vector<std::complex<double>> a(N);
+    for (std::size_t i = 0; i < x.size(); ++i) a[i] = x[i];
+    fft(a);
+    std::vector<double> e;
+    for (int b = -16; b <= 12; ++b) {  // centres 1000 * 2^(b/3): 25 Hz .. 16 kHz
+        const double c = 1000 * std::pow(2.0, b / 3.0), lo = c / std::pow(2.0, 1 / 6.0), hi = c * std::pow(2.0, 1 / 6.0);
+        double s = 0;
+        for (std::size_t i = std::size_t(lo * double(N) / Fs); i <= std::size_t(hi * double(N) / Fs) && i < N / 2; ++i) s += std::norm(a[i]);
+        e.push_back(s);
+    }
+    return e;
+}
+
+struct Cond {
+    std::string name;
+    double ppmS{}, ppmL{};       // sender, listener device clocks
+    double stallMs{};            // listener stall at 8.6 s (SimDevice re-anchor): the guard drains it
+    double gapEvery{};           // one block of the stream dropped at the listener every so many s (from 11 s)
+};
+struct Stats {
+    double ampErrDb{}, pitchCents{}, thdnDb{-300}, thdnGapDb{-300};  // worst over the segments (3.6 s fits: with timing wander)
+    double thdnShortDb{-300};    // worst 100 ms fit (phase free): distortion without the slow wander
+    double clickStartMax{}, clickEndMax{};  // at the gap's start (first 1000 frames) / after (resume)
+    double sweepDevDb{}, sweepDevHfDb{};
+    double impEnergyMinDb{1e9}, impEnergyMaxDb{-1e9}, impPeakMin{1e9};
+    double drumErrDb{};
+    double mtAmpErrDb{}, mtResidDb{-300};
+    double silencePeak{};
+    U clicks{}, clicksInGaps{};
+    double clickMax{};           // largest second difference at a gap / the sine's own
+    U segs[kinds]{};
+};
+
+inline Stats run(const Cond& c, double seconds) {
+    auto s = build(2);
+    s->seconds = seconds;
+    s->noRef = true;
+    if (c.gapEvery > 0) {
+        s->p[0].fault = std::make_unique<FaultPlan>();
+        for (double t = 11; t < seconds; t += c.gapEvery) s->p[0].fault->rules.push_back({0, t, t + 256.0 / 48000.0, 1, 0});
+    }
+    make(*s, 1);
+    const U seed = s->p[1].seed;
+    s->p[1].dev->gen = [seed](U f) { return float(sig(f, seed)); };
+    s->p[0].dev->gen = [](U) { return 0.f; };
+    s->p[1].dev->ppm = c.ppmS;
+    s->p[0].dev->ppm = c.ppmL;
+    if (c.stallMs > 0) { s->p[0].dev->stallMode = 1; s->p[0].dev->stalls.push_back({8.6, c.stallMs}); }
+    mesh(*s, 2);
+    run(*s, {0, 1});
+    const auto& out = s->p[0].dev->left;
+    const long long n = (long long)out.size();
+    // Delay (output frame - input frame) on the identification noise.
+    auto corrAt = [&](long long o0, long long len, long long D) {
+        double xy = 0, xx = 0, yy = 0;
+        for (long long o = o0; o < o0 + len; ++o) {
+            const long long f = o - D;
+            if (f < 0 || o >= n) return 0.0;
+            const double y = sig(U(f), seed);
+            xy += out[std::size_t(o)] * y; xx += double(out[std::size_t(o)]) * out[std::size_t(o)]; yy += y * y;
+        }
+        return xx > 0 && yy > 0 ? xy / std::sqrt(xx * yy) : 0.0;
+    };
+    long long D = -1;
+    double best = 0;
+    for (long long d = 0; d < 20000; ++d) {
+        const double r = corrAt(460800, 2048, d);
+        if (r > best) { best = r; D = d; }
+    }
+    Stats st;
+    if (D < 0 || best < 0.9) { std::printf("QUALITY %s no delay found (corr %.3f)\n", c.name.c_str(), best); st.ampErrDb = 1e9; return st; }
+    const double ratio = (1 + c.ppmS * 1e-6) / (1 + c.ppmL * 1e-6);  // sender frames per listener frame
+    const long long M = 9600;  // 0.2 s margins at each segment edge
+    // Gaps at the listener, in output frames: excluded windows.
+    std::vector<std::pair<long long, long long>> gaps;
+    if (c.gapEvery > 0)
+        for (const auto& r : s->p[0].fault->rules) {
+            const long long o = (long long)s->p[0].dev->frameAt(double(g_t0) + r.from * 1e6) - (long long)s->p[0].dev->base;
+            gaps.push_back({o, o + 4800});
+        }
+    auto inGap = [&](long long o) { for (auto& g : gaps) if (o >= g.first && o < g.second) return true; return false; };
+    const double d2Sine = sineAmp * std::pow(twoPi * sineHz / Fs, 2);
+    for (U k = 0;; ++k) {
+        const U f0 = Pre + k * Seg;
+        const long long o0 = (long long)f0 + D + M, o1 = (long long)(f0 + Seg) + D - M;
+        if (o1 + 2000 >= n) break;
+        const int kind = int(k % kinds);
+        // Track the delay on broadband segments (+-300 frames).
+        if (kind == sweep || kind == impulse || kind == drum) {
+            long long bd = D;
+            double br = 0;
+            const long long mid = (o0 + o1) / 2 - 24000;
+            for (long long d = D - 300; d <= D + 300; ++d) {
+                const double r = corrAt(mid, 48000, d);
+                if (r > br) { br = r; bd = d; }
+            }
+            if (br > 0.5) D = bd;
+        }
+        const long long a0 = (long long)f0 + D + M, a1 = (long long)(f0 + Seg) + D - M;
+        ++st.segs[kind];
+        std::vector<float> x(out.begin() + a0, out.begin() + a1);
+        const bool anyGap = [&] { for (long long o = a0; o < a1; ++o) if (inGap(o)) return true; return false; }();
+        switch (kind) {
+        case sine: {
+            // Clean stretches (outside gaps) for the fit; clicks over the whole.
+            std::vector<float> clean;
+            for (long long o = a0; o < a1; ++o) if (!inGap(o)) clean.push_back(out[std::size_t(o)]);
+            const double hzExp = sineHz * ratio;
+            if (!anyGap) {
+                const double hz = findHz(clean.data(), clean.size(), hzExp);
+                const auto F = fit(clean.data(), clean.size(), {hz});
+                st.ampErrDb = std::max(st.ampErrDb, std::fabs(20 * std::log10(F.amp[0] / sineAmp)));
+                st.pitchCents = std::max(st.pitchCents, std::fabs(1200 * std::log2(hz / hzExp)));
+                st.thdnDb = std::max(st.thdnDb, 10 * std::log10(F.resid / (F.amp[0] * F.amp[0] / 2)));
+                for (std::size_t w = 0; w + 4800 <= clean.size(); w += 4800) {
+                    const auto G = fit(clean.data() + w, 4800, {hz});
+                    st.thdnShortDb = std::max(st.thdnShortDb, 10 * std::log10(G.resid / (G.amp[0] * G.amp[0] / 2)));
+                }
+            } else {
+                // Gap segments: 100 ms fits wholly between gaps (the stream
+                // may resume at a new phase): distortion between the gaps.
+                for (long long w = a0; w + 4800 <= a1; w += 4800) {
+                    bool g = false;
+                    for (long long o = w; o < w + 4800 && !g; o += 64) g = inGap(o);
+                    if (g || inGap(w + 4799)) continue;
+                    const auto G = fit(&out[std::size_t(w)], 4800, {hzExp});
+                    st.thdnGapDb = std::max(st.thdnGapDb, 10 * std::log10(G.resid / (G.amp[0] * G.amp[0] / 2)));
+                }
+            }
+            for (long long o = a0 + 2; o < a1; ++o) {
+                const double d2 = std::fabs(double(out[std::size_t(o)]) - 2.0 * out[std::size_t(o - 1)] + out[std::size_t(o - 2)]);
+                if (d2 > 4 * d2Sine) {
+                    if (inGap(o)) ++st.clicksInGaps; else ++st.clicks;
+                }
+                if (inGap(o)) {
+                    st.clickMax = std::max(st.clickMax, d2 / d2Sine);
+                    for (auto& g : gaps)
+                        if (o >= g.first && o < g.second) {
+                            // The stream's last block plays ~lead blocks after the drop: start = first 2000 frames.
+                            if (o < g.first + 2000) st.clickStartMax = std::max(st.clickStartMax, d2 / d2Sine);
+                            else st.clickEndMax = std::max(st.clickEndMax, d2 / d2Sine);
+                        }
+                }
+            }
+            break;
+        }
+        case sweep: {
+            if (anyGap) break;
+            std::vector<double> xo(x.begin(), x.end()), xr(x.size());
+            for (std::size_t i = 0; i < xr.size(); ++i) xr[i] = sig(U(a0 + (long long)i - D), seed);
+            const auto bo = bands(xo), br = bands(xr);
+            for (std::size_t b = 0; b < bo.size(); ++b) {
+                const double dev = std::fabs(10 * std::log10(bo[b] / br[b]));
+                st.sweepDevDb = std::max(st.sweepDevDb, dev);
+                if (b >= 23) st.sweepDevHfDb = std::max(st.sweepDevHfDb, dev);  // 5 kHz and up
+            }
+            break;
+        }
+        case impulse: {
+            for (U j = 2400; j < Seg; j += 4800) {
+                const long long oe = (long long)(f0 + j) + D;
+                if (oe < a0 + 200 || oe > a1 - 200 || inGap(oe) || inGap(oe - 2000)) continue;
+                long long pk = oe;
+                for (long long o = oe - 150; o <= oe + 150; ++o) if (std::fabs(out[std::size_t(o)]) > std::fabs(out[std::size_t(pk)])) pk = o;
+                double e = 0;
+                for (long long o = pk - 48; o <= pk + 48; ++o) e += double(out[std::size_t(o)]) * out[std::size_t(o)];
+                const double db = 10 * std::log10(e / (0.4 * 0.4));
+                st.impEnergyMinDb = std::min(st.impEnergyMinDb, db);
+                st.impEnergyMaxDb = std::max(st.impEnergyMaxDb, db);
+                st.impPeakMin = std::min(st.impPeakMin, std::fabs(out[std::size_t(pk)]) / 0.4);
+            }
+            break;
+        }
+        case drum: {
+            for (U j = 0; j < Seg; j += 6000) {
+                const long long oe = (long long)(f0 + j) + D;
+                if (oe < a0 || oe + 480 > a1 || inGap(oe) || inGap(oe + 480) || inGap(oe - 2000)) continue;
+                double eo = 0, er = 0;
+                for (long long o = oe; o < oe + 480; ++o) {
+                    eo += double(out[std::size_t(o)]) * out[std::size_t(o)];
+                    const double y = sig(U(o - D), seed);
+                    er += y * y;
+                }
+                st.drumErrDb = std::max(st.drumErrDb, std::fabs(10 * std::log10(eo / er)));
+            }
+            break;
+        }
+        case multitone: {
+            if (anyGap) break;
+            const double r = findHz(x.data(), x.size(), 1000 * ratio) / 1000;
+            std::vector<double> hz;
+            for (double t : tones) hz.push_back(t * r);
+            const auto F = fit(x.data(), x.size(), hz);
+            for (double a : F.amp) st.mtAmpErrDb = std::max(st.mtAmpErrDb, std::fabs(20 * std::log10(a / 0.04)));
+            st.mtResidDb = std::max(st.mtResidDb, 10 * std::log10(F.resid / (7 * 0.04 * 0.04 / 2)));
+            break;
+        }
+        case silence:
+            for (float v : x) st.silencePeak = std::max(st.silencePeak, double(std::fabs(v)));
+            break;
+        }
+    }
+    const auto& P = s->p[0].eng->peerStats(0);
+    std::printf("QUALITY %s segments=%llu amp_err_db=%.4f pitch_err_cents=%.4f thdn_db=%.1f thdn_between_gaps_db=%.1f sweep_dev_db=%.3f "
+                "sweep_dev_hf_db=%.3f impulse_energy_db=%.3f..%.3f impulse_peak_min=%.3f drum_err_db=%.3f multitone_amp_err_db=%.4f "
+                "multitone_resid_db=%.1f silence_peak=%.2e clicks=%llu clicks_in_gaps=%llu gap_click_max=%.1f (start %.1f, resume %.1f) thdn_100ms_db=%.1f corr_max_ppm=%.1f gaps=%llu\n",
+                c.name.c_str(), (unsigned long long)(st.segs[0] + st.segs[1] + st.segs[2] + st.segs[3] + st.segs[4] + st.segs[5]),
+                st.ampErrDb, st.pitchCents, st.thdnDb, st.thdnGapDb, st.sweepDevDb, st.sweepDevHfDb, st.impEnergyMinDb, st.impEnergyMaxDb,
+                st.impPeakMin, st.drumErrDb, st.mtAmpErrDb, st.mtResidDb, st.silencePeak, (unsigned long long)st.clicks,
+                (unsigned long long)st.clicksInGaps, st.clickMax, st.clickStartMax, st.clickEndMax, st.thdnShortDb, double(P.corrMaxMilliPpm.load()) / 1000, (unsigned long long)P.gaps.load());
+    return st;
+}
+}  // namespace quality
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
@@ -1426,6 +1768,39 @@ int main(int argc, char** argv) {
     };
     // CP7: one hour of deviation (deterministic; windows every 60 s, bounded
     // memory). Label "long" in CTest: not in the default run.
+    // CP6: audio quality of the path under the clock correction and the fast
+    // recovery. Each condition: 10 s + two rounds of the six signals.
+    tests["quality"] = [] {
+        using namespace quality;
+        const double secs = 10 + 2 * 24 + 1.5;
+        const auto nom = run({"nominal", 0, 0, 0, 0}, secs);
+        const auto up = run({"ppm+100", 100, 0, 0, 0}, secs);
+        const auto dn = run({"ppm-200", -100, 100, 0, 0}, secs);
+        const auto gd = run({"guard", 0, 0, 35, 0}, secs);
+        const auto gp = run({"gaps", 0, 0, 0, 1.5}, secs);
+        for (const auto* q : {&nom, &up, &dn, &gd, &gp})
+            expect(q->segs[sine] >= 2 && q->segs[silence] >= 1 && q->silencePeak <= 1e-6, "quality: every segment measured; silence stays silent (peak <= 1e-6)");
+        // Equal clocks: AOO copies (ratio 1), the path is transparent.
+        expect(nom.thdnDb <= -80 && nom.sweepDevDb <= 0.1 && nom.ampErrDb <= 0.01 && nom.impEnergyMinDb >= -0.01 && nom.clicks == 0,
+               "quality: equal clocks, transparent (THD+N <= -80 dB, response within 0.1 dB, impulses whole)");
+        // Unequal clocks (every real pair of devices): AOO's dynamic
+        // resampler interpolates linearly - pre-existing, with or without the
+        // guard: up to ~3-4 dB less at 15 kHz, 100 ms THD+N at 1 kHz near
+        // -50 dB. Bounds at the measured level (a regression would exceed them).
+        for (const auto* q : {&up, &dn, &gd}) {
+            expect(q->clicks == 0 && q->ampErrDb <= 0.1 && q->pitchCents <= 0.5,
+                   "quality: resampled, no discontinuity, 1 kHz level within 0.1 dB, pitch within 0.5 cent (the guard's 250 ppm: 0.43)");
+            expect(q->thdnShortDb <= -45 && q->sweepDevDb <= 5 && q->mtAmpErrDb <= 5 && q->drumErrDb <= 2 && q->impEnergyMinDb >= -3.5,
+                   "quality: resampled within AOO's linear interpolation (100 ms THD+N <= -45 dB, response, tones <= 5 dB, hits <= 2 dB, impulses >= -3.5 dB)");
+        }
+        expect(gd.thdnShortDb <= std::max(up.thdnShortDb, dn.thdnShortDb) + 3 && gd.sweepDevDb <= std::max(up.sweepDevDb, dn.sweepDevDb) + 0.5,
+               "quality: the guard's correction no worse than a 100-200 ppm clock difference (within 3 dB THD+N, 0.5 dB response)");
+        expect(gp.clicksInGaps > 0, "quality: the gaps were measured");
+        expect(gp.clicks == 0 && gp.thdnGapDb <= nom.thdnDb + 3, "quality: between gaps as clean as without them (no click outside a gap)");
+        expect(gp.clickEndMax <= 4, "quality: the resume is ramped (curvature at most 4x the sine's own after the gap)");
+        std::printf("INFO quality: loss onset step %.1fx the sine's curvature (AOO zero-fills the lost block: an unramped cut, 4.5.5e alike)\n", gp.clickStartMax);
+    };
+
     tests["clock-hour"] = [] {
         ClockCase c;
         c.name = "clock-hour";
@@ -1436,7 +1811,15 @@ int main(int argc, char** argv) {
         c.sine = {20, 0, 30, 0};  // slow swings on top (period 15 min)
         c.sinePeriod = 900;
         const auto r = clockRun(c);
-        expectStable(c, r, 2.0);
+        // The guard drains only beyond one block above the reference, and a
+        // shortage is left to the fast resync (docs/CLOCK_455F.md): over the
+        // hour, the delay of every pair within that band (5.33 ms), at most
+        // two drift gaps (each a fast resync), no lost block, no growth.
+        const std::string n = c.name + ": ";
+        expect(r.missingWindows == 0 && r.checked > 0 && r.failed * 1000 <= r.checked, n + "every pair identified in every window, at most 1/1000 blocks not");
+        expect(r.aooLost == 0 && r.gaps <= 2, n + "no lost block; at most two drift gaps in the hour (fast resync)");
+        expect(r.growthMax <= 5.4 && r.endGrowthMax <= 5.4, n + "delay of every pair within the guard band (5.33 ms) of an earlier value over the hour");
+        expect(r.over == 0 && r.silenced == 0, n + "no output lock, output within the ceiling");
     };
     // CP5: a stall over 20 ms. mode 1 = the virtual device's re-anchor (its
     // frame axis falls behind real time by the stall: SimDevice); mode 2 = a
