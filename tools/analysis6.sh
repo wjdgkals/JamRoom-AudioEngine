@@ -18,7 +18,7 @@ run() {
         "$bin" --allow-loopback-and-recover 6 20 "$@" > "$out" 2>&1 || rc=$?
         total=$((total + 1))
         if (( rc != 0 )); then failed=$((failed + 1)); fi
-        if grep -q '^summary participants=6 ' "$out" && grep -q '^verdict ' "$out" &&
+        if grep -q '^summary participants=6 ' "$out" && grep -Eq '^verdict (PASS|FAIL)' "$out" &&
             [[ $(grep -c '^peer=' "$out") == 6 && $(grep -c '^vdev ' "$out") == 6 ]]; then
             complete=$((complete + 1))
         fi
