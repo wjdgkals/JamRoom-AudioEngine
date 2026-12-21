@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
       multi:
-        description: Also run the multi-participant real-time series (multi.yml, Stage 4.5.5d)
+        description: Also run the multi-participant real-time series (multi.yml, Stage 4.5.5d; 4.5.5e fault and churn series)
         type: boolean
         default: false
 
@@ -53,7 +53,7 @@ jobs:
   sanitizers:
     if: ${{ inputs.sanitizers }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120  # 4.5.5e: 23 deterministic recovery scenarios added
     strategy:
       fail-fast: false
       matrix:
@@ -67,7 +67,7 @@ jobs:
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJAE_SANITIZE=${{ matrix.sanitize }}
       - run: cmake --build build --parallel 4
       - name: Device-free tests under the sanitizer
-        run: ctest --test-dir build -LE realtime -V --timeout 1800 2>&1 | tee san.log; exit ${PIPESTATUS[0]}
+        run: ctest --test-dir build -LE realtime -V --parallel 2 --timeout 3000 2>&1 | tee san.log; exit ${PIPESTATUS[0]}
       - name: No sanitizer report in the output
         run: "! grep -E 'runtime error|ERROR: AddressSanitizer|ERROR: LeakSanitizer|WARNING: ThreadSanitizer' san.log"
 

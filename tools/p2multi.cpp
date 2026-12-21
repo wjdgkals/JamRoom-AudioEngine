@@ -3,11 +3,23 @@
 // each on its own threaded virtual device (EngineCore SimDevice), in one
 // process. Research fixture: loopback UDP only, no audio device, nothing
 // played, synthetic mono input.
+// Stage 4.5.5e CP7: scripted faults at the RX socket boundary (P2Engine
+// RxFault: drop, hold, loss) and participant churn while the workers run.
 //
 //   p2multi --allow-loopback-and-recover PARTICIPANTS SECONDS [key=value ...]
 //     lead=2  block=256  aoo_ms=10  wake=sleep|hybrid  amp=0.05
 //     mmcss=1 (Windows only: TX/RX workers join MMCSS "Pro Audio", as p2win
 //              does; 0 = normal priority. No effect elsewhere.)
+//     4.5.5e:
+//     fault=none|gap|backlog|loss  scheduled faults, one directed pair at a
+//              time, from 10 s every fault_every s (rotating over the pairs)
+//     fault_ms=100  fault_every=2  fault_width=1 (k: k senders at once at
+//              the listener)  loss=0.05 (fault=loss: fraction dropped)
+//     churn=0|1  the last participant leaves at 11 s (removed at every
+//              listener, its send stopped); a new participant joins at 12 s
+//              and takes the freed slot at every listener (slot reuse while
+//              the workers run); its Recover from 12.5 s
+//     conceal=0|1  resync=0 (0: auto)  reset=1   (P2Config::recovery)
 //
 // Participant i sends the identification signal (seed 1001 + 1000 i) and
 // receives every other participant in its own slot (peers = N - 1), mixed at
@@ -18,15 +30,28 @@
 // identified if R >= 0.8, every block counted). Latency of a directed pair:
 // listener handoff time of the block - the sender's ring time of the matched
 // input frame (same steady clock, one process).
-// CPU and memory are the whole process: the N virtual devices, the traces
-// and the analysis buffers are included.
+// With faults, the blocks of a faulted pair from the fault's start to 0.3 s
+// after its end are fault blocks (reported apart: silence, recovery); every
+// other block is a normal block and counts for delivery. A failed normal
+// block is classified (CP1): the engine did not play the slot whole
+// (supply), or it did (measurement or timing), or the listener's whole
+// output was zero (a global lock: output_silenced); near a device stall (> 8 ms
+// between callbacks) or a late RX tick; failed for every sender at once.
+// A failed block of another sender at the faulted listener, during the
+// fault, that the engine played whole is `interfered` (the fault disturbs the
+// joint identification): reported apart, neither delivered nor failed.
+// CPU and memory are the whole process: the virtual devices, the traces and
+// the analysis buffers are included.
 // Exit: 0 every target held; 3 a target failed; 2 setup error.
-//   verdict (4.5.5d targets): each direction identified >= 99.9 %, no output
+//   verdict: each direction's normal blocks identified >= 99.9 %, no output
 //     lock after Recover, no sample over the ceiling, silence after Stop, no
 //     socket or trace loss, every Recover applied and Stop acknowledged; the
-//     listener's own signal (absent: negative control) never identified.
-//   strict (as p2dev): additionally 100 % identified and no not-ready,
-//     missing, TX- or RX-late block after Recover (reported, not the exit code).
+//     listener's own signal (absent: negative control) never identified;
+//     churn: the participant that left is never identified after it left,
+//     and the newcomer took its slot at every listener.
+//   strict (as p2dev): additionally 100 % of the normal blocks identified
+//     and, without faults or churn, no not-ready, missing, TX- or RX-late
+//     block after Recover (reported, not the exit code).
 #include "P2Engine.hpp"
 #include "Measure.hpp"
 #include "MultiMeasure.hpp"
@@ -36,6 +61,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <map>
 #include <string>
 #include <vector>
 #ifdef _WIN32
@@ -61,17 +87,55 @@ struct SlotSnap {
     U notReady{}, missing{}, late{}, busy{}, overflow{}, aheadSum{}, aheadN{};
 };
 
+// 4.5.5e: scheduled faults at one listener's RX socket boundary. Filled
+// before the workers start, read-only afterwards (the loss counter is only
+// touched by that listener's RX worker).
+struct Plan {
+    struct R {
+        unsigned slot{};
+        U from{}, to{};  // steady us
+        int mode{1};     // 1 drop, 2 hold, 3 loss
+        double loss{};
+    };
+    std::vector<R> rules;
+    U n{};
+    static int verdict(void* d, unsigned slot, U now) {
+        auto& p = *static_cast<Plan*>(d);
+        for (const auto& r : p.rules)
+            if (r.slot == slot && now >= r.from && now < r.to) {
+                if (r.mode != 3) return r.mode;
+                U z = ++p.n * 0x9E3779B97F4A7C15ull;
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+                return double((z ^ (z >> 31)) % 1000000) < r.loss * 1e6 ? 1 : 0;
+            }
+        return 0;
+    }
+    static bool release(void* d, unsigned slot, U now) {
+        for (const auto& r : static_cast<Plan*>(d)->rules)
+            if (r.slot == slot && r.mode == 2 && now >= r.from && now < r.to) return false;
+        return true;
+    }
+};
+struct Fault {
+    int listener{}, sender{};
+    double from{}, to{};  // seconds from the run's origin
+};
+
 struct Side {
     std::string name;
     U seed{};
     std::unique_ptr<eng::SimDevice> dev;
     std::unique_ptr<P2Engine> eng;
     trace::Trace tr;
+    Plan plan;
     bool requested{}, applied{}, stopAck{};
+    double recoverAt{8}, retryUntil{8};
     Snap atOpen, atStop;
-    std::vector<int> slotOf;              // sender index -> slot (-1: self)
+    std::vector<int> slotOf;              // sender index -> slot (-1: none)
     std::vector<SlotSnap> slotOpen, slotStop;
     U nonZeroAfterStop{};
+    U recoverRejected{};
 };
 
 static Snap snap(const Side& s) {
@@ -92,6 +156,41 @@ static double pct(std::vector<double>& v, double q) {
     if (v.empty()) return 0;
     return v[std::min(v.size() - 1, std::size_t(double(v.size()) * q))];
 }
+// First output frame handed at or after steady time `us` (listener's handoff log).
+static U frameAt(const trace::Log& h, U us) {
+    std::size_t lo = 0, hi = h.count();
+    while (lo < hi) {
+        const std::size_t mid = (lo + hi) / 2;
+        if (h[mid].t < us * 1000) lo = mid + 1; else hi = mid;
+    }
+    return lo < h.count() ? h[lo].a : (h.count() ? h[h.count() - 1].a : 0);
+}
+// A device stall near output frame f: > 8 ms between two of the callbacks
+// within 4 records of the one that handed f.
+static bool stallNear(const trace::Log& h, U f) {
+    std::size_t lo = 0, hi = h.count();
+    while (lo < hi) {
+        const std::size_t mid = (lo + hi) / 2;
+        if (h[mid].a <= f) lo = mid + 1; else hi = mid;
+    }
+    const std::size_t i = lo ? lo - 1 : 0;
+    for (std::size_t j = i >= 4 ? i - 4 : 1; j <= i + 4 && j < h.count(); ++j)
+        if (j && h[j].t - h[j - 1].t > 8000000) return true;
+    return false;
+}
+// The RX tick that wrote output block b (or the next) ran more than half a period late.
+static bool rxLateNear(const trace::Log& d, U b, unsigned lead, U periodUs) {
+    if (b < lead) return false;
+    const U k = b - lead;
+    std::size_t lo = 0, hi = d.count();
+    while (lo < hi) {
+        const std::size_t mid = (lo + hi) / 2;
+        if (d[mid].a < k) lo = mid + 1; else hi = mid;
+    }
+    for (std::size_t j = lo; j < d.count() && d[j].a <= k + 1; ++j)
+        if (d[j].b * 2 > periodUs) return true;
+    return false;
+}
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
@@ -109,7 +208,10 @@ int main(int argc, char** argv) {
     if (!(seconds >= 14 && seconds <= 660)) { std::fprintf(stderr, "seconds 14..660\n"); return 2; }
     P2Config cfg{};
     float amp = 0.05f;
-    bool mmcss = true;
+    bool mmcss = true, churn = false;
+    std::string fault = "none";
+    double faultMs = 100, faultEvery = 2, loss = 0.05;
+    int faultWidth = 1;
     for (int i = 4; i < argc; ++i) {
         std::string kv = argv[i];
         const auto eq = kv.find('=');
@@ -121,13 +223,31 @@ int main(int argc, char** argv) {
         else if (k == "wake") cfg.wake = v == "hybrid" ? Wake::hybrid : Wake::sleep;
         else if (k == "amp") amp = float(std::atof(v.c_str()));
         else if (k == "mmcss") mmcss = v == "1";
+        else if (k == "fault") fault = v;
+        else if (k == "fault_ms") faultMs = std::atof(v.c_str());
+        else if (k == "fault_every") faultEvery = std::atof(v.c_str());
+        else if (k == "fault_width") faultWidth = std::atoi(v.c_str());
+        else if (k == "loss") loss = std::atof(v.c_str());
+        else if (k == "churn") churn = v == "1";
+        else if (k == "conceal") cfg.recovery.conceal = v == "1";
+        else if (k == "resync") cfg.recovery.resyncBlocks = unsigned(std::atoi(v.c_str()));
+        else if (k == "reset") cfg.recovery.resetOnResume = v == "1";
         else { std::fprintf(stderr, "unknown key %s\n", k.c_str()); return 2; }
     }
+    const int faultMode = fault == "gap" ? 1 : fault == "backlog" ? 2 : fault == "loss" ? 3 : 0;
+    if (fault != "none" && !faultMode) { std::fprintf(stderr, "fault=none|gap|backlog|loss\n"); return 2; }
+    if (faultMode && churn) { std::fprintf(stderr, "fault and churn: one at a time\n"); return 2; }
+    if (churn && (n < 3 || seconds < 18)) { std::fprintf(stderr, "churn: participants >= 3, seconds >= 18\n"); return 2; }
+    if (!(faultWidth >= 1 && faultWidth <= std::max(1, n - 2))) { std::fprintf(stderr, "fault_width 1..N-2 (one sender stays)\n"); return 2; }
+    if (!(faultEvery > 0 && faultMs > 0 && loss >= 0 && loss < 1)) { std::fprintf(stderr, "bad fault parameters\n"); return 2; }
     // The sum of N-1 participants at the default mix stays under the 0.5 ceiling.
     if (!(amp > 0 && amp * float(n - 1) <= 0.45f)) { std::fprintf(stderr, "amp: 0 < amp*(N-1) <= 0.45\n"); return 2; }
     aoo_initialize();
-    std::vector<Side> S(static_cast<std::size_t>(n));
-    for (int i = 0; i < n; ++i) {
+    // churn: participant n (the newcomer) also runs from the start, without peers.
+    const int engines = n + (churn ? 1 : 0);
+    const int leaver = n - 1, comer = n;
+    std::vector<Side> S(static_cast<std::size_t>(engines));
+    for (int i = 0; i < engines; ++i) {
         auto& s = S[std::size_t(i)];
         s.name = "p" + std::to_string(i);
         s.seed = U(1001 + 1000 * i);
@@ -148,33 +268,55 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         if (mmcss) s.eng->setThreadInit(joinMmcss);
 #endif
+        if (faultMode) s.eng->setRxFault({&s.plan, &Plan::verdict, &Plan::release});
+        s.slotOf.assign(std::size_t(engines), -1);
+        s.slotOpen.resize(std::size_t(engines));
+        s.slotStop.resize(std::size_t(engines));
     }
+    if (churn) { S[std::size_t(comer)].recoverAt = 12.5; S[std::size_t(comer)].retryUntil = 14; }
     for (int i = 0; i < n; ++i) {
         auto& s = S[std::size_t(i)];
-        s.slotOf.assign(std::size_t(n), -1);
         for (int j = 0; j < n; ++j) {
             if (j == i) continue;
             const int slot = s.eng->addPeer(*S[std::size_t(j)].eng, U(j + 1));
             if (slot < 0) { std::fprintf(stderr, "mesh setup failed\n"); return 2; }
             s.slotOf[std::size_t(j)] = slot;
         }
-        s.slotOpen.resize(std::size_t(n));
-        s.slotStop.resize(std::size_t(n));
     }
+    // Fault schedule: one listener at a time (fault_width of its senders),
+    // rotating over listeners and senders.
+    std::vector<Fault> faults;
+    const U t0 = steadyUs(nullptr) + 200000;  // run origin: the engines open from here
+    if (faultMode) {
+        int k = 0;
+        for (double at = 10; at + faultMs / 1000 + 0.6 < seconds - 2; at += faultEvery, ++k) {
+            const int l = k % n;
+            for (int w = 0; w < faultWidth; ++w) {
+                const int j = (l + 1 + (k / n + w) % (n - 1)) % n;
+                faults.push_back({l, j, at, at + faultMs / 1000});
+                auto& p = S[std::size_t(l)].plan;
+                p.rules.push_back({unsigned(S[std::size_t(l)].slotOf[std::size_t(j)]), t0 + U(at * 1e6), t0 + U((at + faultMs / 1000) * 1e6),
+                                   faultMode, loss});
+            }
+        }
+    }
+    while (steadyUs(nullptr) < t0) std::this_thread::sleep_for(std::chrono::microseconds(200));
     const DeviceRequest req{"virtual", 48000, 0, 0, 1, 0, ""};
-    const U t0 = steadyUs(nullptr);
     for (auto& s : S) {
         const auto e = s.eng->open(req);
         if (e != OpenError::none) { std::fprintf(stderr, "open %s failed %s\n", s.name.c_str(), eng::openErrorName(e)); return 2; }
         s.eng->start();
-        std::this_thread::sleep_for(std::chrono::microseconds(5333 / n));  // device phases spread over one period
+        std::this_thread::sleep_for(std::chrono::microseconds(5333 / engines));  // device phases spread over one period
     }
 #ifdef _WIN32
     const double cpu0 = wintimer::processCpuSeconds();
 #else
     const auto cpu0 = std::clock();
 #endif
-    bool stopped = false;
+    bool stopped = false, left = false, joined = false;
+    U leftUs = 0, joinedUs = 0;
+    int reused = 0, joinFailed = 0;
+    std::vector<char> joinedAt(std::size_t(engines), 0);
     for (;;) {
         const U now = steadyUs(nullptr);
         const double t = double(now - t0) / 1e6;
@@ -182,24 +324,59 @@ int main(int argc, char** argv) {
         for (auto& s : S) {
             s.eng->heartbeat();
             s.eng->service();
-            if (!s.requested && t >= 8) {
+            s.eng->reap();
+            if (!s.applied && !s.requested && t >= s.recoverAt && t <= s.retryUntil + 0.5) {
                 s.requested = true;
                 if (s.eng->submitRecover(1).outcome != Outcome::accepted) std::printf("recover_rejected peer=%s\n", s.name.c_str());
             }
             Result r{};
-            while (s.eng->poll(r))
-                if (r.command.id == 1 && r.outcome == Outcome::applied && !s.applied) {
+            while (s.eng->poll(r)) {
+                if (r.command.id != 1 || r.command.kind != CommandKind::recover) continue;
+                if (r.outcome == Outcome::applied && !s.applied) {
                     s.applied = s.eng->enableSend();
                     s.atOpen = snap(s);
-                    for (int j = 0; j < n; ++j)
+                    for (int j = 0; j < engines; ++j)
                         if (s.slotOf[std::size_t(j)] >= 0) s.slotOpen[std::size_t(j)] = snapSlot(s, s.slotOf[std::size_t(j)]);
+                } else if (r.outcome == Outcome::rejected) {
+                    ++s.recoverRejected;  // e.g. streamNotReady: asked again only until retryUntil (the newcomer)
+                    if (t + 0.25 <= s.retryUntil) { s.requested = false; s.recoverAt = t + 0.25; }
                 }
+            }
+        }
+        if (churn && !left && t >= 11) {  // the last participant leaves: removed at every listener, its send stopped
+            left = true;
+            leftUs = now;
+            for (int i = 0; i < n - 1; ++i) {
+                auto& s = S[std::size_t(i)];
+                if (!s.eng->removePeer(s.slotOf[std::size_t(leaver)])) std::printf("churn_remove_failed listener=%s\n", s.name.c_str());
+            }
+            (void)S[std::size_t(leaver)].eng->emergencyStop();
+        }
+        if (churn && left && !joined && t >= 12) {  // the newcomer takes the freed slot at every listener
+            bool all = true;
+            for (int i = 0; i < n - 1; ++i) {
+                auto& s = S[std::size_t(i)];
+                if (joinedAt[std::size_t(i)]) continue;
+                const int old = s.slotOf[std::size_t(leaver)];
+                if (s.eng->peerState(unsigned(old)) != PeerState::vacant) { all = false; continue; }
+                const int slot = s.eng->addPeer(*S[std::size_t(comer)].eng, U(comer + 1));
+                joinedAt[std::size_t(i)] = 1;
+                if (slot < 0) { ++joinFailed; continue; }
+                reused += slot == old;
+                s.slotOf[std::size_t(comer)] = slot;
+                s.slotOpen[std::size_t(comer)] = snapSlot(s, slot);
+                auto& c = S[std::size_t(comer)];
+                const int back = c.eng->addPeer(*s.eng, U(i + 1));
+                if (back < 0) ++joinFailed;
+                c.slotOf[std::size_t(i)] = back;
+            }
+            if (all) { joined = true; joinedUs = now; }
         }
         if (!stopped && t >= seconds - 1) {
             stopped = true;
             for (auto& s : S) {
                 s.atStop = snap(s);
-                for (int j = 0; j < n; ++j)
+                for (int j = 0; j < engines; ++j)
                     if (s.slotOf[std::size_t(j)] >= 0) s.slotStop[std::size_t(j)] = snapSlot(s, s.slotOf[std::size_t(j)]);
                 s.stopAck = s.eng->emergencyStop();
             }
@@ -234,27 +411,185 @@ int main(int argc, char** argv) {
     const int mmcssAsked = 0;  // Windows only
     (void)mmcss;
 #endif
+    const P2Engine& e0 = *S[0].eng;
     std::printf("config participants=%d seconds=%.0f lead=%u block=%u aoo_ms=%d wake=%s amp=%g peers_per_engine=%d mmcss=%d "
-                "mmcss_threads=%u/%d\n",
+                "mmcss_threads=%u/%d fault=%s fault_ms=%g fault_every=%g fault_width=%d loss=%g faults=%zu churn=%d conceal=%d "
+                "resync_blocks=%u reset_on_resume=%d ramp_frames=%u\n",
                 n, seconds, cfg.lead, cfg.block, cfg.aooBufferMs, cfg.wake == Wake::hybrid ? "hybrid" : "sleep", double(amp), n - 1,
-                mmcssAsked, mmcssThreads, 2 * n);
+                mmcssAsked, mmcssThreads, 2 * engines, fault.c_str(), faultMs, faultEvery, faultWidth, faultMode == 3 ? loss : 0.0,
+                faults.size(), int(churn), int(cfg.recovery.conceal), e0.resyncBlocks(), int(cfg.recovery.resetOnResume),
+                e0.config().recovery.rampFrames);
     std::printf("process wall_s=%.3f cpu_pct=%.2f peak_rss_kb=%ld (whole process: %d virtual devices, traces included)\n", wall,
-                cpuPct, peakKb, n);
+                cpuPct, peakKb, engines);
+    bool churnOk = true;
+    if (churn) {
+        churnOk = joined && reused == n - 1 && joinFailed == 0;
+        std::printf("churn left_s=%.3f joined_s=%.3f slots_reused=%d/%d join_failed=%d newcomer_recover=%d newcomer_recover_rejected=%llu\n",
+                    double(leftUs - t0) / 1e6, joined ? double(joinedUs - t0) / 1e6 : -1.0, reused, n - 1, joinFailed,
+                    int(S[std::size_t(comer)].applied), (ull)S[std::size_t(comer)].recoverRejected);
+    }
 
     // Identification references: the senders' input signal by input frame.
     U maxOut = 0;
     for (auto& s : S) maxOut = std::max<U>(maxOut, s.tr.output.count());
-    std::vector<std::vector<float>> ref(static_cast<std::size_t>(n));
-    for (int i = 0; i < n; ++i) {
+    std::vector<std::vector<float>> ref(static_cast<std::size_t>(engines));
+    for (int i = 0; i < engines; ++i) {
         ref[std::size_t(i)].resize(maxOut + 48000);
         for (U f = 0; f < ref[std::size_t(i)].size(); ++f) ref[std::size_t(i)][f] = trace::ident(S[std::size_t(i)].seed, f, amp);
     }
-    const U from = U(9.5 * 48000), to = U((seconds - 2) * 48000);
-    bool ok = true, strict = true;
+    bool ok = churnOk, strict = churnOk;
     double worstDelivery = 100, latMaxAll = 0;
     std::vector<double> allLat;
-    for (int i = 0; i < n; ++i) {
+    const U period = e0.periodUs();
+    U diagSilenced = 0, diagInterfered = 0, diagFailed = 0, diagUnplayed = 0, diagPlayed = 0, diagWide = 0, diagStall = 0, diagRxLate = 0;
+    double faultSilenceSum = 0, faultSilenceMax = 0;
+    U faultPairs = 0;
+
+    // One listener, one window: every sender in `who` at once; `controls`
+    // must never be identified.
+    auto window = [&](int i, const char* label, U from, U to, const std::vector<int>& who, const std::vector<int>& controls,
+                      bool& peerOk, bool& peerStrict, bool countsStrict) {
         auto& s = S[std::size_t(i)];
+        std::vector<mm::Ref> refs;
+        for (int j : who) refs.push_back({ref[std::size_t(j)].data(), U(ref[std::size_t(j)].size()), 0});
+        for (int j : controls) refs.push_back({ref[std::size_t(j)].data(), U(ref[std::size_t(j)].size()), 0});
+        std::vector<std::vector<double>> lat(who.size());
+        std::vector<std::vector<std::pair<U, char>>> blocks(refs.size());
+        mm::Options o;
+        o.maxLag = 19200;
+        o.onBlock = [&](std::size_t q, U f0, long lag) {
+            blocks[q].push_back({f0, 1});
+            if (q >= who.size()) return;
+            double tOut = 0, tIn = 0;
+            const auto& ring = S[std::size_t(who[q])].tr.log[trace::ring];
+            if (f0 >= U(lag) && measure::frameTime(s.tr.log[trace::handoff], f0, 48000, tOut, false) &&
+                measure::frameTime(ring, f0 - U(lag), 48000, tIn, true))
+                lat[q].push_back((tOut - tIn) / 1e6);
+        };
+        o.onFail = [&](std::size_t q, U f0, long) { blocks[q].push_back({f0, 0}); };
+        const float* out = s.tr.output.data();
+        const auto a = mm::analyse(out, out, out, s.tr.output.count(), refs, from, to, o);
+        for (std::size_t q = who.size(); q < refs.size(); ++q) {
+            const auto& c = a.src[q];
+            const U ident = c.checked - c.failed;
+            const int ctl = controls[q - who.size()];
+            std::printf("analysis%s listener=%s output_frames=%zu residual_nmse_worst=%.3g control=%s lag=%ld identified=%llu/%llu gain_max_abs=%.4f\n",
+                        label, s.name.c_str(), s.tr.output.count(), a.residualWorst, ctl == i ? "own_signal" : S[std::size_t(ctl)].name.c_str(),
+                        c.lag, (ull)ident, (ull)c.checked, c.gMaxAbs);
+            peerOk &= ident == 0;
+        }
+        mm::PlayLog play;  // this listener's per-callback play mask (diagnostics)
+        const auto& pl = s.tr.log[trace::pushed];
+        for (std::size_t r = 0; r < pl.count(); ++r) { play.pos.push_back(pl[r].a); play.mask.push_back(pl[r].b); }
+        std::vector<std::vector<char>> isFault(who.size());
+        std::vector<std::pair<U, U>> anyFault;  // any fault at this listener (output frames)
+        for (const auto& f : faults)
+            if (f.listener == i)
+                anyFault.push_back({frameAt(s.tr.log[trace::handoff], t0 + U(f.from * 1e6)),
+                                    frameAt(s.tr.log[trace::handoff], t0 + U((f.to + 0.3) * 1e6))});
+        auto inAnyFault = [&](U f0) {
+            for (const auto& r : anyFault)
+                if (f0 + 256 > r.first && f0 < r.second) return true;
+            return false;
+        };
+        std::map<U, std::size_t> failedAt;  // normal-block failures per output block, all senders
+        for (std::size_t q = 0; q < who.size(); ++q) {
+            const int j = who[q];
+            auto& B = blocks[q];
+            std::sort(B.begin(), B.end());
+            isFault[q].assign(B.size(), 0);
+            for (const auto& f : faults) {
+                if (f.listener != i || f.sender != j) continue;
+                const U a0 = frameAt(s.tr.log[trace::handoff], t0 + U(f.from * 1e6));
+                const U a1 = frameAt(s.tr.log[trace::handoff], t0 + U((f.to + 0.3) * 1e6));
+                for (std::size_t b = 0; b < B.size(); ++b)
+                    if (B[b].first + 256 > a0 && B[b].first < a1) isFault[q][b] = 1;
+            }
+            for (std::size_t b = 0; b < B.size(); ++b)
+                if (!B[b].second && !isFault[q][b]) ++failedAt[B[b].first];
+        }
+        for (std::size_t q = 0; q < who.size(); ++q) {
+            const int j = who[q];
+            const auto& r = a.src[q];
+            const int slot = s.slotOf[std::size_t(j)];
+            const auto& p = s.eng->peerStats(unsigned(slot));
+            const auto& o0 = s.slotOpen[std::size_t(j)];
+            const auto& o1 = s.slotStop[std::size_t(j)];
+            const auto& B = blocks[q];
+            U interfered = 0, silencedOut = 0;
+            U normal = 0, normalOk = 0, fb = 0, fFailed = 0, unplayed = 0, playedFail = 0, wide = 0, stall = 0, rxl = 0;
+            for (std::size_t b = 0; b < B.size(); ++b) {
+                if (isFault[q][b]) { ++fb; fFailed += !B[b].second; continue; }
+                ++normal;
+                if (B[b].second) { ++normalOk; continue; }
+                const U f0 = B[b].first;
+                const int pf = play.played(f0, f0 + 256, unsigned(slot));
+                // Another sender's fault at this listener disturbs the joint fit
+                // (AOO zero fill, partial blocks): played whole, so not a loss
+                // of this sender. Counted apart, not as delivered or failed.
+                if (pf == 1 && inAnyFault(f0)) { ++interfered; --normal; continue; }
+                // The listener's whole output was exactly zero in that block
+                // (a global output lock, e.g. noReadySources): not a
+                // measurement failure of a played slot.
+                bool zero = f0 + 256 <= s.tr.output.count();
+                for (U k = f0; zero && k < f0 + 256; ++k) zero = out[k] == 0.0f;
+                if (zero) ++silencedOut;
+                else if (pf == 0) ++unplayed;
+                else if (pf == 1) ++playedFail;
+                wide += who.size() > 1 && failedAt[f0] == who.size();
+                stall += stallNear(s.tr.log[trace::handoff], f0);
+                rxl += rxLateNear(s.tr.log[trace::decoded], f0 / 256, s.eng->config().lead, period);
+            }
+            diagInterfered += interfered;
+            diagSilenced += silencedOut;
+            diagFailed += normal - normalOk; diagUnplayed += unplayed; diagPlayed += playedFail; diagWide += wide; diagStall += stall; diagRxLate += rxl;
+            const double delivery = normal ? 100.0 * double(normalOk) / double(normal) : 0.0;
+            auto& L = lat[q];
+            std::sort(L.begin(), L.end());
+            allLat.insert(allLat.end(), L.begin(), L.end());
+            const U aheadN = o1.aheadN - o0.aheadN;
+            // Silence of a faulted pair beyond the faults themselves (drop / hold).
+            double extra = 0;
+            if (fb && faultMode != 3) {
+                U nf = 0;
+                for (const auto& f : faults) nf += f.listener == i && f.sender == j;
+                extra = (double(fFailed) * 256 / 48.0 - double(nf) * faultMs) / double(std::max<U>(1, nf));
+                faultSilenceSum += extra;
+                faultSilenceMax = std::max(faultSilenceMax, extra);
+                ++faultPairs;
+            }
+            std::printf("pair%s %s->%s slot=%d blocks=%llu identified=%llu delivery_pct=%.3f corr_min=%.3f lag_range=%ld..%ld lag_end=%ld "
+                        "reacquired=%llu gain=%.3f latency_n=%zu latency_ms_p50=%.3f p95=%.3f p99=%.3f max=%.3f min=%.3f "
+                        "slot_not_ready_after=%llu slot_missing_after=%llu slot_rx_late_after=%llu slot_busy_after=%llu "
+                        "slot_overflow_after=%llu queue_ahead_mean_after=%.1f queue_ahead_min_run=%llu queue_ahead_max_run=%llu "
+                        "fault_blocks=%llu fault_failed=%llu extra_silence_ms_per_fault=%.1f gaps=%llu starves=%llu resumes=%llu resets=%llu "
+                        "stale_resets=%llu recover_ticks_mean=%.1f recover_ticks_max=%llu outage_ticks_max=%llu concealed=%llu "
+                        "aoo_lost=%llu aoo_stop=%llu aoo_play=%llu held_blocks=%llu resyncs=%llu fault_dropped=%llu fault_held=%llu interfered=%llu failed_output_silenced=%llu failed_unplayed=%llu failed_played=%llu failed_all_senders=%llu "
+                        "failed_near_stall=%llu failed_near_rx_late=%llu\n",
+                        label, S[std::size_t(j)].name.c_str(), s.name.c_str(), slot, (ull)normal, (ull)normalOk, delivery, r.corrMin,
+                        r.lagMin, r.lagMax, r.lagEnd, (ull)r.reacquired, r.gM, L.size(), pct(L, 0.5), pct(L, 0.95), pct(L, 0.99),
+                        L.empty() ? 0.0 : L.back(), L.empty() ? 0.0 : L.front(), (ull)(o1.notReady - o0.notReady),
+                        (ull)(o1.missing - o0.missing), (ull)(o1.late - o0.late), (ull)(o1.busy - o0.busy),
+                        (ull)(o1.overflow - o0.overflow), aheadN ? double(o1.aheadSum - o0.aheadSum) / double(aheadN) : 0.0,
+                        (ull)(p.aheadMin.load() == ~U(0) ? 0 : p.aheadMin.load()), (ull)p.aheadMax.load(), (ull)fb, (ull)fFailed,
+                        extra, (ull)p.gaps.load(), (ull)p.starves.load(), (ull)p.resumes.load(), (ull)p.resets.load(),
+                        (ull)p.staleResets.load(), p.recoverN ? double(p.recoverTicksSum.load()) / double(p.recoverN.load()) : 0.0,
+                        (ull)p.recoverTicksMax.load(), (ull)p.outageTicksMax.load(), (ull)p.framesConcealed.load(),
+                        (ull)p.aooLost.load(), (ull)p.aooStop.load(), (ull)p.aooPlay.load(), (ull)p.heldBlocks.load(),
+                        (ull)p.resyncs.load(), (ull)p.faultDropped.load(), (ull)p.faultHeld.load(), (ull)interfered, (ull)silencedOut, (ull)unplayed, (ull)playedFail,
+                        (ull)wide, (ull)stall, (ull)rxl);
+            worstDelivery = std::min(worstDelivery, delivery);
+            if (!L.empty()) latMaxAll = std::max(latMaxAll, L.back());
+            peerOk &= normal > 0 && delivery >= 99.9 && !L.empty();
+            peerStrict &= normal > 0 && normalOk == normal;
+            if (countsStrict) peerStrict &= o1.notReady == o0.notReady && o1.missing == o0.missing && o1.late == o0.late;
+        }
+    };
+
+    const U endF = U((seconds - 2) * 48000);
+    for (int i = 0; i < engines; ++i) {
+        auto& s = S[std::size_t(i)];
+        if (churn && i == leaver) continue;  // left at 11 s: its output is not judged
         const auto& st = s.eng->stats();
         const U locked = s.atStop.silenced - s.atOpen.silenced;
         const U nrAfter = s.atStop.notReady - s.atOpen.notReady, missAfter = s.atStop.missing - s.atOpen.missing;
@@ -264,81 +599,54 @@ int main(int argc, char** argv) {
         const double rxKbps = double(s.eng->txPort().receivedBytes + s.eng->rxPort().receivedBytes) * 8 / 1000 / wall;
         std::printf("peer=%s recover=%d stop_ack=%d callbacks=%llu silenced_after_recover=%llu not_ready_after=%llu missing_after=%llu "
                     "tx_late_after=%llu rx_late_after=%llu tx_blocks=%llu tx_enqueue_fail=%llu tx_unknown=%llu rx_ticks=%llu "
-                    "rx_unknown=%llu rx_wake_late_max_us=%llu rx_tick_mean_us=%.1f rx_tick_max_us=%llu clock_ppm=%.2f over_ceiling=%llu "
-                    "nonzero_after_stop=%llu peak=%g sim_late=%llu net_tx_kbps=%.1f net_rx_kbps=%.1f udp_tx=%u udp_rx=%u io_errors=%llu "
-                    "trace_lost=%llu\n",
+                    "rx_unknown=%llu rx_wake_late_max_us=%llu rx_wake_late_ticks=%llu rx_tick_mean_us=%.1f rx_tick_max_us=%llu "
+                    "clock_ppm=%.2f clock_steps=%llu over_ceiling=%llu nonzero_after_stop=%llu peak=%g sim_late=%llu net_tx_kbps=%.1f "
+                    "net_rx_kbps=%.1f udp_tx=%u udp_rx=%u io_errors=%llu trace_lost=%llu\n",
                     s.name.c_str(), s.applied, s.stopAck, (ull)st.callbacks.load(), (ull)locked, (ull)nrAfter, (ull)missAfter,
                     (ull)txLateAfter, (ull)rxLateAfter, (ull)st.txBlocks.load(), (ull)st.txEnqueueFail.load(),
                     (ull)st.txUnknown.load(), (ull)st.rxTicks.load(), (ull)st.rxUnknown.load(), (ull)st.rxWakeLateMaxUs.load(),
-                    st.rxTicks ? double(st.rxTickSumUs.load()) / double(st.rxTicks.load()) : 0.0, (ull)st.rxTickMaxUs.load(),
-                    (s.eng->rxClock().rate() / 48000 - 1) * 1e6, (ull)s.dev->overCeiling.load(), (ull)s.nonZeroAfterStop,
-                    double(s.dev->peak.load()), (ull)s.dev->late.load(), txKbps, rxKbps, s.eng->txPort().sent,
-                    s.eng->rxPort().received, (ull)ioErr, (ull)s.tr.lost());
+                    (ull)st.rxWakeLateTicks.load(), st.rxTicks ? double(st.rxTickSumUs.load()) / double(st.rxTicks.load()) : 0.0,
+                    (ull)st.rxTickMaxUs.load(), (s.eng->rxClock().rate() / 48000 - 1) * 1e6, (ull)st.clockSteps.load(),
+                    (ull)s.dev->overCeiling.load(), (ull)s.nonZeroAfterStop, double(s.dev->peak.load()), (ull)s.dev->late.load(),
+                    txKbps, rxKbps, s.eng->txPort().sent, s.eng->rxPort().received, (ull)ioErr, (ull)s.tr.lost());
         bool peerOk = s.applied && s.stopAck && locked == 0 && s.dev->overCeiling == 0 && s.nonZeroAfterStop == 0 &&
                       s.tr.lost() == 0 && ioErr == 0 && st.txEnqueueFail == 0;
-        bool peerStrict = nrAfter == 0 && missAfter == 0 && txLateAfter == 0 && rxLateAfter == 0;
-
-        // Every other participant in this listener's output at once.
-        std::vector<int> who;
-        std::vector<mm::Ref> refs;
-        for (int j = 0; j < n; ++j)
-            if (j != i) {
-                who.push_back(j);
-                refs.push_back({ref[std::size_t(j)].data(), U(ref[std::size_t(j)].size()), 0});
-            }
-        // Negative control: the listener's own signal is never in its output
-        // (no local monitor); the same analysis must not identify it.
-        refs.push_back({ref[std::size_t(i)].data(), U(ref[std::size_t(i)].size()), 0});
-        std::vector<std::vector<double>> lat(who.size() + 1);
-        mm::Options o;
-        o.maxLag = 19200;
-        o.onBlock = [&](std::size_t q, U f0, long lag) {
-            double tOut = 0, tIn = 0;
-            const auto& ring = S[std::size_t(who[q])].tr.log[trace::ring];
-            if (f0 >= U(lag) && measure::frameTime(s.tr.log[trace::handoff], f0, 48000, tOut, false) &&
-                measure::frameTime(ring, f0 - U(lag), 48000, tIn, true))
-                lat[q].push_back((tOut - tIn) / 1e6);
-        };
-        const float* out = s.tr.output.data();
-        const auto a = mm::analyse(out, out, out, s.tr.output.count(), refs, from, to, o);
-        const auto& ctl = a.src.back();
-        const U ctlIdent = ctl.checked - ctl.failed;
-        std::printf("analysis listener=%s output_frames=%zu residual_nmse_worst=%.3g control_own_signal lag=%ld identified=%llu/%llu gain_max_abs=%.4f\n",
-                    s.name.c_str(), s.tr.output.count(), a.residualWorst, ctl.lag, (ull)ctlIdent, (ull)ctl.checked, ctl.gMaxAbs);
-        peerOk &= ctlIdent == 0;
-        for (std::size_t q = 0; q < who.size(); ++q) {
-            const auto& r = a.src[q];
-            const int j = who[q];
-            const int slot = s.slotOf[std::size_t(j)];
-            const auto& p = s.eng->peerStats(unsigned(slot));
-            const auto& o0 = s.slotOpen[std::size_t(j)];
-            const auto& o1 = s.slotStop[std::size_t(j)];
-            const U ident = r.checked - r.failed;
-            const double delivery = r.checked ? 100.0 * double(ident) / double(r.checked) : 0.0;
-            auto& L = lat[q];
-            std::sort(L.begin(), L.end());
-            allLat.insert(allLat.end(), L.begin(), L.end());
-            const U aheadN = o1.aheadN - o0.aheadN;
-            std::printf("pair %s->%s slot=%d blocks=%llu identified=%llu delivery_pct=%.3f corr_min=%.3f lag_range=%ld..%ld reacquired=%llu "
-                        "gain=%.3f latency_n=%zu latency_ms_p50=%.3f p95=%.3f p99=%.3f max=%.3f min=%.3f "
-                        "slot_not_ready_after=%llu slot_missing_after=%llu slot_rx_late_after=%llu slot_busy_after=%llu "
-                        "slot_overflow_after=%llu queue_ahead_mean_after=%.1f queue_ahead_min_run=%llu queue_ahead_max_run=%llu\n",
-                        S[std::size_t(j)].name.c_str(), s.name.c_str(), slot, (ull)r.checked, (ull)ident, delivery, r.corrMin, r.lagMin,
-                        r.lagMax, (ull)r.reacquired, r.gM, L.size(), pct(L, 0.5), pct(L, 0.95), pct(L, 0.99), L.empty() ? 0.0 : L.back(),
-                        L.empty() ? 0.0 : L.front(), (ull)(o1.notReady - o0.notReady), (ull)(o1.missing - o0.missing),
-                        (ull)(o1.late - o0.late), (ull)(o1.busy - o0.busy), (ull)(o1.overflow - o0.overflow),
-                        aheadN ? double(o1.aheadSum - o0.aheadSum) / double(aheadN) : 0.0,
-                        (ull)(p.aheadMin.load() == ~U(0) ? 0 : p.aheadMin.load()), (ull)p.aheadMax.load());
-            worstDelivery = std::min(worstDelivery, delivery);
-            if (!L.empty()) latMaxAll = std::max(latMaxAll, L.back());
-            peerOk &= r.checked > 0 && delivery >= 99.9 && !L.empty();
-            peerStrict &= r.checked > 0 && r.failed == 0 && o1.notReady == o0.notReady && o1.missing == o0.missing && o1.late == o0.late;
+        bool peerStrict = !faultMode && !churn ? nrAfter == 0 && missAfter == 0 && txLateAfter == 0 && rxLateAfter == 0 : true;
+        if (!churn) {
+            std::vector<int> who;
+            for (int j = 0; j < n; ++j) if (j != i) who.push_back(j);
+            window(i, "", U(9.5 * 48000), endF, who, {i}, peerOk, peerStrict, !faultMode);
+        } else if (i == comer) {  // the newcomer: every continuing participant from 13.5 s
+            std::vector<int> who;
+            for (int j = 0; j < n - 1; ++j) who.push_back(j);
+            window(i, "_after", frameAt(s.tr.log[trace::handoff], t0 + 13500000), endF, who, {i, leaver}, peerOk, peerStrict, false);
+        } else {  // continuing: before the leave with the leaver; after the join with the newcomer
+            std::vector<int> before, after;
+            for (int j = 0; j < n; ++j) if (j != i) before.push_back(j);
+            for (int j = 0; j < n - 1; ++j) if (j != i) after.push_back(j);
+            after.push_back(comer);
+            const U a1 = frameAt(s.tr.log[trace::handoff], t0 + 10900000);
+            const U b0 = frameAt(s.tr.log[trace::handoff], t0 + 13500000);
+            window(i, "_before", U(9.5 * 48000), a1, before, {i}, peerOk, peerStrict, false);
+            // the leaver is a negative control after it left (its slot reused by the newcomer)
+            window(i, "_after", b0, endF, after, {i, leaver}, peerOk, peerStrict, false);
+            const int slot = s.slotOf[std::size_t(comer)];
+            std::printf("churn_listener=%s newcomer_slot=%d leaver_slot=%d slot_state=%s slot_renewals=%llu\n", s.name.c_str(), slot,
+                        s.slotOf[std::size_t(leaver)], slot >= 0 ? streamStateName(s.eng->peerStream(unsigned(slot))) : "none",
+                        slot >= 0 ? (ull)s.eng->session().renewals(unsigned(slot)) : 0ull);
+            peerOk &= slot >= 0 && slot == s.slotOf[std::size_t(leaver)];
         }
         std::printf("verdict peer=%s %s strict=%s\n", s.name.c_str(), peerOk ? "PASS" : "FAIL", peerOk && peerStrict ? "PASS" : "FAIL");
         ok &= peerOk;
         strict &= peerOk && peerStrict;
     }
     std::sort(allLat.begin(), allLat.end());
+    std::printf("diag normal_failed=%llu engine_unplayed=%llu played_unidentified=%llu all_senders_same_block=%llu near_device_stall=%llu "
+                "near_rx_late=%llu others_interfered=%llu output_silenced=%llu\n",
+                (ull)diagFailed, (ull)diagUnplayed, (ull)diagPlayed, (ull)diagWide, (ull)diagStall, (ull)diagRxLate, (ull)diagInterfered, (ull)diagSilenced);
+    if (faultMode)
+        std::printf("faults count=%zu faulted_pairs=%llu extra_silence_ms_per_fault_mean=%.1f max=%.1f\n", faults.size(), (ull)faultPairs,
+                    faultPairs ? faultSilenceSum / double(faultPairs) : 0.0, faultSilenceMax);
     std::printf("summary participants=%d directions=%d delivery_pct_worst=%.3f latency_ms_all_p50=%.3f p95=%.3f p99=%.3f max=%.3f "
                 "cpu_pct=%.2f peak_rss_kb=%ld\n",
                 n, n * (n - 1), worstDelivery, pct(allLat, 0.5), pct(allLat, 0.95), pct(allLat, 0.99), latMaxAll, cpuPct, peakKb);

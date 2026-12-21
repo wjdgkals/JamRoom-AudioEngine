@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       multi:
-        description: Also run the multi-participant real-time series (multi.yml, Stage 4.5.5d)
+        description: Also run the multi-participant real-time series (multi.yml, Stage 4.5.5d; 4.5.5e fault and churn series)
         type: boolean
         default: false
 

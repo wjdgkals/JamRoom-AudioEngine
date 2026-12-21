@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Stage 4.5.5d CP6: real-time multi-participant loopback (tools/p2multi) on
-# Linux and Windows with the same tool and the same criteria. Synthetic mono
+# Linux and Windows with the same tool and the same criteria.
+# Stage 4.5.5e CP7: after the normal series (judged first and on its own), a
+# fault series (scripted gap, held backlog and packet loss at the RX socket
+# boundary; concealment off and on) and a churn series (a participant leaves
+# and a new one takes its slot while the workers run). Synthetic mono
 # PCM, virtual devices, loopback UDP only; no audio device, no external
 # network, no executable uploaded (text logs only). Every run is kept and
 # counted: a failed run is not repeated or hidden.
@@ -29,6 +33,10 @@ on:
         description: One 4-participant long run after every short 4-participant run passed (0 = none)
         type: string
         default: "120"
+      faults:
+        description: Also run the scripted fault and churn series (Stage 4.5.5e)
+        type: boolean
+        default: true
   workflow_call:  # from linux.yml / windows.yml (input multi), usable from any branch
     inputs:
       os_list:
@@ -51,6 +59,10 @@ on:
         description: One 4-participant long run after every short 4-participant run passed (0 = none)
         type: string
         default: "120"
+      faults:
+        description: Also run the scripted fault and churn series (Stage 4.5.5e)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -121,6 +133,38 @@ jobs:
           echo "n=4 run=long seconds=$SECONDS_LONG rc=$rc $(grep '^summary' logs/n4_long.txt || true)" | tee -a runs.log
           if [ $rc -ne 0 ]; then grep -E '^(config|process|peer=|analysis|pair|verdict)' logs/n4_long.txt || true; fi
           exit $rc
+      - name: Fault and churn series (Stage 4.5.5e; after the normal series, judged apart)
+        if: ${{ !cancelled() && inputs.faults }}
+        run: |
+          bin=build/p2multi; [ "$RUNNER_OS" = "Windows" ] && bin=build/Release/p2multi.exe
+          fail=0
+          run() {  # name, participants, seconds, options...
+            local name="$1" n="$2" sec="$3"; shift 3
+            local out="logs/fault_$name.txt" rc=0
+            "$bin" --allow-loopback-and-recover "$n" "$sec" "$@" > "$out" 2>&1 || rc=$?
+            echo "fault=$name n=$n rc=$rc $(grep -E '^(faults|diag|summary)' "$out" | tr '\n' ' ' || true)" | tee -a faults.log
+            if [ $rc -ne 0 ]; then
+              fail=$((fail + 1))
+              grep -E '^(config|process|churn|peer=|analysis|pair|verdict)' "$out" || true
+            fi
+          }
+          run gap100_n4 4 24 fault=gap fault_ms=100
+          run gap100_conceal_n4 4 24 fault=gap fault_ms=100 conceal=1
+          run gap500_w2_n4 4 24 fault=gap fault_ms=500 fault_width=2
+          run gap3s_n4 4 24 fault=gap fault_ms=3000 fault_every=4
+          run backlog500_n4 4 24 fault=backlog fault_ms=500
+          run loss5_n4 4 24 fault=loss fault_ms=2000 loss=0.05
+          run loss5_conceal_n4 4 24 fault=loss fault_ms=2000 loss=0.05 conceal=1
+          # No 2-participant fault run: a listener's only sender in a gap is
+          # noReadySources, the global lock (released only by an explicit
+          # Recover; deterministic test engine_recovery_allout).
+          run gap100_n6 6 24 fault=gap fault_ms=100
+          run churn_n3 3 24 churn=1
+          run churn_n4_r1 4 24 churn=1
+          run churn_n4_r2 4 24 churn=1
+          run churn_n6 6 24 churn=1
+          echo "fault_failures=$fail" | tee -a faults.log
+          exit $fail
       - name: Keep text logs only (no executables)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
@@ -132,4 +176,5 @@ jobs:
             build.log
             runner.log
             runs.log
+            faults.log
             logs/*.txt
