@@ -178,6 +178,24 @@ public:
     struct Read {
         std::size_t present{}, missing{};
         bool ready{};  // some present frame came from a playing AOO sink
+        // Stage 4.5.5e: present = played (stream PCM) + held (written, not
+        // playable: resync or AOO not playing). concealed: gap frames that
+        // carry the hold-and-fade (not stream PCM). ramps: fade-ins started.
+        std::size_t played{}, held{}, concealed{}, ramps{};
+    };
+    // Stage 4.5.5e: device-side shaping of one participant's frames across
+    // callbacks (device thread only, pre-allocated in the slot).
+    struct Shape {
+        unsigned ramp{};     // fade-in frames when PCM plays after any unplayed frame (0: off)
+        unsigned conceal{};  // hold-and-fade frames over a gap (0: off; at most one block)
+    };
+    struct Tail {
+        U epoch{~U(0)};      // participant incarnation the tail belongs to
+        float last{};        // last played sample
+        bool has{};          // `last` is valid
+        bool gap{true};      // the previous frame was not played (stream start counts)
+        unsigned gapPos{};   // frames into the current gap
+        unsigned rampLeft{}; // fade-in frames still to apply
     };
 
     // Owner, callbacks and writer quiescent.
@@ -209,7 +227,12 @@ public:
     }
 
     // Reader (device callback): output frames [pos, pos+n) into out[0..n).
-    Read read(U pos, std::size_t n, float* out, U inc = 0) noexcept {
+    // With a tail (4.5.5e), played frames after unplayed ones fade in and,
+    // if concealment is on, a gap starts with the last played sample fading
+    // to zero over at most shape.conceal frames; nothing is repeated or
+    // extrapolated, and the rest of the gap is zero.
+    Read read(U pos, std::size_t n, float* out, U inc = 0) noexcept { return read(pos, n, out, inc, nullptr, Shape{0, 0}); }
+    Read read(U pos, std::size_t n, float* out, U inc, Tail* tail, Shape shape) noexcept {
         Read r{};
         std::size_t done = 0;
         while (done < n) {
@@ -219,14 +242,22 @@ public:
             const std::size_t take = std::min(n - done, block_ - off);
             auto& s = slot_[b % slots];
             U w = word(b, inc, ready);
+            bool play = false;
             if (s.word.compare_exchange_strong(w, word(b, inc, reading), std::memory_order_acq_rel)) {
-                std::memcpy(out + done, s.pcm.data() + off, take * sizeof(float));
-                r.ready |= s.playing;
+                play = s.playing;
+                if (play) std::memcpy(out + done, s.pcm.data() + off, take * sizeof(float));
+                else std::fill(out + done, out + done + take, 0.f);
                 s.word.store(word(b, inc, ready), std::memory_order_release);
                 r.present += take;
+                (play ? r.played : r.held) += take;
+                r.ready |= play;
             } else {
                 std::fill(out + done, out + done + take, 0.f);
                 r.missing += take;
+            }
+            if (tail) {
+                if (play) shapePlayed(*tail, out + done, take, shape, r);
+                else shapeGap(*tail, out + done, take, shape, r);
             }
             done += take;
         }
@@ -239,6 +270,24 @@ public:
     U consumed() const noexcept { return consumed_.load(std::memory_order_acquire); }
 
 private:
+    static void shapePlayed(Tail& t, float* x, std::size_t take, Shape shape, Read& r) noexcept {
+        if (t.gap) {
+            t.gap = false;
+            t.rampLeft = shape.ramp;
+            r.ramps += shape.ramp > 0;
+        }
+        for (std::size_t i = 0; i < take && t.rampLeft; ++i, --t.rampLeft)
+            x[i] *= float(shape.ramp - t.rampLeft + 1) / float(shape.ramp);
+        t.last = x[take - 1];
+        t.has = true;
+        t.gapPos = 0;
+    }
+    static void shapeGap(Tail& t, float* x, std::size_t take, Shape shape, Read& r) noexcept {
+        t.gap = true;
+        if (!shape.conceal || !t.has) return;
+        for (std::size_t i = 0; i < take && t.gapPos < shape.conceal; ++i, ++t.gapPos, ++r.concealed)
+            x[i] = t.last * (1.f - float(t.gapPos + 1) / float(shape.conceal));
+    }
     static U word(U b, U inc, U state) noexcept { return ((inc & 0xFFFF) << 48) | ((b & blockMask) << 2) | state; }
     struct Slot {
         std::atomic<U> word{};
@@ -364,6 +413,23 @@ struct P2Config {
     // Stage 4.5.5d: participant slots = Audio Core sources of the personal
     // mix (1..packetSources). 1 is the Stage 4.5.5c one-peer engine.
     unsigned peers{1};
+    // Stage 4.5.5e: per-participant stream recovery (docs/RECOVERY_455E.md).
+    // It changes only what one participant's slot contributes inside an
+    // output that is already open; the global locks and Recover are untouched.
+    struct Recovery {
+        // Playable RX ticks before a returning stream plays again. 0 (auto):
+        // the AOO sink buffer in blocks + 2 (10 ms, B 256: 4). A returning
+        // AOO stream (after an underrun or a queue reset) first produces its
+        // buffer of padding zeros and then a block that is part padding; at
+        // +1 one such block was played (CP6: played but not identified).
+        unsigned resyncBlocks{0};
+        unsigned starveBlocks{19}; // unplayable RX ticks before `gap` becomes `starved` (~100 ms)
+        unsigned staleArrivals{6}; // datagrams in one RX tick of a returning stream: a stale backlog
+        bool resetOnResume{true};  // reset the participant's AOO source queue when it returns
+        unsigned rampFrames{64};   // fade-in when a slot plays after unplayed frames (0: off)
+        bool conceal{false};       // hold-and-fade over a gap (research, default off)
+        unsigned concealFrames{256};  // at most one block
+    } recovery{};
 };
 
 // Lock-free counters: one writer each, read by the owner.
@@ -377,11 +443,12 @@ struct P2Stats {
     std::atomic<U> rxTicks{}, rxPlaying{}, rxLate{}, rxBusy{}, rxOverflow{}, rxWakeLateMaxUs{}, rxNoClock{};
     std::atomic<U> clockSteps{}, clockSkipped{};
     std::atomic<U> rxUnknown{}, rxTickMaxUs{}, rxTickSumUs{};  // 4.5.5d: drops from unknown senders, tick cost
+    std::atomic<U> rxWakeLateTicks{};  // 4.5.5e: RX ticks that ran more than half a period late
     void reset() {
         for (auto* a : {&callbacks, &notReady, &partial, &framesMissing, &framesPresent, &maxCallback, &captureFrames, &captureDropped,
                         &txBlocks, &txZero, &txLate, &txEnqueueFail, &txNoClock, &txUnknown, &rxTicks, &rxPlaying, &rxLate,
                         &rxBusy, &rxOverflow, &rxWakeLateMaxUs, &rxNoClock, &clockSteps, &clockSkipped, &rxUnknown,
-                        &rxTickMaxUs, &rxTickSumUs})
+                        &rxTickMaxUs, &rxTickSumUs, &rxWakeLateTicks})
             a->store(0);
         minCallback.store(~U(0));
     }
@@ -391,17 +458,52 @@ struct P2Stats {
 struct PeerStats {
     // device thread
     std::atomic<U> callbacks{}, notReady{}, framesPresent{}, framesMissing{};
+    // 4.5.5e device thread: present = played + held; concealed frames are
+    // gap frames (never counted as played); ramps = fade-ins started
+    std::atomic<U> framesPlayed{}, framesHeld{}, framesConcealed{}, ramps{};
     // RX worker
     std::atomic<U> ticks{}, playing{}, late{}, busy{}, overflow{}, aheadSum{}, aheadMin{~U(0)}, aheadMax{}, aheadN{};
+    // 4.5.5e RX worker. arrivals: datagrams handed to the slot's sink.
+    // aoo*: the sink's own events (lost/reordered/resent/gap blocks, source
+    // state stop/play). Stream state: entries into gap, starved, resync and
+    // back to playing; resets = AOO source queue resets (resume or stale
+    // backlog); heldBlocks = playable blocks not played during resync.
+    // Recovery = RX ticks from the first unplayable tick to playing again.
+    std::atomic<U> arrivals{}, aooRejected{}, aooLost{}, aooReordered{}, aooResent{}, aooGap{}, aooStop{}, aooPlay{};
+    std::atomic<U> gaps{}, starves{}, resyncs{}, resumes{}, resets{}, staleResets{}, heldBlocks{};
+    std::atomic<U> recoverTicksSum{}, recoverTicksMax{}, recoverN{}, outageTicksMax{};
+    std::atomic<U> faultDropped{}, faultHeld{}, faultReleased{}, faultDiscarded{};
     void reset() {
-        for (auto* a : {&callbacks, &notReady, &framesPresent, &framesMissing, &ticks, &playing, &late, &busy, &overflow,
-                        &aheadSum, &aheadMax, &aheadN})
+        for (auto* a : {&callbacks, &notReady, &framesPresent, &framesMissing, &framesPlayed, &framesHeld, &framesConcealed, &ramps,
+                        &ticks, &playing, &late, &busy, &overflow, &aheadSum, &aheadMax, &aheadN, &arrivals, &aooRejected,
+                        &aooLost, &aooReordered, &aooResent, &aooGap, &aooStop, &aooPlay, &gaps, &starves, &resyncs, &resumes,
+                        &resets, &staleResets, &heldBlocks, &recoverTicksSum, &recoverTicksMax, &recoverN, &outageTicksMax,
+                        &faultDropped, &faultHeld, &faultReleased, &faultDiscarded})
             a->store(0);
         aheadMin.store(~U(0));
     }
 };
 
 enum class PeerState : U { vacant = 0, active = 1, removing = 2 };
+
+// Stage 4.5.5e: one participant's stream, as the RX worker sees it
+// (docs/RECOVERY_455E.md). Bound to the participant's epoch: a state of an
+// earlier incarnation of the slot reads as absent.
+enum class StreamState : U { absent = 0, playing = 1, gap = 2, starved = 3, resync = 4, retired = 5 };
+inline const char* streamStateName(StreamState s) noexcept {
+    static const char* n[]{"absent", "playing", "gap", "starved", "resync", "retired"};
+    return U(s) < 6 ? n[U(s)] : "?";
+}
+
+// Stage 4.5.5e research fault injection at the RX socket boundary (tests and
+// p2multi only; unset in normal use). Called on the RX worker.
+struct RxFault {
+    void* data{};
+    // Per datagram from slot `slot`'s peer: 0 deliver, 1 drop, 2 hold.
+    int (*verdict)(void* data, unsigned slot, U nowUs){};
+    // Each RX step, per held datagram (in arrival order): deliver it now?
+    bool (*release)(void* data, unsigned slot, U nowUs){};
+};
 
 // Worker wait: until `us` on the engine clock. Injectable for virtual time.
 struct Sleeper {
@@ -433,6 +535,14 @@ public:
         cfg_.block = std::clamp<unsigned>(cfg_.block, 16, unsigned(maxFrames));
         cfg_.lead = std::max(1u, cfg_.lead);
         cfg_.peers = std::clamp<unsigned>(cfg_.peers, 1, unsigned(maxPeers));
+        cfg_.recovery.rampFrames = std::min(cfg_.recovery.rampFrames, cfg_.block);
+        cfg_.recovery.concealFrames = std::clamp(cfg_.recovery.concealFrames, 1u, cfg_.block);  // at most one block
+        shape_ = {cfg_.recovery.rampFrames, cfg_.recovery.conceal ? cfg_.recovery.concealFrames : 0u};
+        resyncNeed_ = cfg_.recovery.resyncBlocks;
+        if (!resyncNeed_) {  // auto: blocks in the AOO sink buffer (at 48 kHz) + 2
+            const unsigned frames = unsigned(std::max(0, cfg_.aooBufferMs)) * 48;
+            resyncNeed_ = (frames + cfg_.block - 1) / cfg_.block + 2;
+        }
         session_.setSources(cfg_.peers);
         for (auto& sl : *slots_) sl.queue.reset(cfg_.block);
         input_.setInputOpen(true);
@@ -502,6 +612,24 @@ public:
     U peerId(unsigned slot) const noexcept { return slot < maxPeers ? (*slots_)[slot].peerId : 0; }
     const PeerStats& peerStats(unsigned slot) const noexcept { return (*slots_)[slot % maxPeers].stats; }
     unsigned peerSlots() const noexcept { return cfg_.peers; }
+    // Stage 4.5.5e: the slot's stream state for its current participant
+    // (vacant: absent; removing: retired; a state the RX worker published for
+    // an earlier participant of the slot: absent).
+    StreamState peerStream(unsigned slot) const noexcept {
+        if (slot >= maxPeers) return StreamState::absent;
+        const auto& sl = (*slots_)[slot];
+        const U c = sl.ctl.load(std::memory_order_acquire);
+        if (PeerState(c & 3) == PeerState::removing) return StreamState::retired;
+        if (PeerState(c & 3) != PeerState::active) return StreamState::absent;
+        const U v = sl.stream.load(std::memory_order_acquire);
+        return (v >> 8) == (c >> 2) ? StreamState(v & 0xFF) : StreamState::absent;
+    }
+    // Research fault injection (owner, before start; docs/RECOVERY_455E.md).
+    // Allocates the hold buffer here, never on a worker.
+    void setRxFault(RxFault f) {
+        fault_ = f;
+        if (f.verdict && held_.empty()) held_.resize(heldCapacity);
+    }
     // The Audio Core source currently playing the slot's participant, once
     // the device has taken it over (renewed for a new participant); false
     // before that. Mix commands sent to an older handle are refused
@@ -624,6 +752,7 @@ public:
     const Port& txPort() const noexcept { return tx_; }
     const Port& rxPort() const noexcept { return rx_; }
     U generation() const noexcept { return generation_; }
+    unsigned resyncBlocks() const noexcept { return resyncNeed_; }  // 4.5.5e: the resync hold in use
     // Worker thread setup (before start), e.g. Windows MMCSS "Pro Audio".
     // Returns 1 if applied; counted in threadInitOk.
     void setThreadInit(int (*f)()) noexcept { threadInit_ = f; }
@@ -697,11 +826,17 @@ public:
     U rxStep() {
         if (!open_) return 1;  // closed: no AOO objects
         syncRx();
+        if (fault_.release) releaseHeld();
         rx_.drain([&](char* x, int l, const sockaddr_in& from) {
             for (unsigned i = 0; i < cfg_.peers; ++i) {
                 auto& sl = (*slots_)[i];
                 if (sl.rxOn && Port::same(sl.rxEp.to, from)) {
-                    aoo_sink_handle_message(sl.sink, x, l, &sl.rxEp, Port::reply);
+                    if (fault_.verdict) {
+                        const int v = fault_.verdict(fault_.data, i, clock_.now(nullptr));
+                        if (v == 1) { sl.stats.faultDropped.fetch_add(1, std::memory_order_relaxed); return; }
+                        if (v == 2) { hold(i, sl, x, l); return; }
+                    }
+                    deliver(sl, x, l);
                     return;
                 }
             }
@@ -723,6 +858,8 @@ public:
         const U wakeLate = U(double(now) - due);
         if (wakeLate > stats_.rxWakeLateMaxUs.load(std::memory_order_relaxed))
             stats_.rxWakeLateMaxUs.store(wakeLate, std::memory_order_relaxed);
+        stats_.rxWakeLateTicks.fetch_add(wakeLate * 2 > periodUs(), std::memory_order_relaxed);
+        if (trace_) trace_->log[trace::decoded].add(trace::nowNs(), rxK_, wakeLate);  // 4.5.5e diagnostics: RX tick
         // One tag per tick, shared by every slot's sink (one device time axis).
         const double tagUs = rxAxis_.tag(due, double(cfg_.block), tagRate(rxClock_));
         const U tag = oscAt(U(std::llround(tagUs * 1000.0)));
@@ -732,7 +869,10 @@ public:
             if (!sl.rxOn) continue;
             float pcm[maxFrames];
             float* out[]{pcm};
-            const bool playing = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
+            const bool playable = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
+            aoo_sink_handle_events(sl.sink, &P2Engine::sinkEvents, &sl);
+            // 4.5.5e: the stream state decides whether this block plays.
+            const bool playing = advance(sl, playable);
             if (!playing) std::fill(pcm, pcm + cfg_.block, 0.f);
             anyPlaying |= playing;
             sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
@@ -753,7 +893,6 @@ public:
             case FrameQueue::Write::overflow: stats_.rxOverflow.fetch_add(1, std::memory_order_relaxed); sl.stats.overflow.fetch_add(1, std::memory_order_relaxed); break;
             }
             aoo_sink_send(sl.sink);
-            aoo_sink_handle_events(sl.sink, [](void*, const aoo_event**, int32_t) -> int32_t { return 1; }, nullptr);
         }
         stats_.rxPlaying.fetch_add(anyPlaying, std::memory_order_relaxed);
         ++rxK_;
@@ -792,7 +931,28 @@ private:
         Port::Endpoint rxEp{};
         U rxSeen{};
         bool rxOn{};
+        // 4.5.5e RX worker: stream state machine of the current participant
+        StreamState st{StreamState::absent};
+        U arrived{};       // datagrams since the last tick
+        U downSince{};     // first unplayable tick of the current outage
+        bool down{};       // an outage of a stream that has played is open
+        bool resetDone{};  // the source queue was reset in this outage (at most once: a reset
+                           // itself makes the next tick unplayable)
+        unsigned okRun{};  // consecutive playable ticks in resync
+        int32_t srcId{-1}; // AOO source id (from the sink's add event)
+        // published: epoch << 8 | StreamState (RX writes, anyone reads)
+        std::atomic<U> stream{0};
+        // 4.5.5e device thread: fade-in / concealment across callbacks
+        FrameQueue::Tail tail{};
     };
+    struct Held {
+        unsigned slot{};
+        U epoch{}, seq{};
+        int n{};
+        bool used{};
+        std::array<char, 2048> bytes{};
+    };
+    static constexpr std::size_t heldCapacity = 1024;
 
     // Tag rate: the fitted device rate, or the nominal one (comparison mode).
     double tagRate(const StreamClock& c) const noexcept { return cfg_.nominalTags ? rate_ : c.rate(); }
@@ -828,9 +988,183 @@ private:
             sl.rxOn = PeerState(c & 3) == PeerState::active && sl.sink;
             sl.rxEp = {&rx_, sl.peerTx};
             sl.rxSeen = e;
+            // 4.5.5e: a new participant (or a new sink after open) starts absent.
+            sl.arrived = 0;
+            sl.down = false;
+            sl.resetDone = false;
+            sl.okRun = 0;
+            sl.srcId = -1;
+            publish(sl, PeerState(c & 3) == PeerState::removing ? StreamState::retired : StreamState::absent);
             sl.rxAck.store(e, std::memory_order_release);
         }
     }
+    // ---- 4.5.5e RX worker: stream state
+    void publish(Slot& sl, StreamState st) noexcept {
+        sl.st = st;
+        sl.stream.store((sl.rxSeen << 8) | U(st), std::memory_order_release);
+    }
+    void deliver(Slot& sl, const char* x, int l) {
+        if (!aoo_sink_handle_message(sl.sink, x, l, &sl.rxEp, Port::reply))
+            sl.stats.aooRejected.fetch_add(1, std::memory_order_relaxed);
+        ++sl.arrived;
+        sl.stats.arrivals.fetch_add(1, std::memory_order_relaxed);
+    }
+    void hold(unsigned i, Slot& sl, const char* x, int l) noexcept {
+        for (auto& h : held_) {
+            if (h.used) continue;
+            if (std::size_t(l) > h.bytes.size()) break;
+            h.slot = i;
+            h.epoch = sl.rxSeen;
+            h.n = l;
+            std::memcpy(h.bytes.data(), x, std::size_t(l));
+            h.used = true;
+            h.seq = ++heldSeq_;
+            ++heldUsed_;
+            sl.stats.faultHeld.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        sl.stats.faultDropped.fetch_add(1, std::memory_order_relaxed);  // hold buffer full: lost
+    }
+    // Held datagrams in arrival order; a datagram of an earlier participant
+    // of the slot is discarded, never handed to the new one.
+    void releaseHeld() {
+        while (heldUsed_) {
+            Held* first = nullptr;
+            for (auto& h : held_)
+                if (h.used && (!first || h.seq < first->seq)) first = &h;
+            if (!first) return;
+            const unsigned i = first->slot;
+            auto& sl = (*slots_)[i];
+            const U now = clock_.now(nullptr);
+            if (!sl.rxOn || first->epoch != sl.rxSeen) {
+                first->used = false;
+                --heldUsed_;
+                sl.stats.faultDiscarded.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (!fault_.release(fault_.data, i, now)) return;  // in order: later ones wait too
+            first->used = false;
+            --heldUsed_;
+            sl.stats.faultReleased.fetch_add(1, std::memory_order_relaxed);
+            deliver(sl, first->bytes.data(), first->n);
+        }
+    }
+    static int32_t sinkEvents(void* user, const aoo_event** ev, int32_t n) {
+        auto& sl = *static_cast<Slot*>(user);
+        auto& st = sl.stats;
+        for (int32_t i = 0; i < n; ++i) {
+            const auto* e = reinterpret_cast<const aoo_sink_event*>(ev[i]);
+            switch (ev[i]->type) {
+            case AOO_SOURCE_ADD_EVENT: sl.srcId = e->id; break;
+            case AOO_SOURCE_STATE_EVENT:
+                (reinterpret_cast<const aoo_source_state_event*>(ev[i])->state == AOO_SOURCE_STATE_PLAY ? st.aooPlay : st.aooStop)
+                    .fetch_add(1, std::memory_order_relaxed);
+                break;
+            case AOO_BLOCK_LOST_EVENT: st.aooLost.fetch_add(U(reinterpret_cast<const aoo_block_lost_event*>(ev[i])->count), std::memory_order_relaxed); break;
+            case AOO_BLOCK_REORDERED_EVENT: st.aooReordered.fetch_add(U(reinterpret_cast<const aoo_block_reordered_event*>(ev[i])->count), std::memory_order_relaxed); break;
+            case AOO_BLOCK_RESENT_EVENT: st.aooResent.fetch_add(U(reinterpret_cast<const aoo_block_resent_event*>(ev[i])->count), std::memory_order_relaxed); break;
+            case AOO_BLOCK_GAP_EVENT: st.aooGap.fetch_add(U(reinterpret_cast<const aoo_block_gap_event*>(ev[i])->count), std::memory_order_relaxed); break;
+            default: break;
+            }
+        }
+        return 1;
+    }
+    // Clears the participant's AOO source queue (stale backlog, or a stream
+    // that returns): the next blocks start at the sink's nominal buffer.
+    // Only this participant's source; the sink's time filter is kept.
+    void resetSource(Slot& sl) noexcept {
+        if (sl.srcId < 0) return;
+        if (aoo_sink_set_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_reset, nullptr, 0))
+            sl.stats.resets.fetch_add(1, std::memory_order_relaxed);
+    }
+    // One RX tick of one participant: playable = the AOO sink produced PCM.
+    // Returns whether the block plays (only in `playing`).
+    //   absent  --playable-->  resync
+    //   playing --unplayable--> gap --(starveBlocks unplayable)--> starved
+    //   gap/starved --playable--> resync (source queue reset if configured)
+    //   resync --resyncBlocks playable, no stale backlog--> playing
+    //   resync --unplayable--> gap/starved (absent if it never played)
+    // Silence the sender sends is playable PCM: it stays `playing`.
+    bool advance(Slot& sl, bool playable) noexcept {
+        const auto& R = cfg_.recovery;
+        const unsigned need = resyncNeed_;
+        const U arrived = sl.arrived;
+        sl.arrived = 0;
+        auto& st = sl.stats;
+        auto outageEnd = [&] {
+            const U ticks = rxK_ - sl.downSince;
+            if (ticks > st.outageTicksMax.load(std::memory_order_relaxed)) st.outageTicksMax.store(ticks, std::memory_order_relaxed);
+        };
+        auto promote = [&] {
+            if (sl.down) {
+                const U ticks = rxK_ + 1 - sl.downSince;
+                st.recoverTicksSum.fetch_add(ticks, std::memory_order_relaxed);
+                st.recoverN.fetch_add(1, std::memory_order_relaxed);
+                if (ticks > st.recoverTicksMax.load(std::memory_order_relaxed)) st.recoverTicksMax.store(ticks, std::memory_order_relaxed);
+                st.resumes.fetch_add(1, std::memory_order_relaxed);
+            }
+            sl.down = false;
+            sl.resetDone = false;
+            publish(sl, StreamState::playing);
+        };
+        auto enterResync = [&](bool resume) {
+            st.resyncs.fetch_add(1, std::memory_order_relaxed);
+            sl.okRun = 1;
+            if (resume && R.resetOnResume && !sl.resetDone) {
+                sl.resetDone = true;
+                resetSource(sl);
+                sl.okRun = 0;  // the queue was just cleared: this block was the old queue's
+            } else if (arrived > R.staleArrivals) {
+                resetSource(sl);
+                st.staleResets.fetch_add(1, std::memory_order_relaxed);
+                sl.okRun = 0;
+            }
+            publish(sl, StreamState::resync);
+            if (sl.okRun >= need) promote();
+        };
+        switch (sl.st) {
+        case StreamState::absent:
+            if (playable) enterResync(false);
+            break;
+        case StreamState::playing:
+            if (!playable) {
+                sl.down = true;
+                sl.resetDone = false;
+                sl.downSince = rxK_;
+                st.gaps.fetch_add(1, std::memory_order_relaxed);
+                publish(sl, StreamState::gap);
+            }
+            break;
+        case StreamState::gap:
+        case StreamState::starved:
+            if (playable) {
+                outageEnd();
+                enterResync(true);
+            } else if (sl.st == StreamState::gap && rxK_ + 1 - sl.downSince >= R.starveBlocks) {
+                st.starves.fetch_add(1, std::memory_order_relaxed);
+                publish(sl, StreamState::starved);
+            }
+            break;
+        case StreamState::resync:
+            if (!playable) {
+                sl.okRun = 0;
+                if (!sl.down) { publish(sl, StreamState::absent); break; }
+                publish(sl, rxK_ + 1 - sl.downSince >= R.starveBlocks ? StreamState::starved : StreamState::gap);
+            } else if (arrived > R.staleArrivals) {  // a backlog delivered faster than real time: drop it
+                resetSource(sl);
+                st.staleResets.fetch_add(1, std::memory_order_relaxed);
+                sl.okRun = 0;
+            } else if (++sl.okRun >= need) {
+                promote();
+            }
+            break;
+        default: break;
+        }
+        const bool plays = sl.st == StreamState::playing;
+        if (playable && !plays) st.heldBlocks.fetch_add(1, std::memory_order_relaxed);
+        return plays;
+    }
+
     void resetWorkers() {
         generation_ = timeline_.read(lastPoint_) ? lastPoint_.generation : generation_ + 1;
         txClock_ = StreamClock{};
@@ -927,6 +1261,8 @@ private:
         if (cfg_.input != InputSource::device) synth(n);
         const U pos = packet.stamp.firstFrame;
         bool anyReady = false;
+        bool concealOnly[maxPeers]{};
+        U mask = 0;  // bit i: slot i played the whole callback; 8+i: some frame unplayed; 16+i: concealed
         U present = 0, missing = 0;
         bool partial = false;
         for (unsigned i = 0; i < cfg_.peers; ++i) {
@@ -941,16 +1277,24 @@ private:
                 continue;
             }
             const U who = sl.who.load(std::memory_order_relaxed);
-            const auto r = sl.queue.read(pos, n, plane, c >> 2);
+            if (sl.tail.epoch != (c >> 2)) {  // 4.5.5e: a new participant starts with a fresh tail
+                sl.tail = FrameQueue::Tail{};
+                sl.tail.epoch = c >> 2;
+            }
+            const auto r = sl.queue.read(pos, n, plane, c >> 2, &sl.tail, shape_);
             // The slot changed while it was read (removed and reused within
             // one callback): play nothing from it this callback.
             if (sl.ctl.load(std::memory_order_acquire) != c) {
                 std::fill(plane, plane + n, 0.f);
                 continue;
             }
-            packet.ready[i] = r.present > 0 && r.ready;
+            packet.ready[i] = r.played > 0;  // stream PCM only (held, missing and concealed frames are not)
             packet.who[i] = who;  // a new participant gets a fresh core source (VirtualDevice::renew)
             anyReady |= packet.ready[i];
+            concealOnly[i] = !packet.ready[i] && r.concealed > 0;
+            if (packet.ready[i]) mask |= (r.played == n ? 1u : 0u) << i;
+            if (r.played < n) mask |= 1u << (8 + i);
+            if (r.concealed) mask |= 1u << (16 + i);
             present += r.present;
             missing += r.missing;
             partial |= r.present && r.missing;
@@ -958,7 +1302,17 @@ private:
             sl.stats.notReady.fetch_add(!packet.ready[i], std::memory_order_relaxed);
             sl.stats.framesPresent.fetch_add(r.present, std::memory_order_relaxed);
             sl.stats.framesMissing.fetch_add(r.missing, std::memory_order_relaxed);
+            sl.stats.framesPlayed.fetch_add(r.played, std::memory_order_relaxed);
+            sl.stats.framesHeld.fetch_add(r.held, std::memory_order_relaxed);
+            sl.stats.framesConcealed.fetch_add(r.concealed, std::memory_order_relaxed);
+            sl.stats.ramps.fetch_add(r.ramps, std::memory_order_relaxed);
         }
+        // 4.5.5e: concealed frames enter the mix only beside genuine stream
+        // PCM of another participant. With none, the output-wide lock
+        // (noReadySources) happens exactly as without concealment.
+        if (anyReady)
+            for (unsigned i = 0; i < cfg_.peers; ++i) packet.ready[i] = packet.ready[i] || concealOnly[i];
+        if (trace_) trace_->log[trace::pushed].add(trace::nowNs(), pos, mask);  // 4.5.5e diagnostics: per-slot play mask
         stats_.notReady.fetch_add(!anyReady, std::memory_order_relaxed);
         stats_.partial.fetch_add(partial, std::memory_order_relaxed);
         stats_.callbacks.fetch_add(1, std::memory_order_relaxed);
@@ -985,7 +1339,10 @@ private:
     }
     static void resetThunk(void* p) noexcept { static_cast<P2Engine*>(p)->resetDevice(); }
     void resetDevice() noexcept {  // DeviceSession::open, callbacks quiescent
-        for (auto& sl : *slots_) sl.queue.reset(cfg_.block);
+        for (auto& sl : *slots_) {
+            sl.queue.reset(cfg_.block);
+            sl.tail = FrameQueue::Tail{};
+        }
         input_.reset();
         captured_.store(0, std::memory_order_release);
         lastCallback_.store(cfg_.block, std::memory_order_relaxed);
@@ -1024,6 +1381,13 @@ private:
     TagAxis txAxis_, rxAxis_;
     U txSent_{}, rxK_{};
     bool rxStarted_{};
+    FrameQueue::Shape shape_{};
+    unsigned resyncNeed_{1};
+    // 4.5.5e research fault injection (RX worker after start)
+    RxFault fault_{};
+    std::vector<Held> held_;
+    U heldSeq_{};
+    std::size_t heldUsed_{};
 };
 
 }  // namespace jamroom::audio::p2

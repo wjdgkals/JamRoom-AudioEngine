@@ -122,7 +122,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         add_test(NAME timeline_${s} COMMAND device_timeline ${s})
     endforeach()
 
-    # P2 engine: deterministic virtual-time suite (37 checks, real AOO over loopback UDP).
+    # P2 engine: deterministic virtual-time suite (real AOO over loopback UDP).
     add_executable(vdev tests/engine/vdev.cpp)
     target_link_libraries(vdev PRIVATE jae_engine)
     target_compile_options(vdev PRIVATE ${jae_warnings})
@@ -142,6 +142,12 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     foreach(s n2 n3 n4 n6 n8 mix leave burst allgone reuse stop restart variable ceiling)
         add_test(NAME engine_multi_${s} COMMAND mdev ${s})
         set_tests_properties(engine_multi_${s} PROPERTIES TIMEOUT 900 LABELS engine)
+    endforeach()
+    # Stage 4.5.5e: per-participant faults, resync and concealment (docs/RECOVERY_455E.md).
+    foreach(s gap1 gap2 gap5 gap10 gap50ms gap100ms gap500ms gap3s conceal1 conceal10 conceal500ms conceal-shape loss5
+              backlog multi lastone variable-gap allout silence silence-all reuse-gap stop-resync restart-gap)
+        add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
+        set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT 900 LABELS engine)
     endforeach()
 endif()
 

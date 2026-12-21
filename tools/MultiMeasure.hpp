@@ -43,6 +43,7 @@ struct Source {
     double gM{}, gL{}, gR{};  // mean fitted gain over identified blocks
     double gMaxAbs{};         // largest |fitted gain| over all blocks
     long lagMin{-1}, lagMax{-1};
+    long lagEnd{-1};          // lag tracked at the end of the window (4.5.5e: before/after an outage)
 };
 struct Result {
     std::vector<Source> src;
@@ -74,6 +75,42 @@ struct Options {
     long maxLag{9600};
     bool reacquire{true};  // search again after 8 failed blocks in a row
     std::function<void(std::size_t, U, long)> onBlock;  // (q, f0, lag) per identified block
+    std::function<void(std::size_t, U, long)> onFail;   // (q, f0, lag) per failed block (4.5.5e)
+};
+
+// Stage 4.5.5e: which output frames the engine played from a participant's
+// stream (P2Engine per-callback diagnostics: trace::pushed, a = output frame,
+// b = bit i: slot i played the whole callback). Tells a failed block the
+// engine did not play (supply) from one it played but the analysis did not
+// identify (measurement or timing).
+struct PlayLog {
+    std::vector<U> pos, mask;  // per device callback, in output order
+    long long offset{};        // analysed frame = callback frame + offset
+    // 1: every frame of [from, to) was in a callback where `slot` played whole;
+    // 0: some was not; -1: not covered by the log.
+    int played(U from, U to, unsigned slot) const {
+        if (pos.empty()) return -1;
+        const long long f0 = (long long)from - offset, f1 = (long long)to - offset;
+        if (f0 < (long long)pos.front()) return -1;
+        auto it = std::upper_bound(pos.begin(), pos.end(), U(f0));
+        std::size_t i = std::size_t(it - pos.begin()) - 1;
+        for (; i < pos.size() && (long long)pos[i] < f1; ++i) {
+            if (i + 1 == pos.size()) return -1;  // last callback: its length is unknown
+            if (!((mask[i] >> slot) & 1)) return 0;
+        }
+        return 1;
+    }
+    // Any callback overlapping [from, to) with mask bit `bit` set (e.g. 16 +
+    // slot: that slot carried concealment); -1 not covered.
+    int any(U from, U to, unsigned bit) const {
+        if (pos.empty()) return -1;
+        const long long f0 = (long long)from - offset, f1 = (long long)to - offset;
+        if (f0 < (long long)pos.front()) return -1;
+        auto it = std::upper_bound(pos.begin(), pos.end(), U(f0));
+        for (std::size_t i = std::size_t(it - pos.begin()) - 1; i < pos.size() && (long long)pos[i] < f1; ++i)
+            if ((mask[i] >> bit) & 1) return 1;
+        return 0;
+    }
 };
 
 inline Result analyse(const float* mono, const float* left, const float* right, U count, const std::vector<Ref>& refs, U from, U to,
@@ -205,6 +242,7 @@ inline Result analyse(const float* mono, const float* left, const float* right, 
                 P.lagMax = std::max(P.lagMax, lag[q]);
             } else {
                 ++P.failed;
+                if (o.onFail) o.onFail(q, f0, lag[q]);
                 if (o.reacquire && ++miss[q] >= 8 && f0 + 256 + 8192 <= to) {
                     const long again = search(q, f0 + 256);
                     if (again >= 0 && again != lag[q]) { lag[q] = again; ++P.reacquired; }
@@ -230,6 +268,7 @@ inline Result analyse(const float* mono, const float* left, const float* right, 
             }
         }
     }
+    for (std::size_t q = 0; q < k; ++q) a.src[q].lagEnd = lag[q];
     for (std::size_t q = 0; q < k; ++q)
         if (idn[q]) { a.src[q].gM /= double(idn[q]); a.src[q].gL /= double(idn[q]); a.src[q].gR /= double(idn[q]); }
     return a;

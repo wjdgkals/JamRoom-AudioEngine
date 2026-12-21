@@ -121,6 +121,8 @@ struct Side {
     unsigned lead{2};
     bool nominalTags{false};
     int aooMs{10};
+    unsigned resync{2};  // 4.5.5e P2Config::recovery.resyncBlocks (1: play from the first playable tick, as 4.5.5d)
+    bool resetOnResume{true};  // 4.5.5e P2Config::recovery.resetOnResume (false: as 4.5.5d)
 };
 struct Script {
     std::string name;
@@ -238,6 +240,8 @@ static Run simulate(const Script& sc, bool verbose) {
     P2Config ca{}, cb{};
     ca.input = sc.a.input; ca.seed = 1001; ca.amp = sc.a.amp; ca.lead = sc.a.lead; ca.nominalTags = sc.a.nominalTags; ca.aooBufferMs = sc.a.aooMs;
     cb.input = sc.b.input; cb.seed = 2002; cb.amp = sc.b.amp; cb.lead = sc.b.lead; cb.nominalTags = sc.b.nominalTags; cb.aooBufferMs = sc.b.aooMs;
+    ca.recovery.resyncBlocks = sc.a.resync; cb.recovery.resyncBlocks = sc.b.resync;
+    ca.recovery.resetOnResume = sc.a.resetOnResume; cb.recovery.resetOnResume = sc.b.resetOnResume;
     P2Engine a(da, ca, {nullptr, vclock}, {nullptr, vsleep});
     P2Engine b(db, cb, {nullptr, vclock}, {nullptr, vsleep});
     Run o{};
@@ -371,12 +375,34 @@ int main(int argc, char** argv) {
         s.a.sizes = {192, 320, 256, 128, 384};  // mean 256, max 384 (8 ms)
         s.b.sizes = {240, 272, 64, 448};        // mean 256, max 448 (9.3 ms burst after 1.3 ms)
         s.a.lead = s.b.lead = 3;                // lead*B - B/4 must exceed the largest callback
+        // The 4.5.5d checks below, with the 4.5.5d rule that a stream plays
+        // from its first playable tick (A's one Recover finds a momentarily
+        // ready B stream). The 4.5.5e default is checked in `variable-resync`.
+        s.a.resync = s.b.resync = 1;
+        s.a.resetOnResume = s.b.resetOnResume = false;
         auto o = simulate(s, true);
         expect(clean(o.ab), "variable: A->B clean (sender callbacks up to 8 ms, AOO sink buffer 10 ms)");
         expect(o.stepsA == 0 && o.stepsB == 0, "variable: no device-clock axis step from size variation");
         expect(o.missA <= 1024 && o.missB <= 1024, "variable: no missing queue frames after start (<= 1 + lead blocks)");
         expect(!clean(o.ba) && o.rxPlayingA < o.rxTicksA && o.stateA == DeviceState::open && o.handedA < 100,
                "variable: B->A with 9.3 ms sender bursts underruns the 10 ms AOO sink -> no ready source -> output locked, not reopened (documented supply shortage)");
+    };
+    // 4.5.5e default (resync after 2 playable ticks): the bursty B stream
+    // flaps between playable and unplayable and plays at A only in short
+    // resynced runs. It was not ready when A's one Recover was applied, so
+    // the Recover is refused (streamNotReady), A's output never opens and A
+    // does not send. A supply shortage, locked, not reopened (deterministic).
+    tests["variable-resync"] = [] {
+        Script s = mk("variable-resync2");
+        s.a.sizes = {192, 320, 256, 128, 384};
+        s.b.sizes = {240, 272, 64, 448};
+        s.a.lead = s.b.lead = 3;
+        auto o = simulate(s, true);
+        std::printf("INFO variable-resync: A plays B in %llu of %llu RX ticks, A handed %llu blocks, A recovered %d\n",
+                    (unsigned long long)o.rxPlayingA, (unsigned long long)o.rxTicksA, (unsigned long long)o.handedA, int(o.recoveredA));
+        expect(!clean(o.ba) && o.rxPlayingA < o.rxTicksA / 2 && !o.recoveredA && o.handedA == 0 && o.stateA == DeviceState::open &&
+                   o.overCeiling == 0,
+               "variable-resync: the flapping stream plays only in short resynced runs; A stays locked (Recover refused, nothing handed)");
     };
     tests["variable20"] = [] {
         Script s = mk("variable-aoo20");
