@@ -27,6 +27,15 @@
 //     win_s=60 (latency medians per window of so many seconds: growth)
 //     growth_limit_ms=0 (> 0: a pair whose window median rose more than
 //              this above an earlier window fails the run)
+//     4.5.5f.2 (research):
+//     signed_lag=0|1  1: search the frame-index lag over -9600..9600 frames
+//              (Ref::offset -9600), not 1..19200. A virtual device that
+//              re-anchors after a stall does not count the stalled frames,
+//              so the listener's frame-index lag can turn negative.
+//     xval=0|1  also run the 4.5.5f analyser and both lag ranges of the
+//              current analyser on the same output: one xval line per pair
+//     vdev_stall=P:S:MS  participant P's device thread stalls MS once at
+//              callback S*187.5 (a re-anchor when MS > 20)
 //
 // Participant i sends the identification signal (seed 1001 + 1000 i) and
 // receives every other participant in its own slot (peers = N - 1), mixed at
@@ -62,6 +71,7 @@
 #include "P2Engine.hpp"
 #include "Measure.hpp"
 #include "MultiMeasure.hpp"
+#include "legacy/MultiMeasure455f.hpp"
 #include "device/SimDevice.hpp"
 
 #include <algorithm>
@@ -218,6 +228,9 @@ int main(int argc, char** argv) {
     bool mmcss = true, churn = false;
     U spinUs = 1500;
     double winS = 60, growthLimit = 0;
+    bool signedLag = false, xval = false;
+    int stallPeer = -1;
+    double stallAt = 0, stallMs = 0;
     std::string fault = "none";
     double faultMs = 100, faultEvery = 2, loss = 0.05;
     int faultWidth = 1;
@@ -236,6 +249,11 @@ int main(int argc, char** argv) {
         else if (k == "vdev_spin_us") spinUs = U(std::atoll(v.c_str()));
         else if (k == "win_s") winS = std::atof(v.c_str());
         else if (k == "growth_limit_ms") growthLimit = std::atof(v.c_str());
+        else if (k == "signed_lag") signedLag = v == "1";
+        else if (k == "xval") xval = v == "1";
+        else if (k == "vdev_stall") {
+            if (std::sscanf(v.c_str(), "%d:%lf:%lf", &stallPeer, &stallAt, &stallMs) != 3) { std::fprintf(stderr, "vdev_stall=P:S:MS\n"); return 2; }
+        }
         else if (k == "fault") fault = v;
         else if (k == "fault_ms") faultMs = std::atof(v.c_str());
         else if (k == "fault_every") faultEvery = std::atof(v.c_str());
@@ -267,6 +285,7 @@ int main(int argc, char** argv) {
         s.dev = std::make_unique<eng::SimDevice>(std::vector<unsigned>{256});
         s.dev->setInput(3, 0, amp, s.seed);
         s.dev->setSpinUs(spinUs);
+        if (i == stallPeer && stallMs > 0) s.dev->setStall(U(stallAt * 187.5), U(stallMs * 1000));
         s.tr.reserve(seconds + 1, 64);
         s.dev->setTrace(&s.tr);
         P2Config c = cfg;
@@ -428,11 +447,11 @@ int main(int argc, char** argv) {
     const P2Engine& e0 = *S[0].eng;
     std::printf("config participants=%d seconds=%.0f lead=%u block=%u aoo_ms=%d wake=%s amp=%g peers_per_engine=%d mmcss=%d "
                 "mmcss_threads=%u/%d fault=%s fault_ms=%g fault_every=%g fault_width=%d loss=%g faults=%zu churn=%d conceal=%d "
-                "resync_blocks=%u reset_on_resume=%d ramp_frames=%u occ=%d occ_max_ppm=%g vdev_spin_us=%llu win_s=%g growth_limit_ms=%g\n",
+                "resync_blocks=%u reset_on_resume=%d ramp_frames=%u occ=%d occ_max_ppm=%g vdev_spin_us=%llu win_s=%g growth_limit_ms=%g signed_lag=%d xval=%d vdev_stall=%d:%g:%g\n",
                 n, seconds, cfg.lead, cfg.block, cfg.aooBufferMs, cfg.wake == Wake::hybrid ? "hybrid" : "sleep", double(amp), n - 1,
                 mmcssAsked, mmcssThreads, 2 * engines, fault.c_str(), faultMs, faultEvery, faultWidth, faultMode == 3 ? loss : 0.0,
                 faults.size(), int(churn), int(cfg.recovery.conceal), e0.resyncBlocks(), int(cfg.recovery.resetOnResume),
-                e0.config().recovery.rampFrames, cfg.occupancy.mode, cfg.occupancy.maxPpm, (ull)spinUs, winS, growthLimit);
+                e0.config().recovery.rampFrames, cfg.occupancy.mode, cfg.occupancy.maxPpm, (ull)spinUs, winS, growthLimit, int(signedLag), int(xval), stallPeer, stallAt, stallMs);
     std::printf("process wall_s=%.3f cpu_pct=%.2f peak_rss_kb=%ld (whole process: %d virtual devices, traces included)\n", wall,
                 cpuPct, peakKb, engines);
     bool churnOk = true;
@@ -468,8 +487,9 @@ int main(int argc, char** argv) {
                       bool& peerOk, bool& peerStrict, bool countsStrict) {
         auto& s = S[std::size_t(i)];
         std::vector<mm::Ref> refs;
-        for (int j : who) refs.push_back({ref[std::size_t(j)].data(), U(ref[std::size_t(j)].size()), 0});
-        for (int j : controls) refs.push_back({ref[std::size_t(j)].data(), U(ref[std::size_t(j)].size()), 0, 375});  // controls: every 2 s
+        const long long off = signedLag ? -9600 : 0;  // 4.5.5f.2: frame-index lag = searched lag + off
+        for (int j : who) refs.push_back({ref[std::size_t(j)].data(), U(ref[std::size_t(j)].size()), off});
+        for (int j : controls) refs.push_back({ref[std::size_t(j)].data(), U(ref[std::size_t(j)].size()), off, 375});  // controls: every 2 s
         std::vector<std::vector<double>> lat(who.size());
         std::vector<std::vector<std::pair<U, double>>> latAt(who.size());  // 4.5.5f: (output frame, latency) for windows
         std::vector<std::vector<std::pair<U, char>>> blocks(refs.size());
@@ -480,8 +500,9 @@ int main(int argc, char** argv) {
             if (q >= who.size()) return;
             double tOut = 0, tIn = 0;
             const auto& ring = S[std::size_t(who[q])].tr.log[trace::ring];
-            if (f0 >= U(lag) && measure::frameTime(s.tr.log[trace::handoff], f0, 48000, tOut, false) &&
-                measure::frameTime(ring, f0 - U(lag), 48000, tIn, true))
+            const long long inF = (long long)f0 - lag - off;
+            if (inF >= 0 && measure::frameTime(s.tr.log[trace::handoff], f0, 48000, tOut, false) &&
+                measure::frameTime(ring, U(inF), 48000, tIn, true))
             {
                 lat[q].push_back((tOut - tIn) / 1e6);
                 latAt[q].push_back({f0, (tOut - tIn) / 1e6});
@@ -490,6 +511,43 @@ int main(int argc, char** argv) {
         o.onFail = [&](std::size_t q, U f0, long) { blocks[q].push_back({f0, 0}); };
         const float* out = s.tr.output.data();
         const auto a = mm::analyse(out, out, out, s.tr.output.count(), refs, from, to, o);
+        // 4.5.5f.2 CP3: the output PCM itself over the judged range (not the
+        // queue's play mask): all-zero 256-frame blocks and the longest run.
+        {
+            U blocksN = 0, silent = 0, run = 0, longest = 0;
+            for (U f0 = from; f0 + 256 <= std::min<U>(to, s.tr.output.count()); f0 += 256, ++blocksN) {
+                const bool z = std::all_of(out + f0, out + f0 + 256, [](float v) { return v == 0.f; });
+                silent += z;
+                run = z ? run + 1 : 0;
+                longest = std::max(longest, run);
+            }
+            std::printf("outpcm%s listener=%s blocks=%llu silent_blocks=%llu longest_silent_run=%llu\n", label, s.name.c_str(),
+                        (ull)blocksN, (ull)silent, (ull)longest);
+        }
+        // 4.5.5f.2 CP2: the same output through the 4.5.5f analyser and both
+        // lag ranges of the current one (identification only, no latency).
+        if (xval) {
+            auto refsAt = [&](long long o2) { auto r = refs; for (auto& x : r) x.offset = o2; return r; };
+            namespace m0 = jamroom::audio::p2::multimeasure455f;
+            std::vector<m0::Ref> legacyRefs;
+            for (const auto& r : refsAt(0)) legacyRefs.push_back({r.x, r.n, r.offset, r.reacquireAfter});
+            m0::Options lo;
+            lo.maxLag = 19200;
+            const auto la = m0::analyse(out, out, out, s.tr.output.count(), legacyRefs, from, to, lo);
+            mm::Options no;
+            no.maxLag = 19200;
+            const auto na = off == 0 ? a : mm::analyse(out, out, out, s.tr.output.count(), refsAt(0), from, to, no);
+            const auto sa = off != 0 ? a : mm::analyse(out, out, out, s.tr.output.count(), refsAt(-9600), from, to, no);
+            for (std::size_t q = 0; q < who.size(); ++q) {
+                auto id = [&](const auto& r) { return (ull)(r.src[q].checked - r.src[q].failed); };
+                std::printf("xval%s %s->%s legacy=%llu/%llu reacq=%llu lag_end=%ld current=%llu/%llu reacq=%llu lag_end=%ld "
+                            "signed=%llu/%llu reacq=%llu lag_end=%lld\n",
+                            label, S[std::size_t(who[q])].name.c_str(), s.name.c_str(), id(la), (ull)la.src[q].checked,
+                            (ull)la.src[q].reacquired, la.src[q].lagEnd, id(na), (ull)na.src[q].checked, (ull)na.src[q].reacquired,
+                            na.src[q].lagEnd, id(sa), (ull)sa.src[q].checked, (ull)sa.src[q].reacquired,
+                            sa.src[q].lagEnd < 0 ? -1LL : (long long)sa.src[q].lagEnd - 9600);
+            }
+        }
         for (std::size_t q = who.size(); q < refs.size(); ++q) {
             const auto& c = a.src[q];
             const U ident = c.checked - c.failed;
@@ -601,7 +659,8 @@ int main(int argc, char** argv) {
                         "aoo_lost=%llu aoo_stop=%llu aoo_play=%llu held_blocks=%llu resyncs=%llu fault_dropped=%llu fault_held=%llu interfered=%llu failed_output_silenced=%llu failed_unplayed=%llu failed_played=%llu failed_all_senders=%llu "
                         "failed_near_stall=%llu failed_near_rx_late=%llu\n",
                         label, S[std::size_t(j)].name.c_str(), s.name.c_str(), slot, (ull)normal, (ull)normalOk, delivery, r.corrMin,
-                        r.lagMin, r.lagMax, r.lagEnd, (ull)r.reacquired, r.gM, L.size(), pct(L, 0.5), pct(L, 0.95), pct(L, 0.99),
+                        r.lagMin < 0 ? -1L : long(r.lagMin + off), r.lagMax < 0 ? -1L : long(r.lagMax + off),
+                        r.lagEnd < 0 ? -1L : long(r.lagEnd + off), (ull)r.reacquired, r.gM, L.size(), pct(L, 0.5), pct(L, 0.95), pct(L, 0.99),
                         L.empty() ? measure::Summary::unavailable : L.back(), L.empty() ? measure::Summary::unavailable : L.front(), (ull)(o1.notReady - o0.notReady),
                         (ull)(o1.missing - o0.missing), (ull)(o1.late - o0.late), (ull)(o1.busy - o0.busy),
                         (ull)(o1.overflow - o0.overflow), aheadN ? double(o1.aheadSum - o0.aheadSum) / double(aheadN) : 0.0,

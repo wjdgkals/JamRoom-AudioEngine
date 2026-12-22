@@ -36,6 +36,35 @@ int main(int argc, char** argv) {
             {{src.data(), end, 0}, {loud.data(), end, 0}, {absent.data(), end, 0}}, start, end, opt);
         return fit.src[0].failed || fit.src[1].failed || fit.src[2].failed != blocks;
     }
+    if (test == "reanchor") {
+        // 4.5.5f.2 CP3: a listener device that re-anchors after a stall does
+        // not count the stalled frames. From block 64 its frame index falls
+        // 100 frames behind both senders: frame-index lags 40/60 become
+        // -60/-40. A search over 1..maxLag can never find them again (the
+        // 4.5.5f.1 Windows 600 s failure: every sender at the listener lost
+        // at once); a signed range (Ref::offset) does.
+        std::vector<float> a(end + 256), b(end + 256), mix(end);
+        for (unsigned i = 0; i < end + 256; ++i) { a[i] = tr::ident(101, i, .05f); b[i] = tr::ident(404, i, .05f); }
+        for (unsigned i = start; i < end; ++i) {
+            const unsigned k = (i - start) / B >= 64 ? i + 100 : i;
+            mix[i] = a[k - 40] + b[k - 60];
+        }
+        auto run = [&](long long off) {
+            mm::Options o;
+            o.maxLag = 256;
+            return mm::analyse(mix.data(), mix.data(), mix.data(), end,
+                               {{a.data(), end + 256, off}, {b.data(), end + 256, off}, {absent.data(), end, off}}, start, end, o);
+        };
+        const auto pos = run(0), sig = run(-128);
+        auto ident = [](const mm::Source& s) { return unsigned(s.checked - s.failed); };
+        std::printf("reanchor positive=%u/%u,%u/%u signed=%u/%u,%u/%u lag_end=%ld,%ld\n", ident(pos.src[0]), unsigned(pos.src[0].checked),
+                    ident(pos.src[1]), unsigned(pos.src[1].checked), ident(sig.src[0]), unsigned(sig.src[0].checked), ident(sig.src[1]),
+                    unsigned(sig.src[1].checked), sig.src[0].lagEnd - 128, sig.src[1].lagEnd - 128);
+        const bool posLost = ident(pos.src[0]) <= 64 && ident(pos.src[1]) <= 64;
+        const bool sigFound = ident(sig.src[0]) >= 118 && ident(sig.src[1]) >= 118 && sig.src[0].lagEnd - 128 == -60 &&
+                              sig.src[1].lagEnd - 128 == -40 && ident(sig.src[2]) == 0;
+        return !(posLost && sigFound);
+    }
     tr::Log hand, ring;
     hand.reserve(1); ring.reserve(1);
     hand.add(10000000, 0, end); ring.add(0, 0, end);

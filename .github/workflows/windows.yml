@@ -10,6 +10,10 @@ on:
         description: Also run the multi-participant real-time series (multi.yml, Stage 4.5.5d; 4.5.5e fault and churn series)
         type: boolean
         default: false
+      ab:
+        description: Stage 4.5.5f.2 same-runner comparison of 588a0d4 and this commit (ab.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -58,3 +62,7 @@ jobs:
     uses: ./.github/workflows/multi.yml
     with:
       os_list: '["windows-2022"]'
+
+  ab:
+    if: ${{ inputs.ab }}
+    uses: ./.github/workflows/ab.yml

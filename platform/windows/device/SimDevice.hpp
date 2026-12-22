@@ -70,6 +70,9 @@ public:
     // start): yield-spin over the last `spinUs` (1500: the default hybrid,
     // 0: sleep only, at the OS timer's resolution).
     void setSpinUs(std::uint64_t spinUs) { spinUs_ = spinUs; }
+    // 4.5.5f.2 research: one scheduling stall of `us` before callback number
+    // `at` (as a stalled device thread; the device then re-anchors, no catch-up).
+    void setStall(std::uint64_t at, std::uint64_t us) { stallAt_ = at; stallUs_ = us; }
     bool start(DeviceSink& sink) override {
         sink_ = &sink;
         sink.started(48000, int(capacity()));
@@ -113,6 +116,7 @@ private:
                 continue;
             }
             const unsigned n = sizes_[k++ % sizes_.size()];
+            if (stallUs_ && k == stallAt_) std::this_thread::sleep_for(std::chrono::microseconds(stallUs_));
             for (;;) {
                 const auto now = ilab::steadyUs();
                 if (now >= next) break;
@@ -178,6 +182,7 @@ private:
         }
     }
     std::vector<unsigned> sizes_;
+    std::uint64_t stallAt_{}, stallUs_{};
     DeviceSink* sink_{};
     std::thread thread_;
     std::atomic<bool> run_{false}, pause_{false};
