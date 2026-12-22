@@ -320,6 +320,9 @@ static void make(Sim& s, unsigned slots) {
             c.txQuantum = c.block;
             for (auto n : q.dev->sizes) c.txQuantum = std::gcd(c.txQuantum, n);
         }
+        // Research: one quantum for every participant, not derived from its
+        // callback sizes (a device path whose size pattern is unknown).
+        if (const char* e = std::getenv("MDEV_TXQ")) c.txQuantum = unsigned(std::atoi(e));
         c.input = InputSource::device;
         c.seed = q.seed;
         c.amp = q.amp;
@@ -599,7 +602,7 @@ struct GapResult {
 
 // No policy override in the environment: the engine defaults are under test.
 static bool defaultPolicy() {
-    for (const char* v : {"MDEV_POLICY", "MDEV_RESEND", "MDEV_RAMP", "MDEV_RESYNC", "MDEV_RESET", "MDEV_OCC", "MDEV_OCC_MAX", "MDEV_OCC_GAIN", "MDEV_HORIZON", "MDEV_DLL", "MDEV_OCC_FIXED", "MDEV_DROPX", "MDEV_OCC_SLEW", "MDEV_GAP_PPM"})
+    for (const char* v : {"MDEV_POLICY", "MDEV_RESEND", "MDEV_RAMP", "MDEV_RESYNC", "MDEV_RESET", "MDEV_OCC", "MDEV_OCC_MAX", "MDEV_OCC_GAIN", "MDEV_HORIZON", "MDEV_DLL", "MDEV_OCC_FIXED", "MDEV_DROPX", "MDEV_OCC_SLEW", "MDEV_GAP_PPM", "MDEV_TXQ", "MDEV_CLOCK_SECONDS", "MDEV_CLOCK_EVERY"})
         if (std::getenv(v)) return false;
     return true;
 }
@@ -905,7 +908,12 @@ static ClockCount clockCount(const Sim& s) {
     return k;
 }
 
-static ClockResult clockRun(const ClockCase& c) {
+static ClockResult clockRun(const ClockCase& cIn) {
+    // Research: a longer run of any clock scenario (its own checks then do
+    // not apply where they count blocks of the 60 s run).
+    ClockCase c = cIn;
+    if (const char* e = std::getenv("MDEV_CLOCK_SECONDS")) { c.seconds = std::atof(e); c.quiet = true; }
+    if (const char* e = std::getenv("MDEV_CLOCK_EVERY")) c.every = std::atof(e);
     auto s = build(c.n);
     s->seconds = c.seconds;
     s->aooMs = c.aooMs;
