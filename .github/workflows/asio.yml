@@ -77,14 +77,17 @@ jobs:
         run: ctest --test-dir build -C Release -L windows-juce -V --timeout 60 2>&1 | Tee-Object juce.log; exit $LASTEXITCODE
       - name: p2win list (registry names only; the runner has no ASIO driver)
         run: |
-          $exe = Get-ChildItem build -Recurse -Filter p2win.exe | Where-Object { $_.FullName -match 'Release' } | Select-Object -First 1
-          if (-not $exe) { "::error::p2win.exe not built"; exit 1 }
-          & $exe.FullName list 2>&1 | Tee-Object p2win-list.log
-          if (-not (Select-String -Path p2win-list.log -SimpleMatch -Quiet 'type=asio') -or
-              (Select-String -Path p2win-list.log -SimpleMatch -Quiet 'type=asio not available')) {
-            "::error::ASIO type missing from the ASIO build"; exit 1
-          }
-          "asio type present in p2win (outputs listed: $(@(Select-String -Path p2win-list.log -SimpleMatch 'type=asio output=').Count))"
+          # JUCE console app: build/p2win_artefacts/Release/<PRODUCT_NAME>.exe
+          $exe = Get-ChildItem build/p2win_artefacts/Release -Filter *.exe | Select-Object -First 1
+          if (-not $exe) { "::error::p2win executable not built"; exit 1 }
+          $out = & $exe.FullName list 2>&1
+          $rc = $LASTEXITCODE
+          $out | Set-Content p2win-list.log
+          $out
+          "p2win_list_rc=$rc"
+          if ($rc -ne 0) { exit 1 }
+          if (-not ($out -match '^type=asio') -or ($out -match 'type=asio not available')) { "::error::ASIO type missing from the ASIO build"; exit 1 }
+          "asio type present in p2win (outputs listed: $(@($out -match '^type=asio output=').Count))"
       - name: Keep text logs only (no SDK, no patched source, no executable)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
