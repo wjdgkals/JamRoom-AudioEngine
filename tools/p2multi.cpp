@@ -28,8 +28,10 @@
 //     growth_limit_ms=0 (> 0: a pair whose window median rose more than
 //              this above an earlier window fails the run)
 //     4.5.5f.2 (research):
-//     signed_lag=0|1  1: search the frame-index lag over -9600..9600 frames
-//              (Ref::offset -9600), not 1..19200. A virtual device that
+//     signed_lag=1|0  1 (default since 4.5.5h): search the frame-index lag
+//              over -9600..19199 frames (Ref::offset -9600), 0: 1..19199 as
+//              4.5.5f. A frame-index lag is not a latency: the latency is
+//              the listener's handoff time minus the sender's ring time. A virtual device that
 //              re-anchors after a stall does not count the stalled frames,
 //              so the listener's frame-index lag can turn negative.
 //     xval=0|1  also run the 4.5.5f analyser and both lag ranges of the
@@ -228,7 +230,7 @@ int main(int argc, char** argv) {
     bool mmcss = true, churn = false;
     U spinUs = 1500;
     double winS = 60, growthLimit = 0;
-    bool signedLag = false, xval = false;
+    bool signedLag = true, xval = false;  // 4.5.5h CP0: signed lag search by default
     int stallPeer = -1;
     double stallAt = 0, stallMs = 0;
     std::string fault = "none";
@@ -494,7 +496,7 @@ int main(int argc, char** argv) {
         std::vector<std::vector<std::pair<U, double>>> latAt(who.size());  // 4.5.5f: (output frame, latency) for windows
         std::vector<std::vector<std::pair<U, char>>> blocks(refs.size());
         mm::Options o;
-        o.maxLag = 19200;
+        o.maxLag = signedLag ? 28800 : 19200;  // signed: -9600..19199 (the positive range of 4.5.5f kept)
         o.onBlock = [&](std::size_t q, U f0, long lag) {
             blocks[q].push_back({f0, 1});
             if (q >= who.size()) return;
@@ -534,10 +536,11 @@ int main(int argc, char** argv) {
             m0::Options lo;
             lo.maxLag = 19200;
             const auto la = m0::analyse(out, out, out, s.tr.output.count(), legacyRefs, from, to, lo);
-            mm::Options no;
+            mm::Options no, so;
             no.maxLag = 19200;
+            so.maxLag = 28800;
             const auto na = off == 0 ? a : mm::analyse(out, out, out, s.tr.output.count(), refsAt(0), from, to, no);
-            const auto sa = off != 0 ? a : mm::analyse(out, out, out, s.tr.output.count(), refsAt(-9600), from, to, no);
+            const auto sa = off != 0 ? a : mm::analyse(out, out, out, s.tr.output.count(), refsAt(-9600), from, to, so);
             for (std::size_t q = 0; q < who.size(); ++q) {
                 auto id = [&](const auto& r) { return (ull)(r.src[q].checked - r.src[q].failed); };
                 std::printf("xval%s %s->%s legacy=%llu/%llu reacq=%llu lag_end=%ld current=%llu/%llu reacq=%llu lag_end=%ld "

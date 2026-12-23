@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
         }
         auto run = [&](long long off) {
             mm::Options o;
-            o.maxLag = 256;
+            o.maxLag = off ? 384 : 256;  // signed: -128..255, the positive range kept (4.5.5h CP0)
             return mm::analyse(mix.data(), mix.data(), mix.data(), end,
                                {{a.data(), end + 256, off}, {b.data(), end + 256, off}, {absent.data(), end, off}}, start, end, o);
         };
@@ -63,7 +63,17 @@ int main(int argc, char** argv) {
         const bool posLost = ident(pos.src[0]) <= 64 && ident(pos.src[1]) <= 64;
         const bool sigFound = ident(sig.src[0]) >= 118 && ident(sig.src[1]) >= 118 && sig.src[0].lagEnd - 128 == -60 &&
                               sig.src[1].lagEnd - 128 == -40 && ident(sig.src[2]) == 0;
-        return !(posLost && sigFound);
+        // The signed range still reaches the largest positive lag of the
+        // positive range (250 of 1..255), and an absent signal stays absent.
+        std::vector<float> far(end);
+        for (unsigned i = start; i < end; ++i) far[i] = a[i - 250];
+        mm::Options o;
+        o.maxLag = 384;
+        const auto fr = mm::analyse(far.data(), far.data(), far.data(), end, {{a.data(), end + 256, -128}, {absent.data(), end, -128}},
+                                    start, end, o);
+        const bool farFound = ident(fr.src[0]) == 128 && fr.src[0].lagEnd - 128 == 250 && ident(fr.src[1]) == 0;
+        std::printf("reanchor far=%u/128 lag=%ld absent=%u\n", ident(fr.src[0]), fr.src[0].lagEnd - 128, ident(fr.src[1]));
+        return !(posLost && sigFound && farFound);
     }
     tr::Log hand, ring;
     hand.reserve(1); ring.reserve(1);
