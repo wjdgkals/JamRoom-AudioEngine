@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stage 4.5.5i CP3: device callback and network block candidates in real time
+# (tools/p2multi: threaded virtual devices, loopback UDP, synthetic PCM; no
+# audio device, no external network, text logs only). Called from linux.yml
+# (input blocks).
+#
+# Candidates come from the deterministic selection (tools/p2lat, recorded in
+# docs/ASIO_FIRST_455I.md). Order: every candidate with 2 participants
+# (3 runs); a candidate whose 3 runs all passed gets 3 runs with 4
+# participants; then the 120 s and 600 s 4-participant runs for the
+# candidates listed in LONG, each only if its short 4-participant runs passed.
+# Every run is kept and counted; a failed run is never repeated or hidden.
+# The 256-frame baseline (256/256, lead 2, AOO 10 ms) is always included.
+name: Block candidates (real time)
+
+on:
+  workflow_call:
+    inputs:
+      os_list:
+        type: string
+        default: '["ubuntu-24.04", "windows-2022"]'
+      candidates:
+        description: "dev:block:lead:aoo_ms entries, space-separated"
+        type: string
+        default: "256:256:2:10 64:64:1:2 64:64:2:3 64:64:2:5 128:128:1:5 128:128:2:5 64:128:1:5 128:64:2:5"
+      long:
+        description: "candidates for the 120 s and 600 s 4-participant runs"
+        type: string
+        default: "256:256:2:10 64:64:2:5 128:128:2:5"
+      repeats:
+        type: string
+        default: "3"
+
+permissions:
+  contents: read
+
+jobs:
+  blocks:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os_list) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANDIDATES: ${{ inputs.candidates }}
+      LONG: ${{ inputs.long }}
+      REPEATS: ${{ inputs.repeats }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Configure and build p2multi
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_ASIO=OFF -DJAE_WINDOWS_DEVICE=OFF
+            cmake --build build --config Release --target p2multi --parallel 2 2>&1 | tee build.log; exit ${PIPESTATUS[0]}
+          else
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+            cmake --build build --target p2multi --parallel 4 2>&1 | tee build.log; exit ${PIPESTATUS[0]}
+          fi
+      - name: Candidates
+        run: |
+          mkdir -p logs
+          bin=build/p2multi; [ "$RUNNER_OS" = "Windows" ] && bin=build/Release/p2multi.exe
+          if [ "$RUNNER_OS" = "Windows" ]; then echo "cpus=$NUMBER_OF_PROCESSORS" | tee runner.log; else echo "cpus=$(nproc)" | tee runner.log; fi
+          run() {  # name participants seconds dev block lead aoo extra...
+            local name="$1" n="$2" sec="$3" dev="$4" blk="$5" lead="$6" aoo="$7"; shift 7
+            local out="logs/$name.txt" rc=0
+            "$bin" --allow-loopback-and-recover "$n" "$sec" dev="$dev" block="$blk" lead="$lead" aoo_ms="$aoo" "$@" > "$out" 2>&1 || rc=$?
+            echo "run=$name n=$n seconds=$sec dev=$dev block=$blk lead=$lead aoo_ms=$aoo rc=$rc $(grep -E '^summary' "$out" | head -1)" | tee -a runs.log
+            # per pair: delivery and failure classes (the artifact may not be reachable)
+            grep -E '^(pair |vdev|process)' "$out" | sed "s/^/  $name /" | cut -c1-400 >> pairs.log || true
+            [ $rc -eq 0 ]
+          }
+          declare -A ok4
+          for c in $CANDIDATES; do
+            IFS=: read -r dev blk lead aoo <<< "$c"
+            pass=0
+            for r in $(seq 1 "$REPEATS"); do run "n2_${dev}_${blk}_${lead}_${aoo}_r$r" 2 20 "$dev" "$blk" "$lead" "$aoo" && pass=$((pass + 1)); done
+            echo "candidate=$c n=2 passed=$pass/$REPEATS" | tee -a candidates.log
+            [ $pass -eq "$REPEATS" ] || continue
+            pass=0
+            for r in $(seq 1 "$REPEATS"); do run "n4_${dev}_${blk}_${lead}_${aoo}_r$r" 4 20 "$dev" "$blk" "$lead" "$aoo" && pass=$((pass + 1)); done
+            echo "candidate=$c n=4 passed=$pass/$REPEATS" | tee -a candidates.log
+            [ $pass -eq "$REPEATS" ] && ok4[$c]=1
+          done
+          for c in $LONG; do
+            IFS=: read -r dev blk lead aoo <<< "$c"
+            [ -n "${ok4[$c]:-}" ] || { echo "candidate=$c long=skipped (short 4-participant runs not all passed)" | tee -a candidates.log; continue; }
+            if run "n4_${dev}_${blk}_${lead}_${aoo}_120s" 4 120 "$dev" "$blk" "$lead" "$aoo" growth_limit_ms=10.7; then
+              echo "candidate=$c long120=pass" | tee -a candidates.log
+              run "n4_${dev}_${blk}_${lead}_${aoo}_600s" 4 600 "$dev" "$blk" "$lead" "$aoo" growth_limit_ms=10.7 \
+                && echo "candidate=$c long600=pass" | tee -a candidates.log || echo "candidate=$c long600=FAIL" | tee -a candidates.log
+            else
+              echo "candidate=$c long120=FAIL" | tee -a candidates.log
+            fi
+          done
+          echo "== candidates"; cat candidates.log
+          echo "== pairs (worst lines first)"; grep -E 'delivery_pct=(9[0-8]|[0-8])' pairs.log | head -40 || true
+      - name: Keep text logs only (no executables)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: blocks-${{ matrix.os }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            runner.log
+            runs.log
+            candidates.log
+            pairs.log
+            logs/

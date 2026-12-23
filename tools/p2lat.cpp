@@ -336,6 +336,34 @@ int main(int argc, char** argv) {
     for (unsigned l = 0; l < n; ++l) peerSnap(l, peer1[l]);
 
     // ---------------------------------------------------------- analysis
+    // Supply failures are judged from the engine's own counters first: a run
+    // that lost, held or missed PCM in the window fails without the (slow)
+    // signal analysis of blocks that cannot be identified.
+    {
+        U bad = 0;
+        for (unsigned l = 0; l < n; ++l)
+            for (unsigned j = 0; j < n; ++j)
+                if (P[l].slotOf[j] >= 0)
+                    for (int k : {0, 1, 2, 3, 4}) bad += peer1[l][j * 8 + k] - peer0[l][j * 8 + k];
+        U late = 0;
+        for (unsigned l = 0; l < n; ++l) late += P[l].eng->stats().txLate.load() - tx1[l] + P[l].eng->stats().rxLate.load() - rx1[l];
+        if (bad || late) {
+            for (unsigned l = 0; l < n; ++l)
+                for (unsigned j = 0; j < n; ++j) {
+                    if (P[l].slotOf[j] < 0) continue;
+                    const U* a = &peer0[l][j * 8];
+                    const U* b = &peer1[l][j * 8];
+                    std::printf("pair %u->%u supply missing=%llu held=%llu gaps=%llu aoo_lost=%llu rx_late=%llu FAIL\n", j, l,
+                                (unsigned long long)(b[0] - a[0]), (unsigned long long)(b[1] - a[1]), (unsigned long long)(b[2] - a[2]),
+                                (unsigned long long)(b[3] - a[3]), (unsigned long long)(b[4] - a[4]));
+                }
+            for (auto& q : P) q.eng->close();
+            std::printf("result n=%u dev=%s block=%u lead=%u aoo_ms=%d net_ms=%s jitter_ms=%s loss=%s supply_failures=%llu late=%llu verdict=fail\n",
+                        n, kv["dev"].c_str(), cfg.block, cfg.lead, cfg.aooBufferMs, kv["net_ms"].c_str(), kv["jitter_ms"].c_str(),
+                        kv["loss"].c_str(), (unsigned long long)bad, (unsigned long long)late);
+            return 1;
+        }
+    }
     std::vector<std::vector<float>> ref(n);
     U maxFrames_ = 0;
     for (auto& q : P) maxFrames_ = std::max<U>(maxFrames_, q.dev->out.size());
@@ -354,7 +382,7 @@ int main(int argc, char** argv) {
         std::vector<unsigned> who;
         std::vector<multimeasure::Ref> refs;
         for (unsigned j = 0; j < n; ++j)
-            if (j != l) { who.push_back(j); refs.push_back({ref[j].data(), U(ref[j].size()), 0}); }
+            if (j != l) { who.push_back(j); refs.push_back({ref[j].data(), U(ref[j].size()), 0, 64}); }
         // Frames since the listener's open for the window [from, to).
         const auto fAt = [&](double t) {
             const double us = double(t0) + t * 1e6;
@@ -366,7 +394,7 @@ int main(int argc, char** argv) {
         std::vector<std::vector<double>> tot(who.size()), direct(who.size()), engine(who.size());
         std::vector<long> lagLast(who.size(), -1);
         multimeasure::Options o;
-        o.maxLag = 19200;
+        o.maxLag = 9600;
         o.onBlock = [&](std::size_t qi, U fb, long lag) {
             const unsigned p = who[qi];
             auto& S = P[p];

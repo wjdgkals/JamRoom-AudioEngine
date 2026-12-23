@@ -17,6 +17,10 @@ on:
         description: Stage 4.5.5h legacy vs official AOO comparison, Linux and Windows (aoo-compare.yml)
         type: boolean
         default: false
+      blocks:
+        description: Stage 4.5.5i device callback / network block candidates in real time, Linux and Windows (blocks.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -84,3 +88,7 @@ jobs:
   aoo:
     if: ${{ inputs.aoo }}
     uses: ./.github/workflows/aoo-compare.yml
+
+  blocks:
+    if: ${{ inputs.blocks }}
+    uses: ./.github/workflows/blocks.yml
