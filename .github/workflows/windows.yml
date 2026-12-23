@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Windows (MSVC x64) build of the Audio Core, P2 engine and JUCE WASAPI adapter,
 # with device-free tests. No ASIO SDK, no audio device, no executable uploaded.
+# Input asio (Stage 4.5.5i): a separate job builds with ASIO (asio.yml).
 name: Windows
 
 on:
@@ -12,6 +13,10 @@ on:
         default: false
       ab:
         description: Stage 4.5.5f.2 same-runner comparison of 588a0d4 and this commit (ab.yml)
+        type: boolean
+        default: false
+      asio:
+        description: Stage 4.5.5i build with JUCE ASIO and the official SDK (GPLv3 option, runner temp only; asio.yml)
         type: boolean
         default: false
 
@@ -66,3 +71,7 @@ jobs:
   ab:
     if: ${{ inputs.ab }}
     uses: ./.github/workflows/ab.yml
+
+  asio:
+    if: ${{ inputs.asio }}
+    uses: ./.github/workflows/asio.yml

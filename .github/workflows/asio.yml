@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stage 4.5.5i CP1: Windows build with JUCE ASIO enabled (JAE_ASIO=ON).
+# Called from windows.yml (input asio): a workflow that is not on the default
+# branch cannot be dispatched by itself.
+#
+# The official Steinberg ASIO SDK is downloaded from steinberg.net into the
+# runner's temporary folder for this job only, under its GPLv3 option (this
+# repository is GPL-3.0-or-later). It is never committed, cached or uploaded;
+# the patched JUCE copy and the executables are not uploaded either (text logs
+# only). The package must be the reviewed one (SHA-256 pinned in
+# tools/asio/asio_compat.py); a different package stops the job before any
+# build. A successful build is not a test of a vendor ASIO driver: the runner
+# has none, and nothing here opens or loads a driver.
+name: ASIO build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  asio:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - name: SonoBus checkout at the pinned commit (JUCE 7.0.8 inside)
+        run: |
+          $src = Join-Path $env:RUNNER_TEMP 'sonobus'
+          git -c core.autocrlf=false init -q $src
+          git -C $src remote add origin https://github.com/sonosaurus/sonobus.git
+          git -C $src -c core.autocrlf=false fetch -q --depth 1 origin 35f1062dab196b9838a4bb529c4bf6592b7f5987
+          git -C $src -c core.autocrlf=false -c advice.detachedHead=false checkout -q FETCH_HEAD
+          if ($LASTEXITCODE) { exit 1 }
+          "SONOBUS=$src" >> $env:GITHUB_ENV
+      - name: Official ASIO SDK (steinberg.net; runner temp only; checksum and GPLv3 text checked)
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'asiosdk.zip'
+          $pkg = Join-Path $env:RUNNER_TEMP 'asiosdk-package'
+          Invoke-WebRequest -Uri 'https://www.steinberg.net/asiosdk' -OutFile $zip -MaximumRedirection 10 -UseBasicParsing -TimeoutSec 120
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          "sdk_zip_sha256=$hash bytes=$((Get-Item $zip).Length)" | Tee-Object -FilePath sdk.log
+          Expand-Archive -Path $zip -DestinationPath $pkg -Force
+          $header = Get-ChildItem $pkg -Recurse -Filter iasiodrv.h | Where-Object { $_.Directory.Name -eq 'common' } | Select-Object -First 1
+          if (-not $header) { "::error::common/iasiodrv.h missing in the SDK package"; exit 1 }
+          $root = $header.Directory.Parent.FullName
+          # License texts in the package (names relative to the package root; no content is logged).
+          $gpl = Get-ChildItem $root -Recurse -File | Where-Object { $_.Length -lt 2MB } |
+                 Where-Object { Select-String -Path $_.FullName -SimpleMatch -Quiet 'GNU GENERAL PUBLIC LICENSE' }
+          if (-not $gpl) { "::error::no GPLv3 license text in the SDK package: not built"; exit 1 }
+          $gpl | ForEach-Object { "gpl_text=$($_.FullName.Substring($root.Length + 1))" } | Tee-Object -FilePath sdk.log -Append
+          $readme = Get-ChildItem $root -File -Filter 'README*' | Select-Object -First 1
+          if ($readme) { "readme_first_line=$((Get-Content $readme.FullName -TotalCount 1))" | Tee-Object -FilePath sdk.log -Append }
+          "ASIOSDK=$root" >> $env:GITHUB_ENV
+          "ASIOZIP=$zip" >> $env:GITHUB_ENV
+      - name: JUCE ASIO compatibility patch (tools/asio/asio_compat.py, temporary checkout only)
+        run: python tools/asio/asio_compat.py $env:SONOBUS $env:ASIOSDK $env:ASIOZIP 2>&1 | Tee-Object -FilePath sdk.log -Append; exit $LASTEXITCODE
+      - name: Configure (JAE_ASIO=ON, pinned SonoBus, AOO and JUCE checksums)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_WINDOWS_DEVICE=ON -DJAE_ASIO=ON "-DJAE_ASIO_SDK=$env:ASIOSDK" "-DJAE_SONOBUS_SOURCE=$env:SONOBUS" 2>&1 | Tee-Object configure.log; exit $LASTEXITCODE
+      - name: Build everything with JUCE_ASIO=1 (device_juce, p2win, engine, tests)
+        run: |
+          cmake --build build --config Release --parallel 2 2>&1 | Tee-Object build.log
+          $rc = $LASTEXITCODE
+          $w = @(Select-String -Path build.log -Pattern 'juce_ASIO_windows.*warning|p2win.*warning|JuceWasapi.*warning')
+          "asio_related_warnings=$($w.Count)" | Tee-Object -FilePath sdk.log -Append
+          $w | Select-Object -First 20 | ForEach-Object { "::warning::$($_.Line)" }
+          exit $rc
+      - name: Deterministic tests (same set as the ASIO-off build)
+        run: ctest --test-dir build -C Release -LE "realtime|windows-juce|long" --output-on-failure --timeout 600 2>&1 | Tee-Object ctest.log; exit $LASTEXITCODE
+      - name: JUCE adapter tests with ASIO compiled in (no driver is loaded)
+        run: ctest --test-dir build -C Release -L windows-juce -V --timeout 60 2>&1 | Tee-Object juce.log; exit $LASTEXITCODE
+      - name: p2win list (registry names only; the runner has no ASIO driver)
+        run: |
+          $exe = Get-ChildItem build -Recurse -Filter p2win.exe | Where-Object { $_.FullName -match 'Release' } | Select-Object -First 1
+          if (-not $exe) { "::error::p2win.exe not built"; exit 1 }
+          & $exe.FullName list 2>&1 | Tee-Object p2win-list.log
+          if (-not (Select-String -Path p2win-list.log -SimpleMatch -Quiet 'type=asio') -or
+              (Select-String -Path p2win-list.log -SimpleMatch -Quiet 'type=asio not available')) {
+            "::error::ASIO type missing from the ASIO build"; exit 1
+          }
+          "asio type present in p2win (outputs listed: $(@(Select-String -Path p2win-list.log -SimpleMatch 'type=asio output=').Count))"
+      - name: Keep text logs only (no SDK, no patched source, no executable)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: asio-build-logs
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            sdk.log
+            configure.log
+            build.log
+            ctest.log
+            juce.log
+            p2win-list.log
