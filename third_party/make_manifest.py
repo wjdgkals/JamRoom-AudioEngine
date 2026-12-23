@@ -2,6 +2,8 @@
 """Regenerate the external-source manifests from a pinned SonoBus checkout.
 
 Usage: python3 third_party/make_manifest.py <sonobus-35f1062-tree> <out-dir>
+       python3 third_party/make_manifest.py --official <aoo-dc2a5be-tree> <out-dir>
+       (Stage 4.5.5h research: official AOO v2.0-pre4, cmake/AooOfficial.cmake)
 
 Hashes are SHA-256 of the file with every CR byte removed, so a checkout made
 with CRLF conversion (Windows) and an LF checkout give the same value. The
@@ -22,6 +24,12 @@ SETS = {
     ],
 }
 
+OFFICIAL = {
+    "aoo_official.sha256": [
+        "LICENSE", "CMakeLists.txt", "cmake", "include", "aoo/CMakeLists.txt", "aoo/src", "common", "deps/oscpack",
+    ],
+}
+
 
 def files(root, entry):
     p = root / entry
@@ -32,8 +40,11 @@ def files(root, entry):
 
 
 def main():
-    root, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-    for name, entries in SETS.items():
+    args, sets = sys.argv[1:], SETS
+    if args and args[0] == "--official":
+        args, sets = args[1:], OFFICIAL
+    root, out = pathlib.Path(args[0]), pathlib.Path(args[1])
+    for name, entries in sets.items():
         lines = []
         for e in entries:
             for f in files(root, e):

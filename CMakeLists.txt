@@ -10,6 +10,7 @@ option(JAE_BUILD_TOOLS "Build the real-time tools (p2dev; p2win on Windows)" ON)
 option(JAE_WINDOWS_DEVICE "Build the JUCE WASAPI adapter targets (Windows only)" ${WIN32})
 option(JAE_ASIO "JUCE ASIO in the Windows adapter (needs a local official ASIO SDK; not in CI)" OFF)
 set(JAE_ASIO_SDK "" CACHE PATH "Official Steinberg ASIO SDK root (local copy, never committed)")
+option(JAE_AOO_OFFICIAL "Stage 4.5.5h research: also build aoobench_official on official AOO v2.0-pre4 (fetched; engine unchanged)" OFF)
 set(JAE_SANITIZE "" CACHE STRING "GCC/Clang sanitizers, e.g. address,undefined or thread")
 
 set(CMAKE_CXX_STANDARD 17)
@@ -192,6 +193,37 @@ if(JAE_BUILD_TOOLS)
         add_test(NAME engine_loopback_realtime COMMAND p2dev --allow-loopback-and-recover 18)
         set_tests_properties(engine_loopback_realtime PROPERTIES TIMEOUT 120 LABELS realtime)
     endif()
+endif()
+
+# ------------------------------------- Stage 4.5.5h: AOO comparison bench
+# One source, two builds: aoobench_legacy (the engine's pinned SonoBus AOO)
+# and, with JAE_AOO_OFFICIAL, aoobench_official (official AOO v2.0-pre4).
+# Deterministic virtual timeline (no socket, device or wall clock).
+add_executable(aoobench_legacy tools/aoobench/aoobench.cpp)
+target_link_libraries(aoobench_legacy PRIVATE jae_aoo)
+target_compile_definitions(aoobench_legacy PRIVATE JAE_AOO_OFFICIAL_IMPL=0)
+target_compile_options(aoobench_legacy PRIVATE ${jae_warnings})
+if(JAE_AOO_OFFICIAL)
+    include(cmake/AooOfficial.cmake)
+    add_executable(aoobench_official tools/aoobench/aoobench.cpp)
+    target_link_libraries(aoobench_official PRIVATE aoo)
+    target_compile_definitions(aoobench_official PRIVATE JAE_AOO_OFFICIAL_IMPL=1)
+    target_compile_options(aoobench_official PRIVATE ${jae_warnings})
+    if(WIN32)
+        target_link_libraries(aoobench_official PRIVATE ws2_32)
+    endif()
+endif()
+if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
+    set(jae_aoobench_impls legacy)
+    if(JAE_AOO_OFFICIAL)
+        list(APPEND jae_aoobench_impls official)
+    endif()
+    foreach(impl ${jae_aoobench_impls})
+        # 2 participants, 128/128, 20 ms buffer, mild jitter: every click
+        # identified, no gap after start (exit code).
+        add_test(NAME aoobench_${impl}_2p COMMAND aoobench_${impl} n=2 dev=128 net=128 buf_ms=20 secs=10)
+        set_tests_properties(aoobench_${impl}_2p PROPERTIES TIMEOUT 300 LABELS aoo)
+    endforeach()
 endif()
 
 # ------------------------------------------------------- Windows device adapter
