@@ -18,6 +18,12 @@ built from this repository must include this file and those texts.
 - License: "Standard Improved BSD License" (3-clause). Text: `third_party/licenses/AOO-LICENSE.txt`.
 - Modified: one line of `lib/src/source.cpp` (`source::send_format()` sized its stack copy of the sink list by `aoo::endpoint` instead of `aoo::sink_desc`, a buffer overflow under MSVC). Applied at configure time to a copy in the build tree by `cmake/AooPatch.cmake`; the fetched files are unchanged.
 
+## Official AOO v2.0-pre4 — research option only (`JAE_AOO_OFFICIAL=ON`, default OFF)
+
+- Source: https://github.com/Spacechild1/aoo at `dc2a5be2962ba02d6cebe297f31f2774f34e7bc7` (tag v2.0-pre4), fetched at configure time and checked against `third_party/manifests/aoo_official.sha256`. Not part of the default build, the engine or any tool other than `aoobench_official` (Stage 4.5.5h comparison bench).
+- Compiled: its own CMake `aoo` target with `AOO_NET=OFF`, `AOO_USE_OPUS=OFF` (PCM and null codecs), plus its bundled oscpack. Unmodified.
+- Copyright Winfried Ritsch, Christof Ressi and others. License: "Standard Improved BSD License" (3-clause); its LICENSE file is byte-identical to `third_party/licenses/AOO-LICENSE.txt`.
+
 ## oscpack — all builds
 
 - Source: SonoBus `deps/aoo/deps/oscpack`.

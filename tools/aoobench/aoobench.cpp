@@ -34,6 +34,7 @@
 //   signal=clicks      clicks (latency, identification) | sine | sweep |
 //                      impulse | drum | music (quality: aligned residual)
 //   freq=1000          sine frequency
+//   seed=1             network jitter/loss and variable-size sequence
 //   verbose=0
 // Output: one "pair" line per direction and one "result" line.
 #include "AooAdapter.hpp"
@@ -85,14 +86,20 @@ enum class Sig { clicks, sine, sweep, impulse, drum, music };
 struct Gen {
     Sig sig = Sig::clicks;
     double freq = 1000, sr = 48000;
+    int64_t noiseUntil = 0;  // quality signals: broadband noise before this frame (the analyser locks its lag on it)
     float operator()(int64_t i, int who) const {
         const double t = double(i) / sr;
+        if (i < noiseUntil) return 0.3f * hashNoise(i, who + 55);
         switch (sig) {
             case Sig::clicks: {
+                // a click every 50 ms over a continuous noise bed (0.01):
+                // a run of zeros in the output is PCM the path did not
+                // deliver, wherever it falls (the clicks cover 2%)
                 const int64_t n = i / kClickPeriod, k = i % kClickPeriod;
-                if (k >= kClickLen) return 0.f;
+                const float bed = 0.01f * hashNoise(i, who + 101);
+                if (k >= kClickLen) return bed;
                 const double a = 0.2 + 0.1 * double(n % kLevels);
-                return float(a * 0.5 * (1 - std::cos(2 * kPi * (double(k) + 0.5) / kClickLen)));
+                return bed + float(a * 0.5 * (1 - std::cos(2 * kPi * (double(k) + 0.5) / kClickLen)));
             }
             case Sig::sine: return float(0.5 * std::sin(2 * kPi * freq * t));
             case Sig::sweep: {
@@ -181,6 +188,10 @@ struct PairStats {
     // playability
     bool started = false;
     uint64_t gapFrames = 0, gapEvents = 0, curGap = 0, maxGap = 0;
+    // zero runs (>= 16 samples) in the output after start: undelivered PCM
+    uint64_t zeroRun = 0, zeroFrames = 0, zeroEvents = 0, maxZero = 0;
+    SinkStats atWarm;
+    bool warmSnap = false;
     double fillSum = 0, fillMin = 9, fillMax = -9;
     uint64_t fillN = 0;
     // quality
@@ -278,6 +289,8 @@ int main(int argc, char** argv) {
     simnet.delay = num("net_ms", 0.3) / 1000.0;
     simnet.jitter = num("jitter_ms", 0.5) / 1000.0;
     simnet.loss = num("loss", 0);
+    const uint64_t seed = uint64_t(num("seed", 1));
+    simnet.rng = Rng(7 + seed * 1000);
     if (kv.count("burst")) {
         double s = 0, ms = 0;
         std::sscanf(kv["burst"].c_str(), "%lf:%lf", &s, &ms);
@@ -297,13 +310,14 @@ int main(int argc, char** argv) {
     std::vector<PairStats> ps(size_t(n * n));
     auto P = [&](int from, int to) -> PairStats& { return ps[size_t(from * n + to)]; };
     const bool quality = gen.sig != Sig::clicks;
+    if (quality) gen.noiseUntil = int64_t((warm - 0.2) * sr);
     const int64_t maxClicks = int64_t(secs * sr / kClickPeriod) + 8;
     for (auto& s : ps) {
         s.seen.assign(size_t(maxClicks), 0);
         if (quality) s.out.reserve(size_t(secs * sr) + 4096);
     }
 
-    Rng sizes(11);
+    Rng sizes(11 + seed * 1000);
     std::vector<float> in(size_t(dev) * 4), out(size_t(dev) * 4);
     std::vector<char> stalled(size_t(n), 0), rebuffered(size_t(n), 0);
     double cpu = 0;
@@ -361,6 +375,25 @@ int main(int argc, char** argv) {
                     s.maxGap = std::max(s.maxGap, s.curGap);
                 } else {
                     s.curGap = 0;
+                }
+            }
+            if (!s.warmSnap && now >= warm) {
+                s.atWarm = parts[size_t(p)]->stats(q);
+                s.warmSnap = true;
+            }
+            if (s.started && now >= warm && !quality) {
+                for (int k = 0; k < frames; ++k) {
+                    if (out[size_t(k)] == 0.f) {
+                        if (++s.zeroRun == 16) {
+                            ++s.zeroEvents;
+                            s.zeroFrames += 16;
+                        } else if (s.zeroRun > 16) {
+                            ++s.zeroFrames;
+                        }
+                        s.maxZero = std::max(s.maxZero, s.zeroRun);
+                    } else {
+                        s.zeroRun = 0;
+                    }
                 }
             }
             if (quality) {
@@ -444,7 +477,8 @@ int main(int argc, char** argv) {
                 pc.resampleMethod, int(pc.resend), simnet.delay * 1000, simnet.jitter * 1000, simnet.loss, secs, sig.c_str(),
                 stallP, stallAt, stallMs, rebufP, rebufAt, rebufDev);
     std::vector<double> allLat, allAoo;
-    uint64_t exp = 0, det = 0, cor = 0, dup = 0, gapF = 0, gapE = 0, maxGap = 0;
+    double latEnd = -1;  // worst pair's median over its last 40 clicks (2 s): after a fault
+    uint64_t exp = 0, det = 0, cor = 0, dup = 0, gapF = 0, gapE = 0, maxGap = 0, zF = 0, zE = 0, maxZ = 0;
     SinkStats tot;
     bool fail = false;
     double worstSnr = 1e9, worstP5 = 1e9;
@@ -452,7 +486,17 @@ int main(int argc, char** argv) {
         for (int from = 0; from < n; ++from) {
             if (from == to) continue;
             auto& s = P(from, to);
-            const auto& st = parts[size_t(to)]->stats(from);
+            // AOO counters after warm-up (the start-up is not judged)
+            SinkStats st = parts[size_t(to)]->stats(from);
+            st.lost -= s.atWarm.lost;
+            st.resent -= s.atWarm.resent;
+            st.dropped -= s.atWarm.dropped;
+            st.stops -= s.atWarm.stops;
+            st.underruns -= s.atWarm.underruns;
+            st.xrun -= s.atWarm.xrun;
+            zF += s.zeroFrames;
+            zE += s.zeroEvents;
+            maxZ = std::max(maxZ, s.maxZero);
             tot.lost += st.lost;
             tot.resent += st.resent;
             tot.dropped += st.dropped;
@@ -479,6 +523,8 @@ int main(int argc, char** argv) {
                 det += found;
                 cor += s.corrupt;
                 dup += s.dup;
+                std::vector<double> tail(s.lat.size() > 40 ? s.lat.end() - 40 : s.lat.begin(), s.lat.end());
+                latEnd = std::max(latEnd, pct(tail, 50));
                 std::vector<double> aoo;
                 for (size_t k = 0; k < s.lat.size() && k < s.inWait.size(); ++k)
                     aoo.push_back(s.lat[k] - s.inWait[k] - s.outWait[k] - simnet.delay * 1000 - simnet.jitter * 500);
@@ -486,27 +532,48 @@ int main(int argc, char** argv) {
                 allAoo.insert(allAoo.end(), aoo.begin(), aoo.end());
                 std::printf("pair %d->%d clicks=%llu/%llu corrupt=%llu dup=%llu lat_ms p50=%.3f p95=%.3f p99=%.3f max=%.3f "
                             "in_wait_ms=%.3f out_wait_ms=%.3f aoo_ms=%.3f gap_frames=%llu gap_events=%llu max_gap_ms=%.3f "
-                            "fill=%.3f[%.3f,%.3f] lost=%llu resent=%llu dropped=%llu stops=%llu underruns=%llu xrun=%llu\n",
+                            "zero_frames=%llu zero_events=%llu max_zero_ms=%.3f fill=%.3f[%.3f,%.3f] lost=%llu resent=%llu dropped=%llu stops=%llu underruns=%llu xrun=%llu\n",
                             from, to, (unsigned long long)found, (unsigned long long)s.expected, (unsigned long long)s.corrupt,
                             (unsigned long long)s.dup, pct(s.lat, 50), pct(s.lat, 95), pct(s.lat, 99), pct(s.lat, 100),
                             pct(s.inWait, 50), pct(s.outWait, 50), pct(aoo, 50), (unsigned long long)s.gapFrames,
-                            (unsigned long long)s.gapEvents, double(s.maxGap) * 1000.0 / sr, fill, s.fillN ? s.fillMin : -1,
+                            (unsigned long long)s.gapEvents, double(s.maxGap) * 1000.0 / sr, (unsigned long long)s.zeroFrames,
+                            (unsigned long long)s.zeroEvents, double(s.maxZero) * 1000.0 / sr, fill, s.fillN ? s.fillMin : -1,
                             s.fillN ? s.fillMax : -1, (unsigned long long)st.lost, (unsigned long long)st.resent,
                             (unsigned long long)st.dropped, (unsigned long long)st.stops, (unsigned long long)st.underruns,
                             (unsigned long long)st.xrun);
             } else {
-                // Quality: per 20 ms window of output after warm-up, the
+                // Quality: per 5 ms window of output after warm-up, the
                 // residual against the sender's input at the best
-                // fractional lag (tracked; Catmull-Rom interpolation).
-                const int W = sr / 50;
+                // fractional lag (tracked; 32-tap Hann-windowed sinc
+                // interpolation, golden-section refinement to 1e-4 sample).
+                // The analyser's own floor: a lag that moves within one
+                // window (100 ppm: 0.024 samples) is not followed.
+                const int W = sr / 200;
                 const int64_t start = int64_t(warm * sr);
-                auto ref = [&](double x) {  // sender input at fractional index x
-                    const int64_t i = int64_t(std::floor(x));
-                    const double f = x - double(i);
-                    const double y0 = gen(i - 1, from), y1 = gen(i, from), y2 = gen(i + 1, from), y3 = gen(i + 2, from);
-                    return y1 + 0.5 * f * (y2 - y0 + f * (2 * y0 - 5 * y1 + 4 * y2 - y3 + f * (3 * (y1 - y2) + y3 - y0)));
+                const int64_t total = int64_t(s.out.size());
+                std::vector<float> x(size_t(total + 64));
+                for (int64_t i = 0; i < total + 64; ++i) x[size_t(i)] = gen(i, from);
+                auto xi = [&](int64_t i) { return i >= 0 && i < total + 64 ? double(x[size_t(i)]) : 0.0; };
+                auto ref = [&](double t) {  // sender input at fractional index t
+                    const int64_t i = int64_t(std::floor(t));
+                    const double f = t - double(i);
+                    if (f < 1e-12) return xi(i);
+                    double v = 0;
+                    for (int k = -15; k <= 16; ++k) {
+                        const double d = double(k) - f, w = 0.5 * (1 + std::cos(kPi * d / 16.5));
+                        v += xi(i + k) * std::sin(kPi * d) / (kPi * d) * w;
+                    }
+                    return v;
                 };
-                auto err = [&](int64_t j0, double lag) {
+                auto errInt = [&](int64_t j0, int64_t lag) {
+                    double e = 0;
+                    for (int k = 0; k < W; ++k) {
+                        const double r = xi(j0 + k - lag), y = s.out[size_t(j0 + k)];
+                        e += (y - r) * (y - r);
+                    }
+                    return e;
+                };
+                auto errFrac = [&](int64_t j0, double lag) {
                     double e = 0;
                     for (int k = 0; k < W; ++k) {
                         const double r = ref(double(j0 + k) - lag), y = s.out[size_t(j0 + k)];
@@ -522,16 +589,19 @@ int main(int argc, char** argv) {
                 double lag = -1;
                 std::vector<double> snr, lags, times;
                 uint64_t silentWin = 0, badWin = 0;
-                for (int64_t j0 = start; j0 + W + 4 < int64_t(s.out.size()); j0 += W) {
+                // lock on the noise (output 0.1 s before warm-up end), then track
+                for (int64_t j0 = start - int64_t(0.1 * sr); j0 + W + 4 < total; j0 += W) {
+                    const bool judged = j0 >= start;
                     const double en = energy(j0);
                     if (en < 1e-9) {
-                        ++silentWin;
+                        if (judged) ++silentWin;
                         continue;
                     }
-                    auto search = [&](double lo, double hi, double step) {
-                        double best = lag, be = 1e300;
-                        for (double l = lo; l <= hi; l += step) {
-                            const double e = err(j0, l);
+                    auto searchInt = [&](int64_t lo, int64_t hi) {
+                        int64_t best = lo;
+                        double be = 1e300;
+                        for (int64_t l = lo; l <= hi; ++l) {
+                            const double e = errInt(j0, l);
                             if (e < be) {
                                 be = e;
                                 best = l;
@@ -539,14 +609,33 @@ int main(int argc, char** argv) {
                         }
                         return std::make_pair(best, be);
                     };
-                    std::pair<double, double> r;
-                    if (lag < 0) r = search(1, 0.4 * sr, 1);
-                    else r = search(std::floor(lag) - 8, std::floor(lag) + 8, 1);
-                    if (lag >= 0 && 10 * std::log10(en / std::max(r.second, 1e-30)) < 10) r = search(1, 0.4 * sr, 1);
-                    double c = r.first;
-                    r = search(c - 1, c + 1, 0.05);
-                    lag = r.first;
-                    const double db = 10 * std::log10(en / std::max(r.second, 1e-30));
+                    std::pair<int64_t, double> r;
+                    const int64_t maxLag = int64_t(0.4 * sr);
+                    if (lag < 0) r = searchInt(1, maxLag);
+                    else r = searchInt(std::max<int64_t>(1, int64_t(lag) - 4), int64_t(lag) + 5);
+                    if (lag >= 0 && 10 * std::log10(en / std::max(r.second, 1e-30)) < 6 && !judged) r = searchInt(1, maxLag);
+                    double a = double(r.first) - 1, b = double(r.first) + 1;
+                    const double g = 0.6180339887498949;
+                    double c1 = b - g * (b - a), c2 = a + g * (b - a), e1 = errFrac(j0, c1), e2 = errFrac(j0, c2);
+                    while (b - a > 1e-4) {
+                        if (e1 < e2) {
+                            b = c2;
+                            c2 = c1;
+                            e2 = e1;
+                            c1 = b - g * (b - a);
+                            e1 = errFrac(j0, c1);
+                        } else {
+                            a = c1;
+                            c1 = c2;
+                            e1 = e2;
+                            c2 = a + g * (b - a);
+                            e2 = errFrac(j0, c2);
+                        }
+                    }
+                    lag = 0.5 * (a + b);
+                    const double ef = std::min(errFrac(j0, lag), r.second);
+                    const double db = 10 * std::log10(en / std::max(ef, 1e-30));
+                    if (!judged) continue;
                     snr.push_back(db);
                     lags.push_back(lag);
                     times.push_back(double(j0) / sr);
@@ -569,6 +658,60 @@ int main(int argc, char** argv) {
                     slope = sxx > 0 ? sxy / sxx / sr * 1e6 : 0;
                 }
                 const double expectSlope = (ppm[size_t(to)] - ppm[size_t(from)]);  // ppm, index lag drift
+                if (gen.sig == Sig::sine) {
+                    // Sine: no lag needed. Per 20 ms window the phase at the
+                    // nominal frequency (I/Q) gives the frequency deviation
+                    // (pitch, ppm; expected: sender ppm - receiver ppm, the
+                    // true-time tone in receiver frames); a sine fitted at
+                    // the window's own frequency gives THD+N.
+                    const int W2 = sr / 50;
+                    std::vector<double> ph, fdev, thd;
+                    for (int64_t j0 = start; j0 + W2 <= total; j0 += W2) {
+                        double I = 0, Q = 0;
+                        for (int k = 0; k < W2; ++k) {
+                            const double w = 2 * kPi * gen.freq * double(j0 + k) / sr;
+                            I += s.out[size_t(j0 + k)] * std::cos(w);
+                            Q += s.out[size_t(j0 + k)] * std::sin(w);
+                        }
+                        ph.push_back(std::atan2(Q, I));
+                    }
+                    for (size_t k = 1; k < ph.size(); ++k) {
+                        double d = ph[k] - ph[k - 1];
+                        while (d > kPi) d -= 2 * kPi;
+                        while (d < -kPi) d += 2 * kPi;
+                        fdev.push_back(-d / (2 * kPi * gen.freq * W2 / sr) * 1e6);  // ppm
+                    }
+                    for (size_t k = 1; k + 1 < ph.size(); ++k) {
+                        const int64_t j0 = start + int64_t(k) * W2;
+                        const double f = gen.freq * (1 + fdev[k] * 1e-6);
+                        double cc = 0, ss = 0, cs = 0, yc = 0, ys = 0, yy = 0;
+                        for (int i = 0; i < W2; ++i) {
+                            const double w = 2 * kPi * f * double(i) / sr, c = std::cos(w), sn = std::sin(w), y = s.out[size_t(j0 + i)];
+                            cc += c * c;
+                            ss += sn * sn;
+                            cs += c * sn;
+                            yc += y * c;
+                            ys += y * sn;
+                            yy += y * y;
+                        }
+                        const double dt = cc * ss - cs * cs;
+                        const double a = (yc * ss - ys * cs) / dt, b = (ys * cc - yc * cs) / dt;
+                        const double res = std::max(yy - a * yc - b * ys, 1e-30);
+                        thd.push_back(10 * std::log10(yy / res));
+                    }
+                    double mean = 0, sd = 0, mx = 0;
+                    for (double d : fdev) mean += d;
+                    mean /= double(std::max<size_t>(1, fdev.size()));
+                    for (double d : fdev) {
+                        sd += (d - mean) * (d - mean);
+                        mx = std::max(mx, std::fabs(d - (ppm[size_t(from)] - ppm[size_t(to)])));
+                    }
+                    sd = std::sqrt(sd / double(std::max<size_t>(1, fdev.size())));
+                    std::printf("sine %d->%d freq=%g pitch_ppm mean=%.1f sd=%.1f max_err=%.1f expected=%.1f thdn_db p50=%.1f p5=%.1f "
+                                "min=%.1f\n",
+                                from, to, gen.freq, mean, sd, mx, ppm[size_t(from)] - ppm[size_t(to)], pct(thd, 50), pct(thd, 5),
+                                pct(thd, 0));
+                }
                 worstSnr = std::min(worstSnr, pct(snr, 0));
                 worstP5 = std::min(worstP5, pct(snr, 5));
                 std::printf("pair %d->%d snr_db p50=%.1f p5=%.1f min=%.1f windows=%zu below30=%llu silent=%llu lag=%.2f "
@@ -588,15 +731,17 @@ int main(int argc, char** argv) {
 #endif
     const double cpuUs = callbacks ? cpu / CLOCKS_PER_SEC * 1e6 / double(callbacks) : 0;
     if (!quality) {
-        fail = det < exp || cor > 0 || gapE > 0;
+        fail = det < exp || cor > 0 || gapE > 0 || zE > 0;
         std::printf("result impl=%s n=%d dev=%d net=%d buf_ms=%g clicks=%llu/%llu corrupt=%llu dup=%llu lat_ms p50=%.3f "
-                    "p95=%.3f p99=%.3f max=%.3f aoo_ms_p50=%.3f gap_frames=%llu gap_events=%llu max_gap_ms=%.3f lost=%llu "
+                    "p95=%.3f p99=%.3f max=%.3f lat_end_ms=%.3f aoo_ms_p50=%.3f gap_frames=%llu gap_events=%llu max_gap_ms=%.3f zero_frames=%llu "
+                    "zero_events=%llu max_zero_ms=%.3f lost=%llu "
                     "resent=%llu dropped=%llu stops=%llu underruns=%llu net_sent=%llu net_lost=%llu cpu_us_per_callback=%.2f "
                     "sim_s=%.2f peak_rss_kb=%ld verdict=%s\n",
                     implName(), n, dev, net, pc.bufferMs, (unsigned long long)det, (unsigned long long)exp,
                     (unsigned long long)cor, (unsigned long long)dup, pct(allLat, 50), pct(allLat, 95), pct(allLat, 99),
-                    pct(allLat, 100), pct(allAoo, 50), (unsigned long long)gapF, (unsigned long long)gapE,
-                    double(maxGap) * 1000.0 / sr, (unsigned long long)tot.lost, (unsigned long long)tot.resent,
+                    pct(allLat, 100), latEnd, pct(allAoo, 50), (unsigned long long)gapF, (unsigned long long)gapE,
+                    double(maxGap) * 1000.0 / sr, (unsigned long long)zF, (unsigned long long)zE, double(maxZ) * 1000.0 / sr,
+                    (unsigned long long)tot.lost, (unsigned long long)tot.resent,
                     (unsigned long long)tot.dropped, (unsigned long long)tot.stops, (unsigned long long)tot.underruns,
                     (unsigned long long)simnet.sent, (unsigned long long)simnet.lost, cpuUs, wall, rss, fail ? "fail" : "pass");
     } else {

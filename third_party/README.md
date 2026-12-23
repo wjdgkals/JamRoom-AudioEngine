@@ -11,6 +11,17 @@
 | 받는 방법 | `git init` → `git fetch --depth 1 origin <커밋>` → `checkout FETCH_HEAD` (`cmake/SonoBus.cmake`) |
 | 오프라인 | `-DJAE_SONOBUS_SOURCE=<같은 커밋의 사본>` |
 
+## 연구 옵션: 공식 AOO (Stage 4.5.5h, 기본 꺼짐)
+
+| 항목 | 값 |
+|---|---|
+| 저장소 | https://github.com/Spacechild1/aoo.git (원 저장소 git.iem.at는 이 환경의 프록시가 막아 GitHub 미러와의 일치를 확인하지 못함) |
+| 커밋 | `dc2a5be2962ba02d6cebe297f31f2774f34e7bc7` (태그 v2.0-pre4, 2024-10-11) |
+| 켜는 방법 | `-DJAE_AOO_OFFICIAL=ON` (오프라인: `-DJAE_AOO_OFFICIAL_SOURCE=<같은 커밋의 사본>`), `cmake/AooOfficial.cmake` |
+| 사용처 | `aoobench_official`만. 엔진과 다른 대상은 기존 AOO를 쓴다(두 라이브러리는 같은 심볼을 정의하므로 한 실행 파일에 하나만 링크) |
+| 빌드 | 원본 CMake, `AOO_NET=OFF`, `AOO_USE_OPUS=OFF`, 수정 없음 |
+| 체크섬 | `manifests/aoo_official.sha256`(103개: LICENSE, 최상위 CMake와 `cmake/`, `include/`, `aoo/` CMake와 `src/`, `common/`, oscpack). 재생성: `python3 third_party/make_manifest.py --official <사본> third_party/manifests` |
+
 ## 체크섬
 
 - `manifests/aoo.sha256`(49개): AOO `LICENSE`, `lib/` 전체, oscpack 전체. 모든 구성에서 검사한다.

@@ -13,6 +13,10 @@ on:
         description: Also run the multi-participant real-time series (multi.yml, Stage 4.5.5d; 4.5.5e fault and churn series)
         type: boolean
         default: false
+      aoo:
+        description: Stage 4.5.5h legacy vs official AOO comparison, Linux and Windows (aoo-compare.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -76,3 +80,7 @@ jobs:
     uses: ./.github/workflows/multi.yml
     with:
       os_list: '["ubuntu-24.04"]'
+
+  aoo:
+    if: ${{ inputs.aoo }}
+    uses: ./.github/workflows/aoo-compare.yml
