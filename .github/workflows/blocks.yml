@@ -30,6 +30,10 @@ on:
       repeats:
         type: string
         default: "3"
+      extra:
+        description: "extra p2multi keys for every run (e.g. vdev_spin_us=300)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -49,6 +53,7 @@ jobs:
       CANDIDATES: ${{ inputs.candidates }}
       LONG: ${{ inputs.long }}
       REPEATS: ${{ inputs.repeats }}
+      EXTRA: ${{ inputs.extra }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -70,8 +75,14 @@ jobs:
           run() {  # name participants seconds dev block lead aoo extra...
             local name="$1" n="$2" sec="$3" dev="$4" blk="$5" lead="$6" aoo="$7"; shift 7
             local out="logs/$name.txt" rc=0
-            "$bin" --allow-loopback-and-recover "$n" "$sec" dev="$dev" block="$blk" lead="$lead" aoo_ms="$aoo" "$@" > "$out" 2>&1 || rc=$?
+            # shellcheck disable=SC2086
+            "$bin" --allow-loopback-and-recover "$n" "$sec" dev="$dev" block="$blk" lead="$lead" aoo_ms="$aoo" "$@" $EXTRA > "$out" 2>&1 || rc=$?
             echo "run=$name n=$n seconds=$sec dev=$dev block=$blk lead=$lead aoo_ms=$aoo rc=$rc $(grep -E '^summary' "$out" | head -1)" | tee -a runs.log
+            # failure classes in the job log (artifacts may not be reachable): summed slot counters after Recover,
+            # worst virtual device callback entry lateness
+            awk -v name="$name" '/^pair /{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]~/^slot_.*_after$/) s[a[1]]+=a[2]}}
+              /^vdev /{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="entry_late_max_us" && a[2]>m) m=a[2]; if(a[1]=="entry_late_over_2ms") o+=a[2]}}
+              END{printf "  classes %s", name; for(k in s) printf " %s=%d", k, s[k]; printf " entry_late_max_us=%d entry_late_over_2ms=%d\n", m, o}' "$out" | tee -a runs.log
             # per pair: delivery and failure classes (the artifact may not be reachable)
             grep -E '^(pair |vdev|process)' "$out" | sed "s/^/  $name /" | cut -c1-400 >> pairs.log || true
             [ $rc -eq 0 ]
