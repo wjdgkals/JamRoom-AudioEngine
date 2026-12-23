@@ -589,8 +589,13 @@ int main(int argc, char** argv) {
                 double lag = -1;
                 std::vector<double> snr, lags, times;
                 uint64_t silentWin = 0, badWin = 0;
-                // lock on the noise (output 0.1 s before warm-up end), then track
-                for (int64_t j0 = start - int64_t(0.1 * sr); j0 + W + 4 < total; j0 += W) {
+                // Lock on the noise, then track. The input is noise before
+                // warm - 0.2 s; the lock starts at output warm - 0.4 s, so
+                // the first windows are noise for any latency under 0.2 s.
+                // (4.5.5h locked at output warm - 0.1 s: already the test
+                // signal for a 13 ms path, and on a tonal signal it could
+                // lock on a wrong period - CP6 of 4.5.5i, docs/ASIO_FIRST_455I.md.)
+                for (int64_t j0 = start - int64_t(0.4 * sr); j0 + W + 4 < total; j0 += W) {
                     const bool judged = j0 >= start;
                     const double en = energy(j0);
                     if (en < 1e-9) {
@@ -658,6 +663,24 @@ int main(int argc, char** argv) {
                     slope = sxx > 0 ? sxy / sxx / sr * 1e6 : 0;
                 }
                 const double expectSlope = (ppm[size_t(to)] - ppm[size_t(from)]);  // ppm, index lag drift
+                // 4.5.5i CP6: raw output and the tracked lag for offline checks
+                // (dump=<prefix>: <prefix>.<from>to<to>.out.f32, .lag.csv).
+                if (kv.count("dump")) {
+                    const std::string pre = kv["dump"] + "." + std::to_string(from) + "to" + std::to_string(to);
+                    if (std::FILE* f = std::fopen((pre + ".out.f32").c_str(), "wb")) {
+                        std::fwrite(s.out.data(), sizeof(float), s.out.size(), f);
+                        std::fclose(f);
+                    }
+                    if (std::FILE* f = std::fopen((pre + ".in.f32").c_str(), "wb")) {
+                        std::fwrite(x.data(), sizeof(float), x.size(), f);
+                        std::fclose(f);
+                    }
+                    if (std::FILE* f = std::fopen((pre + ".lag.csv").c_str(), "w")) {
+                        std::fprintf(f, "t,lag,snr_db\n");
+                        for (size_t k = 0; k < lags.size(); ++k) std::fprintf(f, "%.6f,%.6f,%.3f\n", times[k], lags[k], snr[k]);
+                        std::fclose(f);
+                    }
+                }
                 if (gen.sig == Sig::sine) {
                     // Sine: no lag needed. Per 20 ms window the phase at the
                     // nominal frequency (I/Q) gives the frequency deviation

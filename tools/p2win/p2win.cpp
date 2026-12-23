@@ -6,6 +6,11 @@
 // a real device (see docs/PC_TEST_GUIDE.md).
 //
 //   p2win list
+//   p2win probe type=asio device="<exact name>" [rate=48000 buffer=128 inputs=1]
+//     (4.5.5i) opens the device without starting it (no callback, no sound)
+//     and prints what the driver negotiated and offers: sample rates, buffer
+//     sizes, input/output latency it reports, bit depth, channel names
+//     (console only), then closes it.
 //   p2win run --allow-loopback-and-recover type=wasapi-shared device="<exact output name>" [key=value ...]
 //
 // One process, two P2 engines over loopback UDP (127.0.0.1) only:
@@ -24,6 +29,13 @@
 //   inputs=0|1  first_out=0  first_in=0  input=ident|tone|silence|device
 //   level_db=-30 (synthetic level and B's signal; clamped to -60..-12)
 //   lead=2  block=256  aoo_ms=10  seconds=120  log=<file>  status_s=2
+//   buffers=64,128,256 (4.5.5i: `b` reopens the device at the next size in
+//     this list; output locked again until `r`)
+// 4.5.5i: the log records the driver's reported input/output latency at
+// every open, and at the end the callback timeline (sizes, intervals, late
+// callbacks) and a one-way estimate: the engine path A->B plus the driver's
+// input and output latency (the peer assumed on the same driver and buffer;
+// network delay not included).
 #ifndef _WIN32
 #error "Windows only (Linux uses tools/p2dev.cpp)"
 #endif
@@ -46,6 +58,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace jamroom::audio;
 using namespace jamroom::audio::p2;
@@ -90,9 +103,55 @@ int list() {
         auto type = makeType(t);
         if (!type) { std::printf("type=%s not available in this build\n", t); continue; }
         type->scanForDevices();
-        for (const auto& n : type->getDeviceNames(false)) std::printf("type=%s output=\"%s\"\n", t, n.toRawUTF8());
-        for (const auto& n : type->getDeviceNames(true)) std::printf("type=%s input=\"%s\"\n", t, n.toRawUTF8());
+        const auto outs = type->getDeviceNames(false), ins = type->getDeviceNames(true);
+        std::printf("type=%s available outputs=%d inputs=%d\n", t, outs.size(), ins.size());  // 4.5.5i: also with no device
+        for (const auto& n : outs) std::printf("type=%s output=\"%s\"\n", t, n.toRawUTF8());
+        for (const auto& n : ins) std::printf("type=%s input=\"%s\"\n", t, n.toRawUTF8());
     }
+    return 0;
+}
+
+std::vector<int> intList(const std::string& s) {
+    std::vector<int> v;
+    std::size_t a = 0;
+    while (a < s.size()) {
+        const auto b = std::min(s.find(',', a), s.size());
+        if (b > a) v.push_back(std::atoi(s.substr(a, b - a).c_str()));
+        a = b + 1;
+    }
+    return v;
+}
+
+// Opens the device without starting it: nothing is rendered or captured.
+int probe(int argc, char** argv) {
+    std::map<std::string, std::string> kv{{"type", ""}, {"device", ""}, {"input_device", ""}, {"rate", "48000"},
+                                          {"buffer", "128"}, {"inputs", "0"}, {"first_out", "0"}, {"first_in", "0"}};
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        const auto eq = a.find('=');
+        if (eq == std::string::npos || !kv.count(a.substr(0, eq))) { std::fprintf(stderr, "unknown argument %s\n", argv[i]); return 1; }
+        kv[a.substr(0, eq)] = a.substr(eq + 1);
+    }
+    auto type = makeType(kv["type"]);
+    if (!type) { std::printf("P2WIN probe error=type %s not available in this build\n", kv["type"].c_str()); return 1; }
+    wl::JuceBackend dev(std::move(type));
+    const wl::DeviceRequest req{kv["device"], unsigned(std::atoi(kv["rate"].c_str())), std::atoi(kv["buffer"].c_str()),
+                                std::atoi(kv["first_out"].c_str()), std::atoi(kv["inputs"].c_str()), std::atoi(kv["first_in"].c_str()),
+                                kv["input_device"]};
+    wl::Negotiated ng{};
+    if (!dev.open(req, ng)) {
+        std::printf("P2WIN probe error=open requested_rate=%u requested_buffer=%d reason=\"%s\"\n", req.rate, req.buffer,
+                    dev.lastError().toRawUTF8());
+        return 1;
+    }
+    const int il = dev.inputLatency(), ol = dev.outputLatency();
+    std::printf("P2WIN probe type=%s requested_rate=%u requested_buffer=%d rate=%.0f buffer=%d outputs=%d exact_outputs=%d inputs=%d "
+                "exact_inputs=%d input_latency_frames=%d (%.2f ms) output_latency_frames=%d (%.2f ms) bit_depth=%d\n",
+                kv["type"].c_str(), req.rate, req.buffer, ng.rate, ng.buffer, ng.outputs, int(ng.exactOutputs), ng.inputs,
+                int(ng.exactInputs), il, ng.rate > 0 ? 1000.0 * il / ng.rate : 0.0, ol, ng.rate > 0 ? 1000.0 * ol / ng.rate : 0.0,
+                dev.bitDepth());
+    dev.details([](const char* key, const juce::String& value) { std::printf("P2WIN probe %s=%s\n", key, value.toRawUTF8()); });
+    dev.close();
     return 0;
 }
 
@@ -110,6 +169,7 @@ const char* stateName(wl::DeviceState s) {
 int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI juceInit;
     if (argc >= 2 && std::string(argv[1]) == "list") return list();
+    if (argc >= 2 && std::string(argv[1]) == "probe") return probe(argc, argv);
     if (argc < 3 || std::string(argv[1]) != "run" || std::string(argv[2]) != "--allow-loopback-and-recover") {
         std::fprintf(stderr, "usage: p2win list | p2win run --allow-loopback-and-recover type=... device=... [key=value ...]\n");
         return 1;
@@ -117,7 +177,7 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> kv{{"type", ""}, {"device", ""}, {"input_device", ""}, {"rate", "48000"},
                                           {"buffer", "256"}, {"inputs", "0"}, {"first_out", "0"}, {"first_in", "0"},
                                           {"input", "ident"}, {"level_db", "-30"}, {"lead", "2"}, {"block", "256"},
-                                          {"aoo_ms", "10"}, {"seconds", "120"}, {"log", ""}, {"status_s", "2"}};
+                                          {"aoo_ms", "10"}, {"seconds", "120"}, {"log", ""}, {"status_s", "2"}, {"buffers", ""}};
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         const auto eq = a.find('=');
@@ -182,6 +242,19 @@ int main(int argc, char** argv) {
     }
     const auto& ng = A.session().negotiated();
     log.line("P2WIN device_open rate=%.0f buffer=%d outputs=%d inputs=%d\n", ng.rate, ng.buffer, ng.outputs, ng.inputs);
+    int inLat = -1, outLat = -1;
+    const auto logDriver = [&] {
+        const auto& g = A.session().negotiated();
+        inLat = real.inputLatency();
+        outLat = real.outputLatency();
+        log.line("P2WIN driver rate=%.0f buffer=%d input_latency_frames=%d (%.2f ms) output_latency_frames=%d (%.2f ms) bit_depth=%d\n",
+                 g.rate, g.buffer, inLat, g.rate > 0 ? 1000.0 * inLat / g.rate : 0.0, outLat, g.rate > 0 ? 1000.0 * outLat / g.rate : 0.0,
+                 real.bitDepth());
+    };
+    logDriver();
+    const std::vector<int> buffers = intList(kv["buffers"]);
+    std::size_t bufAt = buffers.size() - 1;
+    for (std::size_t i = 0; i < buffers.size(); ++i) if (buffers[i] == ra.buffer) bufAt = i;
     if (B.open(rb) != wl::OpenError::none) { log.line("P2WIN error=virtual open\n"); return 1; }
     A.start();
     B.start();
@@ -232,6 +305,17 @@ int main(int argc, char** argv) {
             log.line("P2WIN t=%.3f restart %s generation=%llu (output locked: type r)\n", t, eng::openErrorName(e),
                      (unsigned long long)A.generation());
             break;
+        case 'b':
+            if (buffers.empty()) { log.line("P2WIN t=%.3f no buffers= list\n", t); break; }
+            bufAt = (bufAt + 1) % buffers.size();
+            ra.buffer = buffers[bufAt];
+            A.close();
+            e = A.open(ra);
+            if (e == wl::OpenError::none) A.start();
+            log.line("P2WIN t=%.3f buffer_change requested=%d %s generation=%llu (output locked: type r)\n", t, ra.buffer,
+                     eng::openErrorName(e), (unsigned long long)A.generation());
+            if (e == wl::OpenError::none) logDriver();
+            break;
         case 'q': quit = true; break;
         case 'i': nextStatus = now; break;
         default: break;
@@ -269,6 +353,32 @@ int main(int argc, char** argv) {
     measure::print("P2WIN e2e a->b", m);
     if (log.f) measure::print("P2WIN e2e a->b", m, log.f);
     log.line("P2WIN trace_lost a=%llu b=%llu\n", (unsigned long long)trA.lost(), (unsigned long long)trB.lost());
+    // 4.5.5i: A's callback timeline (one core record per callback: host time, frames).
+    {
+        const auto& cl = trA.log[trace::core];
+        std::vector<double> iv;
+        U late = 0, nmin = ~U(0), nmax = 0;
+        const double rate = ng.rate > 0 ? ng.rate : 48000.0;
+        for (std::size_t i = 0; i < cl.count(); ++i) {
+            nmin = std::min<U>(nmin, cl[i].b);
+            nmax = std::max<U>(nmax, cl[i].b);
+            if (!i) continue;
+            const double d = double(cl[i].t - cl[i - 1].t) / 1e6;
+            iv.push_back(d);
+            late += d > 1.5 * 1000.0 * double(cl[i - 1].b) / rate;
+        }
+        std::sort(iv.begin(), iv.end());
+        const auto q = [&](double p) { return iv.empty() ? 0.0 : iv[std::min(iv.size() - 1, std::size_t(p * double(iv.size())))]; };
+        log.line("P2WIN callbacks n=%zu frames=%llu..%llu interval_ms_p50=%.3f p99=%.3f p999=%.3f max=%.3f late_over_1.5x=%llu "
+                 "(restarts and buffer changes included)\n", cl.count(), (unsigned long long)(cl.count() ? nmin : 0),
+                 (unsigned long long)nmax, q(0.5), q(0.99), q(0.999), iv.empty() ? 0.0 : iv.back(), (unsigned long long)late);
+    }
+    if (m.latencyN && inLat >= 0 && outLat >= 0) {
+        const double rate = ng.rate > 0 ? ng.rate : 48000.0;
+        const double il = 1000.0 * inLat / rate, ol = 1000.0 * outLat / rate;
+        log.line("P2WIN estimate one_way_ms_p50=%.2f = engine a->b %.2f + driver input %.2f + driver output %.2f "
+                 "(peer assumed on the same driver and buffer; network delay not included)\n", m.p50 + il + ol, m.p50, il, ol);
+    }
     if (log.f) std::fclose(log.f);
     timeEndPeriod(1);
     WSACleanup();

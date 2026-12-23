@@ -109,6 +109,12 @@ public:
     }
 
     juce::String lastError() const { return lastError_; }
+    // 4.5.5i, owner thread, after open(): what the driver reports (frames;
+    // -1 when no device is open). ASIO drivers include their buffer and any
+    // safety offset in these figures (ASIOGetLatencies).
+    int inputLatency() const { return device_ ? device_->getInputLatencyInSamples() : -1; }
+    int outputLatency() const { return device_ ? device_->getOutputLatencyInSamples() : -1; }
+    int bitDepth() const { return device_ ? device_->getCurrentBitDepth() : -1; }
 
     // 4.5.4a, owner thread, after open(): what the opened device offers
     // (console only: channel and device names are never logged).

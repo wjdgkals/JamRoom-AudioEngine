@@ -86,8 +86,7 @@ jobs:
           $out
           "p2win_list_rc=$rc"
           if ($rc -ne 0) { exit 1 }
-          if (-not ($out -match '^type=asio') -or ($out -match 'type=asio not available')) { "::error::ASIO type missing from the ASIO build"; exit 1 }
-          "asio type present in p2win (outputs listed: $(@($out -match '^type=asio output=').Count))"
+          if (-not ($out -match '^type=asio available')) { "::error::ASIO type missing from the ASIO build"; exit 1 }
       - name: Keep text logs only (no SDK, no patched source, no executable)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2

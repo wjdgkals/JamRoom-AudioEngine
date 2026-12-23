@@ -8,6 +8,7 @@
 //
 //   p2multi --allow-loopback-and-recover PARTICIPANTS SECONDS [key=value ...]
 //     lead=2  block=256  aoo_ms=10  wake=sleep|hybrid  amp=0.05
+//     dev=256 (4.5.5i: virtual device callback frames; a list cycles)
 //     mmcss=1 (Windows only: TX/RX workers join MMCSS "Pro Audio", as p2win
 //              does; 0 = normal priority. No effect elsewhere.)
 //     4.5.5e:
@@ -234,6 +235,7 @@ int main(int argc, char** argv) {
     int stallPeer = -1;
     double stallAt = 0, stallMs = 0;
     std::string fault = "none";
+    std::vector<unsigned> devSizes{256};  // 4.5.5i: virtual device callback sizes (cycled)
     double faultMs = 100, faultEvery = 2, loss = 0.05;
     int faultWidth = 1;
     for (int i = 4; i < argc; ++i) {
@@ -244,6 +246,15 @@ int main(int argc, char** argv) {
         if (k == "lead") cfg.lead = unsigned(std::atoi(v.c_str()));
         else if (k == "block") cfg.block = unsigned(std::atoi(v.c_str()));
         else if (k == "aoo_ms") cfg.aooBufferMs = std::atoi(v.c_str());
+        else if (k == "dev") {
+            devSizes.clear();
+            for (std::size_t a = 0; a <= v.size();) {
+                const auto b = std::min(v.find(',', a), v.size());
+                devSizes.push_back(unsigned(std::atoi(v.substr(a, b - a).c_str())));
+                a = b + 1;
+            }
+            for (auto d : devSizes) if (d < 16 || d > maxFrames) { std::fprintf(stderr, "dev 16..%zu\n", maxFrames); return 2; }
+        }
         else if (k == "wake") cfg.wake = v == "hybrid" ? Wake::hybrid : Wake::sleep;
         else if (k == "amp") amp = float(std::atof(v.c_str()));
         else if (k == "mmcss") mmcss = v == "1";
@@ -284,7 +295,7 @@ int main(int argc, char** argv) {
         auto& s = S[std::size_t(i)];
         s.name = "p" + std::to_string(i);
         s.seed = U(1001 + 1000 * i);
-        s.dev = std::make_unique<eng::SimDevice>(std::vector<unsigned>{256});
+        s.dev = std::make_unique<eng::SimDevice>(devSizes);
         s.dev->setInput(3, 0, amp, s.seed);
         s.dev->setSpinUs(spinUs);
         if (i == stallPeer && stallMs > 0) s.dev->setStall(U(stallAt * 187.5), U(stallMs * 1000));
@@ -447,10 +458,10 @@ int main(int argc, char** argv) {
     (void)mmcss;
 #endif
     const P2Engine& e0 = *S[0].eng;
-    std::printf("config participants=%d seconds=%.0f lead=%u block=%u aoo_ms=%d wake=%s amp=%g peers_per_engine=%d mmcss=%d "
+    std::printf("config participants=%d seconds=%.0f dev=%u lead=%u block=%u aoo_ms=%d wake=%s amp=%g peers_per_engine=%d mmcss=%d "
                 "mmcss_threads=%u/%d fault=%s fault_ms=%g fault_every=%g fault_width=%d loss=%g faults=%zu churn=%d conceal=%d "
                 "resync_blocks=%u reset_on_resume=%d ramp_frames=%u occ=%d occ_max_ppm=%g vdev_spin_us=%llu win_s=%g growth_limit_ms=%g signed_lag=%d xval=%d vdev_stall=%d:%g:%g\n",
-                n, seconds, cfg.lead, cfg.block, cfg.aooBufferMs, cfg.wake == Wake::hybrid ? "hybrid" : "sleep", double(amp), n - 1,
+                n, seconds, devSizes[0], cfg.lead, cfg.block, cfg.aooBufferMs, cfg.wake == Wake::hybrid ? "hybrid" : "sleep", double(amp), n - 1,
                 mmcssAsked, mmcssThreads, 2 * engines, fault.c_str(), faultMs, faultEvery, faultWidth, faultMode == 3 ? loss : 0.0,
                 faults.size(), int(churn), int(cfg.recovery.conceal), e0.resyncBlocks(), int(cfg.recovery.resetOnResume),
                 e0.config().recovery.rampFrames, cfg.occupancy.mode, cfg.occupancy.maxPpm, (ull)spinUs, winS, growthLimit, int(signedLag), int(xval), stallPeer, stallAt, stallMs);

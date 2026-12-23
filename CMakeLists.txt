@@ -177,6 +177,12 @@ if(JAE_BUILD_TOOLS)
         target_link_libraries(p2dev PRIVATE winmm)  # timeBeginPeriod (tools/WinTimer.hpp)
     endif()
     # Stage 4.5.5d: N participants in a full mesh, same fixture and criteria.
+    add_executable(p2lat tools/p2lat.cpp)  # 4.5.5i: latency decomposition, virtual time
+    target_link_libraries(p2lat PRIVATE jae_engine)
+    target_compile_options(p2lat PRIVATE ${jae_warnings})
+    if(WIN32)
+        target_link_libraries(p2lat PRIVATE ws2_32)
+    endif()
     add_executable(p2multi tools/p2multi.cpp)
     target_link_libraries(p2multi PRIVATE jae_engine)
     target_compile_options(p2multi PRIVATE ${jae_warnings})
