@@ -37,4 +37,5 @@
 
 - 이 저장소의 ASIO 관련 코드는 `JuceWasapi.hpp`의 `makeAsio()`(JUCE 공개 API 호출 1줄)와 `tools/asio/asio_compat.py`(사용자 로컬 사본의 JUCE 파일을 고치는 스크립트)뿐이다. SDK 코드나 헤더는 없다.
 - 둘 다 GPL-3.0-or-later 자체 코드이므로 공개 저장소에 둘 수 있다고 판단한다. `asio_compat.py`는 SDK 원본 ZIP의 해시를 확인할 뿐 SDK 내용을 담지 않는다.
-- CI는 `JAE_ASIO=OFF`로만 빌드한다. 공식 SDK를 자동으로 받지 않는다.
+- Stage 4.5.5i부터 CI 하나가 ASIO를 켠 빌드를 확인한다(`asio.yml`, `windows.yml`의 입력 `asio`). 실행기가 Steinberg 공식 주소(`https://www.steinberg.net/asiosdk`)에서 SDK ZIP을 실행기 임시 폴더로 받아 고정 SHA-256(`ef5c3d2d…d8da6`, ASIO 2.3)과 GPLv3 고지 파일 존재를 확인한 뒤 GPLv3 옵션으로 사용한다. SDK, SDK가 들어간 소스, ASIO 빌드 실행 파일은 커밋하지도 Artifact로 올리지도 않는다(텍스트 로그만). 다른 빌드(`msvc` 등)는 여전히 `JAE_ASIO=OFF`다.
+- 이 CI 빌드는 "ASIO를 켠 코드가 MSVC에서 컴파일되고 장치 없는 시험을 통과한다"까지만 증명한다. 실행기에는 ASIO 드라이버가 없어 드라이버가 한 번도 로드되지 않는다. 실제 장치 시험은 `docs/ASIO_TEST_GUIDE_KO.md`.

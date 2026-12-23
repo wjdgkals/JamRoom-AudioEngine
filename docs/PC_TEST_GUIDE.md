@@ -1,5 +1,7 @@
 # 실제 Windows PC 시험 안내 (p2win)
 
+> Stage 4.5.5i: ASIO 장치(Ampero II, Scarlett Solo) 시험은 `docs/ASIO_TEST_GUIDE_KO.md`를 따른다(probe, 64/128/256, 버퍼 변경, 드라이버 지연 기록).
+
 이 안내의 모든 단계는 아직 **실행된 적이 없다(NOT TESTED)**. 처음 실행하는 사람이 결과를 기록한다.
 
 원칙:

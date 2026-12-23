@@ -31,6 +31,10 @@
 
 다중 참가자 연속 실행(`multi.yml`, Stage 4.5.5d): 4명 10회, 2·3·6명 각 3회(20 s), 4명 짧은 실행 10회가 모두 통과하면 4명 120 s 1회. Windows에서는 작업자가 MMCSS "Pro Audio"에 들어간다(`p2win`과 같은 구성, `mmcss=0`으로 끔). 기본 브랜치에 없는 워크플로는 API로 직접 실행할 수 없어서, 연구 브랜치에서는 `linux.yml`·`windows.yml`의 입력 `multi`로 재사용 워크플로를 호출한다. 모든 실행을 기록하고 세며, 실패를 재실행으로 덮지 않는다.
 
+Stage 4.5.5i:
+- `windows.yml`의 입력 `asio`가 `asio.yml`을 호출한다. 공식 SDK를 받아(해시·GPLv3 고지 확인) `asio_compat.py`를 적용하고 `-DJAE_ASIO=ON`으로 빌드, 장치 없는 시험(ctest), `windows-juce` 시험, `p2win list`(ASIO 형식 등록 확인)를 실행한다. 텍스트 로그만 올린다. 드라이버 실행은 판정하지 않는다.
+- `linux.yml`의 입력 `blocks`가 `blocks.yml`을 호출한다. Linux·Windows에서 장치 콜백/네트워크 블록 후보(`dev:block:lead:aoo_ms`)를 `p2multi`로 실행한다: 후보마다 2명 3회, 3회 모두 통과하면 4명 3회, 지정 후보는 4명 짧은 실행이 모두 통과할 때만 120 s, 그다음 600 s. 실패 실행도 모두 세고 실패 분류(슬롯 카운터 합, 가상 장치 콜백 진입 지연 최대)를 작업 로그에 남긴다. 입력 `blocks_candidates`, `blocks_long`, `blocks_extra`로 목록과 추가 키를 바꾼다.
+
 Stage 4.5.5h: `linux.yml`의 입력 `aoo`가 `aoo-compare.yml`을 호출한다. Linux와 Windows(MSVC)에서 `-DJAE_AOO_OFFICIAL=ON`으로 두 벤치를 빌드하고, 벤치 시험과 `tools/aoobench/compare.py`의 모든 비교 계열(결정적, 표 형식 텍스트)을 실행한다. 두 벤치는 ASan+UBSan으로도 9개 조건을 실행한다. 공식 AOO의 알려진 vptr 하향 변환 1건(`events.hpp:77`, `docs/AOO_COMPARE_455H.md` 6절)만 허용하며, 다른 보고가 있으면 실패한다.
 
 Stage 4.5.5e: 정상 연속 실행 뒤 같은 작업에서 장애·참가자 교체 묶음(입력 `faults`, 기본 켬)을 따로 판정한다. 4명 gap 100 ms(은닉 끔/켬), gap 500 ms 2명 동시, gap 3 s, backlog 500 ms, 5 % 손실 2 s(은닉 끔/켬), 6명 gap 100 ms, 참가자 교체 3·4(2회)·6명. 2명 장애 실행은 넣지 않는다(유일한 송신자의 공백은 전역 잠금이 계약이며, 결정적 시험 `engine_recovery_allout`이 확인한다). 장애 묶음의 실패도 모두 기록하며, 정상 묶음의 판정과 섞지 않는다.
