@@ -70,6 +70,10 @@ jobs:
       - name: Candidates
         run: |
           mkdir -p logs
+          [ -n "$CANDIDATES" ] || CANDIDATES="256:256:2:10 64:64:1:2 64:64:2:3 64:64:2:5 128:128:1:5 128:128:2:5 64:128:1:5 128:64:2:5"
+          [ -n "$LONG" ] || LONG="256:256:2:10 64:64:2:5 128:128:2:5"
+          [ "$LONG" = "-" ] && LONG=""
+          echo "candidates=$CANDIDATES long=$LONG extra=$EXTRA" | tee -a runner.log
           bin=build/p2multi; [ "$RUNNER_OS" = "Windows" ] && bin=build/Release/p2multi.exe
           if [ "$RUNNER_OS" = "Windows" ]; then echo "cpus=$NUMBER_OF_PROCESSORS" | tee runner.log; else echo "cpus=$(nproc)" | tee runner.log; fi
           run() {  # name participants seconds dev block lead aoo extra...

@@ -21,6 +21,18 @@ on:
         description: Stage 4.5.5i device callback / network block candidates in real time, Linux and Windows (blocks.yml)
         type: boolean
         default: false
+      blocks_candidates:
+        description: "blocks.yml: dev:block:lead:aoo_ms list (empty = its default)"
+        type: string
+        default: ""
+      blocks_long:
+        description: "blocks.yml: 120 s / 600 s candidates (empty = its default, '-' = none)"
+        type: string
+        default: ""
+      blocks_extra:
+        description: "blocks.yml: extra p2multi keys"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -92,3 +104,7 @@ jobs:
   blocks:
     if: ${{ inputs.blocks }}
     uses: ./.github/workflows/blocks.yml
+    with:
+      candidates: ${{ inputs.blocks_candidates }}
+      long: ${{ inputs.blocks_long }}
+      extra: ${{ inputs.blocks_extra }}
