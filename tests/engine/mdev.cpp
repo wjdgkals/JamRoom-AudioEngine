@@ -2449,7 +2449,24 @@ int main(int argc, char** argv) {
             expect(on.gaps == 1 && on.open && on.b.src[1].failed == 0, "trim-resync-phase: one interruption, datagrams 4 ms late after the return cost nothing");
         }
     };
+    // Late bursts that keep coming (found in review): a stream that returned
+    // without the surplus block dropped out at every one of them (14 and 20
+    // interruptions; without the option the block came back and absorbed them).
+    tests["trim-resync-burst"] = [resyncRun] {
+        struct { unsigned block, lead; int aoo; double ms, every, from; bool outage; } const cases[]{
+            {256, 2, 10, 18, 0.7, 11.5, false}, {128, 3, 5, 14, 2.0, 13.5, true}, {256, 2, 10, 18, 2.5, 13.5, true}, {128, 3, 5, 14, 0.7, 13.5, true}};
+        for (const auto& c : cases) {
+            std::vector<Rule> rules;
+            if (c.outage) rules.push_back({1, 11.0, 11.1, 1, 0});
+            for (double t = c.from; t < 48; t += c.every) rules.push_back({1, t, t + c.ms / 1000, 2, 0});
+            const auto off = resyncRun(c.block, c.lead, c.aoo, false, rules, 0, 11, 45, 2000), on = resyncRun(c.block, c.lead, c.aoo, true, rules, 0, 11, 45, 2000);
+            std::printf("INFO trim-resync-burst %u: %g ms late every %g s: interruptions off %llu, on %llu, lag off %ld, on %ld\n", c.block, c.ms, c.every,
+                        (unsigned long long)off.gaps, (unsigned long long)on.gaps, off.b.src[1].lag, on.b.src[1].lag);
+            expect(on.gaps <= off.gaps + 2 && on.open && clean(on.b.src[1]), "trim-resync-burst: at most two more interruptions than without the option, then steady");
+        }
+    };
     // Jittery arrivals (some datagrams 7 ms late all the time), three outages.
+    // From the second on (within 30 s) the stream keeps the surplus block.
     tests["trim-resync-repeat"] = [resyncRun] {
         std::vector<Rule> rules{{1, 11.0, 11.1, 1, 0}, {1, 13.0, 13.1, 1, 0}, {1, 15.0, 15.1, 1, 0}};
         for (double t = 1; t < 18; t += 0.037) rules.push_back({1, t, t + 0.007, 2, 0});
@@ -2457,7 +2474,7 @@ int main(int argc, char** argv) {
         std::printf("INFO trim-resync-repeat: lag off %ld -> %ld, on %ld -> %ld, interruptions %llu/%llu\n", off.a.src[1].lag, off.b.src[1].lag,
                     on.a.src[1].lag, on.b.src[1].lag, (unsigned long long)off.gaps, (unsigned long long)on.gaps);
         expect(on.gaps == 3 && on.open && clean(on.b.src[1]), "trim-resync-repeat: interrupted by the three outages only, heard afterwards");
-        expect(on.b.src[1].lag <= on.a.src[1].lag + 2 && on.b.src[1].lag <= off.b.src[1].lag + 2, "trim-resync-repeat: the delay does not grow over the outages");
+        expect(on.b.src[1].lag <= on.a.src[1].lag + 258 && on.b.src[1].lag <= off.b.src[1].lag + 2, "trim-resync-repeat: at most one block later, never later than without the option");
     };
     // An output that is already open is never touched, whatever is queued.
     tests["trim-open"] = [trimRun] {

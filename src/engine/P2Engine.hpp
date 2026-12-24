@@ -506,10 +506,14 @@ struct P2Config {
     // the same way, once at its first tick (the surplus block again) and, at
     // 128 frames, up to 8 more times within seconds, each an audible gap. With
     // this on such a stream takes the next block instead (AooPatch.cmake, as
-    // with supplyHoldMs): it returns at the AOO buffer, without a surplus.
+    // with supplyHoldMs): it returns at the AOO buffer, without a surplus. A
+    // stream that drops out again within `trimRepeatSec` of its return needs
+    // the margin (recurring late bursts): from then on it may collect the
+    // block while it resyncs (silent), and only its playing ticks are helped.
     bool trimStart{false};
     double trimWindowSec{1.0};
     double trimStartSec{4.0};
+    double trimRepeatSec{30.0};
     // Stage 4.5.5f: horizon (s) of the device clock fit (StreamClock).
     double clockHorizonSec{20};
     // Stage 4.5.5f occupancy guard, per participant (docs/CLOCK_455F.md).
@@ -1114,7 +1118,7 @@ public:
             float* out[]{pcm};
             // APR-002 or BL-012 B3b, option on, a stream that has been out: the
             // settling resampling ratio must not end it again (cmake/AooPatch.cmake).
-            jamroom_aoo_ratio_refill((cfg_.recovery.supplyHoldMs || cfg_.trimStart) && sl.wasOut);
+            jamroom_aoo_ratio_refill((cfg_.recovery.supplyHoldMs || (cfg_.trimStart && (!sl.keepSurplus || sl.st == StreamState::playing))) && sl.wasOut);
             // BL-012 B3: decided at the last tick; only if still unheard.
             const bool trim = sl.trimDue && !session_.delivering();
             sl.trimDue = false;
@@ -1231,6 +1235,8 @@ private:
         U trimN{}, trimSeen{};  // trimSeen: ticks played since the participant (or its sink) began
         double trimMin{};
         bool trimDue{};
+        U backAt{};          // B3b: tick of the last return after an outage
+        bool keepSurplus{};  // B3b: dropped out again soon after a return
         int occDir{};  // guard: +1 draining a backlog, -1 refilling, 0 idle
         bool settledBefore{};  // 4.5.5f: the guard reference had settled before the current outage
         U burst{};       // 4.5.5f: most datagrams in one RX tick since the outage began
@@ -1336,6 +1342,7 @@ private:
             sl.occWait = 0;
             sl.trimN = sl.trimSeen = 0;
             sl.trimDue = false;
+            sl.keepSurplus = false;
             sl.u = 0;
             sl.settledBefore = false;
             publish(sl, PeerState(c & 3) == PeerState::removing ? StreamState::retired : StreamState::absent);
@@ -1484,6 +1491,7 @@ private:
                 st.recoverN.fetch_add(1, std::memory_order_relaxed);
                 if (ticks > st.recoverTicksMax.load(std::memory_order_relaxed)) st.recoverTicksMax.store(ticks, std::memory_order_relaxed);
                 st.resumes.fetch_add(1, std::memory_order_relaxed);
+                sl.backAt = rxK_;
             }
             sl.down = false;
             sl.resetDone = false;
@@ -1523,6 +1531,7 @@ private:
                 sl.burst = 0;
                 sl.settledBefore = sl.occRef >= 0;
                 sl.down = true;
+                if (sl.wasOut && double(rxK_ - sl.backAt) * double(cfg_.block) < cfg_.trimRepeatSec * (rate_ > 0 ? rate_ : 48000.0)) sl.keepSurplus = true;
                 sl.wasOut = true;
                 sl.resetDone = false;
                 sl.downSince = rxK_;
