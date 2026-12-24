@@ -406,6 +406,14 @@ struct P2Config {
     // immediate TX. Variable devices can spread batches on the frame axis.
     unsigned txQuantum{};
     bool zeroLateTx{true};    // a TX block handled after its deadline is sent as zeros
+    // BL-019 research option (default 0: off). A TX block handled at most this
+    // many periods after its deadline (never more than `lead`) keeps its PCM
+    // instead of being zeroed. The block is sent at that moment either way,
+    // with the same tag and sequence, so the receiver's queue and delay are
+    // the same; only its content differs. The send approval is still checked
+    // at the moment of sending (after Stop or a lost lease: zeros). A block
+    // later than that is zeroed as before.
+    unsigned txLateBlocks{0};
     Wake wake{Wake::sleep};   // RX wait (stage455b dual default; hybrid yields: 134 % CPU on 4 cores, CP5)
     InputSource input{InputSource::device};
     U seed{1001};             // ident seed (synthetic input)
@@ -532,6 +540,9 @@ struct P2Stats {
     std::atomic<U> captureFrames{}, captureDropped{};
     // TX worker
     std::atomic<U> txBlocks{}, txZero{}, txLate{}, txEnqueueFail{}, txNoClock{}, txUnknown{};
+    // BL-019: blocks past the deadline that kept their PCM (txLate counts the
+    // zeroed ones), the longest time past the deadline (either kind)
+    std::atomic<U> txLateSent{}, txLateMaxUs{};
     // RX worker
     std::atomic<U> rxTicks{}, rxPlaying{}, rxLate{}, rxBusy{}, rxOverflow{}, rxWakeLateMaxUs{}, rxNoClock{};
     std::atomic<U> clockSteps{}, clockSkipped{};
@@ -544,7 +555,8 @@ struct P2Stats {
         for (auto* a : {&callbacks, &notReady, &partial, &framesMissing, &framesPresent, &maxCallback, &captureFrames, &captureDropped,
                         &txBlocks, &txZero, &txLate, &txEnqueueFail, &txNoClock, &txUnknown, &rxTicks, &rxPlaying, &rxLate,
                         &rxBusy, &rxOverflow, &rxWakeLateMaxUs, &rxNoClock, &clockSteps, &clockSkipped, &rxUnknown,
-                        &rxTickMaxUs, &rxTickSumUs, &rxWakeLateTicks, &rxSlackTicks, &rxSlackExpired, &rxSlackMaxUs})
+                        &rxTickMaxUs, &rxTickSumUs, &rxWakeLateTicks, &rxSlackTicks, &rxSlackExpired, &rxSlackMaxUs,
+                        &txLateSent, &txLateMaxUs})
             a->store(0);
         minCallback.store(~U(0));
     }
@@ -944,15 +956,23 @@ public:
                 // of the largest callback over B. For callbacks of B frames this
                 // is one period after the completing callback began (stage455b
                 // due(s+1)); larger callbacks complete blocks later. A block
-                // handled after it is stale and sent as zeros (never late PCM).
+                // handled after it is stale and sent as zeros (never late PCM,
+                // except within the bound of the option txLateBlocks).
                 const double deadline = txClock_.timeUs(double(endFrame + big - cfg_.block));
                 float buf[maxFrames];
                 float* in[]{buf};
                 U token{};
                 input_.pull(in, cfg_.block, &token);
                 const U now = clock_.now(clock_.data);
-                const bool late = cfg_.zeroLateTx && double(now) >= deadline;
+                const bool past = cfg_.zeroLateTx && double(now) >= deadline;
+                const double grace = double(std::min(cfg_.txLateBlocks, cfg_.lead)) * double(periodUs());
+                const bool late = past && double(now) >= deadline + grace;
                 const bool on = !late && input_.sendAllowed(token, now);
+                if (past) {
+                    const U by = U(double(now) - deadline);
+                    if (by > stats_.txLateMaxUs.load(std::memory_order_relaxed)) stats_.txLateMaxUs.store(by, std::memory_order_relaxed);
+                    stats_.txLateSent.fetch_add(on, std::memory_order_relaxed);
+                }
                 if (!on) std::fill(buf, buf + cfg_.block, 0.f);
                 stats_.txLate.fetch_add(late, std::memory_order_relaxed);
                 stats_.txZero.fetch_add(!on, std::memory_order_relaxed);

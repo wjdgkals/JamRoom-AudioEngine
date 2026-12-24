@@ -269,6 +269,7 @@ struct Part {
     float amp{0.05f};
     bool opened{};
     double recoverAt{8};
+    std::vector<std::pair<double, double>> txStalls;  // BL-019: TX worker not run in [from, to) seconds
     double hostPpm{};  // 4.5.5f: this participant's engine clock runs ppm fast against virtual time
     std::vector<float> ref;  // identification signal by its own input frame index
 };
@@ -290,6 +291,7 @@ struct Sim {
     int occ{-1};                               // BL-001: P2Config::Occupancy::mode (-1: default)
     U openGapUs{667};                          // BL-001: device start phases
     bool slack{false};                         // BL-001: P2Config::leadSlack
+    unsigned txLate{0};                        // BL-019: P2Config::txLateBlocks
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
     std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
     bool noRef{false};                         // 4.5.5f: no whole-run references (long runs)
@@ -322,6 +324,7 @@ static void make(Sim& s, unsigned slots) {
         P2Config c{};
         c.block = s.block;
         c.leadSlack = s.slack;
+        c.txLateBlocks = s.txLate;
         if (s.occ >= 0) c.occupancy.mode = s.occ;
         if (s.pace) {
             c.txQuantum = c.block;
@@ -389,7 +392,9 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
         for (auto& q : s.p)
             while (q.dev->next() <= vnow) q.dev->tick();
         for (auto& q : s.p) {
-            const auto sent = q.eng->txStep();
+            bool held = false;
+            for (const auto& w : q.txStalls) held |= s.now() >= w.first && s.now() < w.second;
+            const auto sent = held ? 0u : q.eng->txStep();
             if (sent && vnow >= s.t0 + s.txSettleUs) {
                 if (q.prevTx) q.maxInterval = std::max(q.maxInterval, vnow - q.prevTx);
                 q.prevTx = vnow;
@@ -2293,6 +2298,70 @@ int main(int argc, char** argv) {
                         (unsigned long long)e.session().outputEndCount(OutputEnd::noReadySources));
         }
         expect(ticks > 0 && expired > 0 && missing[1] == missing[0], "slack-other: waiting for one participant costs the other no frame");
+    };
+
+    // BL-019: the sender's TX worker does not run for a few milliseconds every
+    // 0.5 s; its device goes on. The receiver absorbs the delay (leadSlack), but
+    // by default the blocks past their deadline carry zeros. `txLate` keeps
+    // their PCM: same packets, same times, so the same delay.
+    struct TxLateResult { U zeroed{}, sent{}, maxUs{}, ends{}, blocks{}, notReady{}; PerSource heard{}; std::vector<float> left; };
+    const auto txLateRun = [](unsigned block, unsigned lead, double ms, unsigned txLate, bool sendOff = false) {
+        auto s = build(2);
+        s->block = block;
+        s->lead = lead;
+        s->aooMs = block == 256 ? 10 : 5;
+        s->seconds = 16;
+        s->slack = true;
+        s->txLate = txLate;
+        s->sizes = {{block}, {block}};
+        if (ms > 0)
+            for (double t = 11; t < 14; t += 0.5) s->p[1].txStalls.push_back({t, t + ms / 1000});
+        make(*s, 1);
+        mesh(*s, 2);
+        bool off = false;
+        if (sendOff)  // inside the first stall: Stop while late blocks wait
+            s->event = [&off](double t, Sim& m) {
+                if (!off && t >= 11.0) off = m.p[1].eng->emergencyStop();
+            };
+        run(*s, {0, 1});
+        const auto &e = *s->p[0].eng, &tx = *s->p[1].eng;
+        TxLateResult r{};
+        r.zeroed = tx.stats().txLate;
+        r.sent = tx.stats().txLateSent;
+        r.maxUs = tx.stats().txLateMaxUs;
+        r.blocks = tx.stats().txBlocks;
+        r.ends = e.session().outputEndCount(OutputEnd::noReadySources);
+        r.notReady = e.stats().notReady;
+        const auto a = analyse(*s, 0, {1}, sec(9), sec(15.5));
+        r.heard = a.src[0];
+        r.left.assign(s->p[0].dev->left.begin(), s->p[0].dev->left.begin() + long(sec(15.5)));
+        std::printf("INFO txlate block=%u stall_ms=%.1f txLateBlocks=%u stop=%d: zeroed=%llu late_sent=%llu late_max_us=%llu output_ends=%llu lag=%ld failed=%llu/%llu\n",
+                    block, ms, txLate, int(sendOff), (unsigned long long)r.zeroed, (unsigned long long)r.sent, (unsigned long long)r.maxUs,
+                    (unsigned long long)r.ends, r.heard.lag, (unsigned long long)r.heard.failed, (unsigned long long)r.heard.checked);
+        return r;
+    };
+    tests["txlate-stall"] = [txLateRun] {
+        struct { unsigned block, lead; double ms; } const cases[]{{128, 3, 7}, {64, 4, 5}, {256, 2, 12}};
+        for (const auto& c : cases) {
+            const std::string n = "txlate-stall " + std::to_string(c.block);
+            const auto off = txLateRun(c.block, c.lead, c.ms, 0);
+            expect(off.ends == 0 && off.zeroed >= 6 && off.sent == 0 && off.heard.failed > 0, n + ": off, the output stays open but late blocks are silent");
+            const auto on = txLateRun(c.block, c.lead, c.ms, c.lead);
+            expect(on.ends == 0 && on.zeroed == 0 && on.sent == off.zeroed && clean(on.heard), n + ": on, every block is heard");
+            expect(on.heard.lag == off.heard.lag && on.blocks == off.blocks && on.maxUs == off.maxUs, n + ": on, same delay, packets and lateness");
+        }
+    };
+    tests["txlate-limit"] = [txLateRun] {
+        // Nothing late: the output is sample for sample that of the option off.
+        const auto off = txLateRun(128, 3, 0, 0), on = txLateRun(128, 3, 0, 3);
+        expect(clean(on.heard) && on.sent == 0 && on.zeroed == 0 && on.left == off.left, "txlate-limit: no stall, bit-identical output");
+        // Beyond the bound: zeros as before; a value over `lead` is held to it.
+        const auto far = txLateRun(128, 3, 40, 3), over = txLateRun(128, 3, 40, 1000);
+        expect(far.zeroed > 0 && far.sent > 0 && far.maxUs > 8000, "txlate-limit: 40 ms, blocks later than the lead are zeroed");
+        expect(over.zeroed == far.zeroed && over.sent == far.sent, "txlate-limit: the bound is never more than the lead");
+        // Stop during the stall: approval is checked at the moment of sending.
+        const auto stop = txLateRun(128, 3, 7, 3, true);
+        expect(stop.sent == 0, "txlate-limit: after Stop no late block carries PCM");
     };
 
     // Silence the sender sends is a stream, not a shortage.

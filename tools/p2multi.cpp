@@ -263,6 +263,7 @@ int main(int argc, char** argv) {
         else if (k == "mmcss") mmcss = v == "1";
         else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());
         else if (k == "slack") cfg.leadSlack = v == "1";  // BL-001 research: wait for late data inside the lead
+        else if (k == "txlate") cfg.txLateBlocks = unsigned(std::atoi(v.c_str()));  // BL-019 research: periods past the deadline that keep their PCM
         else if (k == "vdev_spin_us") spinUs = U(std::atoll(v.c_str()));
         else if (k == "win_s") winS = std::atof(v.c_str());
         else if (k == "growth_limit_ms") growthLimit = std::atof(v.c_str());
@@ -749,14 +750,15 @@ int main(int argc, char** argv) {
                     "tx_late_after=%llu rx_late_after=%llu tx_blocks=%llu tx_enqueue_fail=%llu tx_unknown=%llu rx_ticks=%llu "
                     "rx_unknown=%llu rx_wake_late_max_us=%llu rx_wake_late_ticks=%llu rx_tick_mean_us=%.1f rx_tick_max_us=%llu "
                     "clock_ppm=%.2f clock_steps=%llu over_ceiling=%llu nonzero_after_stop=%llu peak=%g sim_late=%llu net_tx_kbps=%.1f "
-                    "net_rx_kbps=%.1f udp_tx=%u udp_rx=%u io_errors=%llu trace_lost=%llu\n",
+                    "net_rx_kbps=%.1f udp_tx=%u udp_rx=%u io_errors=%llu trace_lost=%llu tx_late_sent=%llu tx_late_max_us=%llu\n",
                     s.name.c_str(), s.applied, s.stopAck, (ull)st.callbacks.load(), (ull)locked, (ull)nrAfter, (ull)missAfter,
                     (ull)txLateAfter, (ull)rxLateAfter, (ull)st.txBlocks.load(), (ull)st.txEnqueueFail.load(),
                     (ull)st.txUnknown.load(), (ull)st.rxTicks.load(), (ull)st.rxUnknown.load(), (ull)st.rxWakeLateMaxUs.load(),
                     (ull)st.rxWakeLateTicks.load(), st.rxTicks ? double(st.rxTickSumUs.load()) / double(st.rxTicks.load()) : 0.0,
                     (ull)st.rxTickMaxUs.load(), (s.eng->rxClock().rate() / 48000 - 1) * 1e6, (ull)st.clockSteps.load(),
                     (ull)s.dev->overCeiling.load(), (ull)s.nonZeroAfterStop, double(s.dev->peak.load()), (ull)s.dev->late.load(),
-                    txKbps, rxKbps, s.eng->txPort().sent, s.eng->rxPort().received, (ull)ioErr, (ull)s.tr.lost());
+                    txKbps, rxKbps, s.eng->txPort().sent, s.eng->rxPort().received, (ull)ioErr, (ull)s.tr.lost(),
+                    (ull)st.txLateSent.load(), (ull)st.txLateMaxUs.load());
         // BL-001 / BL-003 (two participants: the one sender's stalls are shown too)
         silence::print(s.name.c_str(), s.ends, s.tr.output, U(9.5 * 48000), endF, *s.streamLog, s.tr,
                        engines == 2 ? &S[std::size_t(1 - i)].tr : nullptr, t0);
