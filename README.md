@@ -40,6 +40,8 @@ Windows: `cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_WINDOWS_DE
 
 ## 한국어 요약
 
+연구 개발 관리 문서(작업 지침, 자율 개발 절차, 상태, 백로그, 인수 기준, 로드맵, 결정, 측정)는 브랜치 `research/autonomous-audio`의 `CLAUDE.md`에서 시작한다.
+
 AOO 기반 저지연 합주 엔진이다. 장치 콜백에서는 할당·잠금·소켓·로그를 하지 않는다. 출력은 열 때마다 잠긴 상태로 시작하며, 명시적 Recover로만 열린다. 결함과 비상 정지는 스스로 재개하지 않는다. 다중 참가자 구조는 `MULTIPEER.md`, 참가자별 스트림 복구(4.5.5e)는 `RECOVERY_455E.md`에 있다. 문서는 `docs/`에 있다: 구조 `ARCHITECTURE.md`, 시험 `TESTING.md`, 실제 PC 시험 `PC_TEST_GUIDE.md`, VST3 Bridge `VST3_BRIDGE_IO.md`와 DAW 시험 안내 `DAW_TEST_GUIDE_KO.md`, 라이선스 `LICENSING.md`, CI `CI.md`, 연동 `INTEGRATION.md`.
 
 Third-party components and their licenses: `THIRD_PARTY_NOTICES.md`.
