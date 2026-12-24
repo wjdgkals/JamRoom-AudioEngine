@@ -101,7 +101,7 @@ jobs:
           # Every run is kept; a failed run is reported, not repeated.
           exit $rc
       - name: Standalone refuses while the plugin is active (Windows, p2win)
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}  # also after a failed bench run
         run: |
           host=$(find build/bridgehost_artefacts -type f -name '*.exe' | head -1)
           vst=$(find build -type d -name 'JamRoom Bridge.vst3' | head -1)
