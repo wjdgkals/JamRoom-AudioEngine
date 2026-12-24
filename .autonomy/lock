@@ -1,5 +1,5 @@
-state=held
-holder=setupcheck-20261224-1148
-started=2026-12-24T11:48:57Z
-heartbeat=2026-12-24T11:48:57Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=setupcheck-20261224-1148 2026-12-24T11:49:00Z setup end-to-end check
