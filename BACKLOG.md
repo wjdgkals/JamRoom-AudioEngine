@@ -24,7 +24,7 @@
 #### BL-019 늦은 송신 블록의 0 전송 재검토 — 자율(옵션), 진행(구현 완료, CI 확인 중) · Phase A
 - 송신 작업자가 한 주기 넘게 늦으면 블록을 0으로 보낸다(`zeroLateTx`). 전송은 어차피 하므로 지연은 줄지 않고 소리만 빠진다.
 - `txLateBlocks`(기본 0) 옵션 추가: 최대 `lead`블록까지 늦은 블록은 PCM을 유지한다(D-026, `docs/SILENCE_BL001.md` 7절). 기본값 변경은 APR.
-- 미시험: 가변 콜백, `txQuantum`과의 조합(리뷰 지적, 코드 읽기에서는 문제 없음).
+- 가변 콜백, `txQuantum`, `leadSlack`+모드 3과의 조합(리뷰 지적): 결정적 `txlate-variable`로 확인(run-20261224-1407).
 
 #### BL-021 제한된 무음 유지(APR-002) — 승인됨(옵션), 진행 · Phase A
 - 구현과 결정적 시험 완료(run-20261224-1313, `docs/SUPPLY_HOLD.md`). 새니타이저 2종과 Windows 결정적 시험 통과(51594989593, 51594992628). Windows 120 s 벤치에서 128 기본값이라면 영구 무음이 될 공백 2건이 10.7 ms 무음 뒤 자동 재개됐다. 남은 일: Linux 벤치. 기본 켬은 별도 승인(실제 인터넷 공백 빈도 측정 뒤).
@@ -38,8 +38,8 @@
 - 추가한 것: 본체 로그의 `a_output_ended`(잠금 이유)와 `a_stream`(스트림 상태), 이른 Recover 결정적 시험 `early-recover`(기존 시험은 모두 8 s 뒤 Recover), 앞 단계가 실패해도 벤치를 측정하는 CI 조건(작업 판정은 그대로 실패).
 - 남은 일: 새 CI 확인. 다시 실패하면 `a_output_ended`의 이유로 분류한다. 근본 완화는 APR-002(`supplyHoldMs`)와 Phase F1(스케줄링)이다.
 
-#### BL-020 `p2bridge` 통계 읽기 경합 — 자율, 준비(P3) · Phase A
-- 벤치가 본체 스레드 종료 전에 `HostBackend::Hist`를 읽는다(TSan 7건, `tools/p2bridge.cpp`의 `wake()`/`slack()` 읽기). 통계 값만 해당하고 PCM·안전 경로는 아니다. 닫은 뒤 읽도록 옮긴다.
+#### BL-020 `p2bridge` 통계 읽기 경합 — 자율, 완료(run-20261224-1407, `6c72716`) · Phase A
+- 벤치가 본체 스레드 종료 전에 `HostBackend::Hist`를 읽는다(TSan 7건, `tools/p2bridge.cpp`의 `wake()`/`slack()` 읽기). 통계 값만 해당하고 PCM·안전 경로는 아니다. 닫은 뒤 읽도록 옮겼다. TSan 16 s 브릿지: 수정 전 보고 5건(모두 이 읽기), 수정 뒤 poll·event·hybrid·direct 14 s 각 1회 보고 0.
 
 #### BL-003 실시간 판정에 무음 원인 표시 — 자율, 완료(run-20261224-1158, `silence`/`silence_gap` 줄) · Phase A
 - `p2bridge`와 `p2multi` 출력에 방향별 무음 구간 수, 최장 무음, 첫 무음 시각, 원인(잠금/미준비/누락/스트림 상태)을 추가하고 `bridge.yml` 요약에 반영한다. 판정 기준은 바꾸지 않는다.
