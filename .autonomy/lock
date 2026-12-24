@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261224-1257 2026-12-24T13:07:27Z BL-019 txLateBlocks option, CI 51591020201 51591023884 pending
+state=held
+holder=run-20261224-1313
+started=2026-12-24T13:13:14Z
+heartbeat=2026-12-24T13:13:14Z
+note=-
