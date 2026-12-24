@@ -17,7 +17,7 @@
 | 개발 전략 | Development Strategy V3(2026-12-24, `DECISIONS.md` D-029): 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md`, Phase A–H(`ROADMAP.md` 3절) |
 | 진행 단계 | Phase A 추가 결함 BL-027: 원인 확정, 옵션 구현, CI 확인 끝. 기본 켬은 APR-004 대기. Linux 128·64 브릿지 언더런은 **미해결**(BL-002/Phase F). **Phase B**: B1, B3, B3b 완료 |
 | 현재 작업 | BL-012 B2(참가자별 재생 마감) |
-| 다음 작업 | B2 CI 결과 반영 → BL-012 B3의 남은 후보(AOO 버퍼 프레임 단위 지정) |
+| 다음 작업 | B2 CI 결과(multi, 새니타이저) 반영 → **BL-002 언더런 분류 계측**(B3보다 앞당김: 128 브릿지가 이제 Windows에서도 실패했고 양상이 Linux와 다르다. 2인·128 우선 원칙) → BL-012 B3의 남은 후보(AOO 버퍼 프레임 단위 지정) |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 모드 3, `txLateBlocks`=리드. `supplyHoldMs` 0 |
 | 미해결 문제 | 시작 약 2초의 가짜 언더런(BL-027: 128에서 2초 전에 Recover하면 무음이 될 수 있음을 가상 시험으로 확인, 해결 옵션은 기본 꺼짐), 여유를 넘는 공급 공백 한 번이 Recover까지의 무음이 되는 문제(`supplyHoldMs`는 기본 꺼짐), 128·64 브릿지 언더런(BL-002), 반복 장치 정지 뒤 모드 3의 느린 지연 회복(BL-011), 128 장시간 지연 성장(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
 
@@ -32,6 +32,7 @@ done_when: 결정적 재현(끄면 실패, 켜면 통과), 2인 출력은 비트
 done: 재현, 구현(slackPerPeer), slot-* 시험 4개, 독립 리뷰 1명 반영(엔진 소리 경로 결함 없음, 시험·진단 지적 4건 수정. 수정본의 재리뷰는 하지 않음), 문서(docs/PLAYOUT_DEADLINE.md)
 candidate_commit: 603ea79
 next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51667583851 (Linux), 51667580290 (Windows). 128 bridge 실패는 BL-002일 수 있다(언더런 수와 본체 깨어남 최대값 확인). bridge_realtime_128이 다시 실패하면 BL-002로 조사한다
+ci_so_far: Linux build-test(결정적 179·실시간 7), bridge(256·128 direct·bridge 120 s 전부 P) 성공. Windows msvc 성공, bridge는 128 bridge만 **F**(언더런 9, BL-002에 새 증거로 기록). multi 2개와 Linux 새니타이저 2종은 진행 중
 open_questions: 3~4인 실시간에서 slack_peer=0/1을 같은 실행기에서 번갈아 비교하는 묶음(defaults_ab 방식)이 필요한지. 기본 켬 요청은 그 결과를 본 뒤
 ```
 
@@ -46,6 +47,8 @@ open_questions: 3~4인 실시간에서 slack_peer=0/1을 같은 실행기에서 
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-24 | Linux(일부) | 51667583851 | `7ced0e8`(엔진 `603ea79`) | bridge, multi, sanitizers, 120 s 256·128 | build-test(179, 실시간 7), bridge 전부 성공(벤치 4개 모두 P, 128 bridge 언더런 0). multi, 새니타이저 진행 중 |
+| 2026-12-24 | Windows(일부) | 51667580290 | 같음 | bridge, multi, 같은 bench | msvc 성공. 벤치 256 P/P, 128 direct P, 128 bridge **F**(언더런 9, 5.3 ms 이하 무음 2개, 본체 깨어남 최대 1.81 ms, 모의 DAW 지각 12회, 송신 지각 최대 4.4 ms). multi 진행 중 |
 | 2026-12-24 | Windows | 51652115935 | `e5cc205`(엔진 `4e2f292`) | bridge, 120 s 256·128 `refill=0/1` | **전체 성공**. 벤치 8개 모두 P |
 | 2026-12-24 | Linux | 51652112596 | 같음 | 같음 + sanitizers | build-test **F**(결정적 175, 실시간 6/7: `bridge_realtime_128`). 벤치: 256 direct·bridge, 128 direct는 P. 128 bridge는 `refill=0` **F**(언더런 2, 본체 깨어남 최대 3.55 ms), `refill=1` **F**(언더런 4, 3.29 ms). 옵션과 무관한 BL-002. ASan/UBSan, TSan 성공 |
 | 2026-12-24 | Windows | 51644446844 | `7dc33fe`(엔진 `c09afd7`) | bridge, 120 s 256·128 `trim=0/1` | **전체 성공**(171, JUCE 3, 실시간 7). 벤치 8개 모두 P |
@@ -90,6 +93,7 @@ open_questions: 3~4인 실시간에서 slack_peer=0/1을 같은 실행기에서 
 
 | 실행 ID | 시작 → 끝 커밋 | 잠금 | 항목 | 결과 요약 |
 |---|---|---|---|---|
+| run-20261224-1957 | `d30a4a5` → `603ea79` + 문서 | 정상 획득·해제 | BL-012 B2(BL-027 마감) | BL-027 CI 반영과 APR-004 요청. 한 명을 기다리며 모두의 여유를 줄이는 문제를 재현하고 `slackPerPeer` 옵션(기본 꺼짐)으로 해결, 시험 4개, 독립 리뷰 1명(시험·진단 지적 4건 반영). 결정적 179/179, 실시간 7/7. Windows 128 브릿지 실패(BL-002). CI의 multi·새니타이저 진행 중 |
 | run-20261224-1857 | `4d01b3e` → `4e2f292` + 문서 | 정상 획득·해제 | BL-027 | 이전 CI 2개 반영. 시작 2초 가짜 언더런의 원인 확정과 결정적 재현(128에서 출력 잠김 확인), `steadyRefill` 옵션(기본 꺼짐), 시험 3개, 독립 리뷰 1명(시험 유효성·문구 지적 반영). Linux build-test에서 `bridge_realtime_128` 1건 실패(실행기 정지로 추정), 나머지 CI 진행 중 |
 | run-20261224-1757 | `2ec7462` → `c09afd7` + 문서 | 정상 획득·해제 | BL-012 B3b | 이전 CI 2개 반영, 공백 뒤 여분 재발 해결, 128 공백 뒤 반복 끊김 발견(옵션에서 해결, 기본 경로는 남음), 리뷰 지적(반복 지각) 수정, 시험 6개 추가, BL-027 등록. CI 2개 진행 중 |
 | run-20261224-1657 | `a76d8cb` → `a1e55c9` + 문서 | 정상 획득·해제 | BL-012 B3 | 시작 여분 원인 확인, `trimStart` 옵션(기본 꺼짐), 시험 4개, 독립 리뷰 1명(재현된 결함 1건 수정). 256 한 방향 −5.3 ms(가상). 공백 뒤 재발은 B3b로 남김. CI 2개 진행 중 |
