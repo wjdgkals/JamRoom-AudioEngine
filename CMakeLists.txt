@@ -191,6 +191,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               trim-start trim-open trim-race trim-late  # BL-012 B3
               trim-resync-256 trim-resync-128 trim-resync-64 trim-resync-phase trim-resync-repeat trim-resync-burst  # BL-012 B3b
               refill-start refill-outage refill-late  # BL-027
+              slot-wait slot-same slot-limit  # BL-012 B2
               txlate-stall txlate-limit txlate-variable  # BL-019
               hold-return hold-old hold-timeout hold-repeat hold-stop hold-fault hold-leave hold-stale)  # APR-002
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})

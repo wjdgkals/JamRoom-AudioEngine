@@ -490,6 +490,16 @@ struct P2Config {
     // that waits for a resend counts as queued: such a tick does not wait.
     bool leadSlack{true};
     unsigned leadSlackMarginUs{0};
+    // BL-012 B2 research option (docs/PLAYOUT_DEADLINE.md), off by default.
+    // One RX tick makes the block of every participant, so with leadSlack one
+    // late participant holds back the blocks of all: they are written half a
+    // block before the device reads them instead of `lead` blocks, and a worker
+    // that wakes late just then loses everyone's block (and the output, S7).
+    // With this on each participant has its own tick position: only the late
+    // one waits, to the same limit; the others run on time. Same blocks, tags
+    // and output positions, so no added delay; with one participant nothing
+    // changes. Needs leadSlack.
+    bool slackPerPeer{false};
     // BL-012 B3 research option (docs/START_TRIM.md), off by default. While a
     // stream starts, an RX tick can come out one sample short (the resampling
     // ratio still settles) and play nothing: the block that arrived meanwhile
@@ -1101,16 +1111,21 @@ public:
             DeviceTimeline::Point p{};
             timeline_.read(p);
             rxK_ = p.frames / cfg_.block + 1;  // first tick still ahead of the device
+            for (unsigned i = 0; i < cfg_.peers; ++i) (*slots_)[i].k = rxK_;
             rxStarted_ = true;
         }
-        const double due = rxClock_.timeUs(double(rxK_ * cfg_.block)) + cfg_.rxPhase * double(periodUs());
+        const double due = tickDue(rxK_);
         const U now = clock_.now(clock_.data);
+        const bool perPeer = cfg_.leadSlack && cfg_.slackPerPeer;
+        U again = 0;  // BL-012 B2: the earliest look at a participant that is behind
+        if (perPeer && catchUp(now, again)) return 0;
         if (double(now) < due) {
             slackSince_ = 0;  // the clock fit moved the tick later: not due any more
-            return std::max<U>(2, U(std::ceil(due)));
+            const U next = std::max<U>(2, U(std::ceil(due)));
+            return again ? std::min(again, next) : next;
         }
-        if (cfg_.leadSlack) {
-            if (const U again = waitForData(now)) return again;
+        if (cfg_.leadSlack && !perPeer) {
+            if (const U look = waitForData(now)) return look;
         }
         // The tick's own wake-up delay, without the time it waited for data.
         const U wakeLate = U(std::max(0.0, double(slackSince_ ? slackSince_ : now) - due));
@@ -1122,72 +1137,16 @@ public:
         // One device time axis; 4.5.5f: each slot's sink integrates it at its
         // own corrected rate (the same tags while no correction applies).
         const double rate = tagRate(rxClock_);
-        bool anyPlaying = false;
         for (unsigned i = 0; i < cfg_.peers; ++i) {
             auto& sl = (*slots_)[i];
-            const double tagUs = sl.axis.tag(due, double(cfg_.block), rate * (1 - sl.u * 1e-6));
-            if (!sl.rxOn) continue;
-            const U tag = oscAt(U(std::llround(tagUs * 1000.0)));
-            float pcm[maxFrames];
-            float* out[]{pcm};
-            // APR-002 or BL-012 B3b, option on, a stream that has been out: the
-            // settling resampling ratio must not end it again (cmake/AooPatch.cmake).
-            // BL-027, option on: nor may it interrupt one that plays steadily.
-            const bool steady = cfg_.steadyRefill && sl.st == StreamState::playing;
-            jamroom_aoo_ratio_refill(steady || ((cfg_.recovery.supplyHoldMs || (cfg_.trimStart && (!sl.keepSurplus || sl.st == StreamState::playing))) && sl.wasOut));
-            // BL-012 B3: decided at the last tick; only if still unheard.
-            const bool trim = sl.trimDue && !session_.delivering();
-            sl.trimDue = false;
-            if (trim) jamroom_aoo_discard(true);
-            const bool playable = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
-            sl.stats.refills.fetch_add(jamroom_aoo_ratio_refill(false), std::memory_order_relaxed);
-            if (trim && !jamroom_aoo_discard(false)) {
-                sl.stats.startTrims.fetch_add(1, std::memory_order_relaxed);
-                sl.occN = 0;  // the guard's reference is taken again
-                sl.occRef = -1;
+            if (perPeer) {
+                // Behind, or its data is late: it runs this tick in catchUp().
+                if (sl.k < rxK_ || waitUntil(dry(sl), slackLimit(rxK_), now, sl.slackSince)) continue;
+                sl.slackSince = 0;
             }
-            aoo_sink_handle_events(sl.sink, &P2Engine::sinkEvents, &sl);
-            float fill = -1.f;
-            if (sl.srcId >= 0) {  // 4.5.5f: buffer occupancy (RX worker only; not the device callback)
-                if (aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_buffer_fill_ratio, &fill, sizeof(fill))) {
-                    sl.stats.fillSum.fetch_add(U(std::lround(double(fill) * 1000.0)), std::memory_order_relaxed);
-                    sl.stats.fillN.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    fill = -1.f;
-                }
-            }
-            // 4.5.5e: the stream state decides whether this block plays.
-            const StreamState before = sl.st;
-            const unsigned arrivedNow = unsigned(sl.arrived);
-            const bool playing = advance(sl, playable, fill);
-            if (streamLog_ && (before != sl.st || (!playable && sl.st != StreamState::absent)))
-                streamLog_->add({now, rxK_, i, before, sl.st, playable, arrivedNow,
-                                 sl.lastArrivalUs ? now - std::min(now, sl.lastArrivalUs) : ~U(0), wakeLate, fill, sl.u,
-                                 sl.stats.resets.load(std::memory_order_relaxed)});
-            occupancy(sl, playing && playable, fill);
-            if (cfg_.trimStart) watchSurplus(sl, playing && playable, fill);
-            if (!playing) std::fill(pcm, pcm + cfg_.block, 0.f);
-            anyPlaying |= playing;
-            sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
-            sl.stats.playing.fetch_add(playing, std::memory_order_relaxed);
-            if (trace_ && i == 0) trace_->log[trace::produced].add(trace::nowNs(), rxK_, trace_->produced.add(pcm, cfg_.block));
-            U ahead = 0;
-            const auto w = sl.queue.write(rxK_ + cfg_.lead, pcm, playing, sl.rxSeen, &ahead);
-            if (w == FrameQueue::Write::ok) {
-                sl.stats.aheadSum.fetch_add(ahead, std::memory_order_relaxed);
-                sl.stats.aheadN.fetch_add(1, std::memory_order_relaxed);
-                if (ahead > sl.stats.aheadMax.load(std::memory_order_relaxed)) sl.stats.aheadMax.store(ahead, std::memory_order_relaxed);
-                if (ahead < sl.stats.aheadMin.load(std::memory_order_relaxed)) sl.stats.aheadMin.store(ahead, std::memory_order_relaxed);
-            }
-            switch (w) {
-            case FrameQueue::Write::ok: break;
-            case FrameQueue::Write::late: stats_.rxLate.fetch_add(1, std::memory_order_relaxed); sl.stats.late.fetch_add(1, std::memory_order_relaxed); break;
-            case FrameQueue::Write::busy: stats_.rxBusy.fetch_add(1, std::memory_order_relaxed); sl.stats.busy.fetch_add(1, std::memory_order_relaxed); break;
-            case FrameQueue::Write::overflow: stats_.rxOverflow.fetch_add(1, std::memory_order_relaxed); sl.stats.overflow.fetch_add(1, std::memory_order_relaxed); break;
-            }
-            aoo_sink_send(sl.sink);
+            sl.k = rxK_;
+            slotTick(i, sl, due, rate, now, wakeLate);
         }
-        stats_.rxPlaying.fetch_add(anyPlaying, std::memory_order_relaxed);
         ++rxK_;
         stats_.rxTicks.fetch_add(1, std::memory_order_relaxed);
         stats_.clockSteps.store(rxClock_.steps(), std::memory_order_relaxed);
@@ -1221,6 +1180,8 @@ private:
         U txSeen{};
         bool txAdded{};
         // RX worker
+        U k{};           // its next tick (rxK_; behind it only while it waits, slackPerPeer)
+        U slackSince{};  // slackPerPeer: tick k has waited for data since (0: not)
         Port::Endpoint rxEp{};
         U rxSeen{};
         bool rxOn{};
@@ -1280,42 +1241,140 @@ private:
         if (timeline_.read(p)) c.observe(p);
         return c.generation() != 0 && c.generation() == generation_;
     }
-    // BL-001 leadSlack, before tick rxK_ runs: the time (us) to look again, or
-    // 0 to run it now. RX worker only; it never blocks here, so the socket is
-    // drained at every look.
-    U waitForData(U now) noexcept {
-        // Dry: less than the block this tick must produce is queued (the fill
-        // counts queued blocks and the resampler's samples, AooPatch.cmake;
-        // + 1: the resampler rounds down).
-        bool dry = false;
-        const double need = double(cfg_.block + 1);
-        for (unsigned i = 0; i < cfg_.peers && !dry; ++i) {
-            auto& sl = (*slots_)[i];
-            float fill = 0.f;
-            dry = sl.rxOn && sl.st == StreamState::playing && sl.srcId >= 0 &&
-                  aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_buffer_fill_ratio, &fill, sizeof(fill)) &&
-                  double(fill) * double(aooCapacity_) < need;
-        }
-        // The first callback that reads block rxK_ + lead starts at most
-        // (largest - g) frames before it: callbacks start at multiples of the
-        // common divisor g of their sizes (and of B).
+    // BL-001 leadSlack. Dry: less than the block the slot's next tick must
+    // produce is queued (the fill counts queued blocks and the resampler's
+    // samples, AooPatch.cmake; + 1: the resampler rounds down).
+    bool dry(Slot& sl) const noexcept {
+        float fill = 0.f;
+        return sl.rxOn && sl.st == StreamState::playing && sl.srcId >= 0 &&
+               aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_buffer_fill_ratio, &fill, sizeof(fill)) &&
+               double(fill) * double(aooCapacity_) < double(cfg_.block + 1);
+    }
+    // The latest time (us) tick k may wait to. The first callback that reads
+    // block k + lead starts at most (largest - g) frames before it: callbacks
+    // start at multiples of the common divisor g of their sizes (and of B).
+    double slackLimit(U k) const noexcept {
         const U big = std::max<U>(stats_.maxCallback.load(std::memory_order_relaxed), 1);
         const U g = std::gcd(std::max<U>(1, callbackGcd_.load(std::memory_order_relaxed)), U(cfg_.block));
         const double margin = cfg_.leadSlackMarginUs ? double(cfg_.leadSlackMarginUs) : std::max(1000.0, double(periodUs()) / 2);
-        const double limit = rxClock_.timeUs(double((rxK_ + cfg_.lead) * cfg_.block) - double(big > g ? big - g : 0)) - margin;
-        if (dry && double(now) < limit) {
-            if (!slackSince_) {
-                slackSince_ = now;
+        return rxClock_.timeUs(double((k + cfg_.lead) * cfg_.block) - double(big > g ? big - g : 0)) - margin;
+    }
+    // Before a tick runs: the time (us) to look again, or 0 to run it now. RX
+    // worker only; it never blocks here, so the socket is drained at every
+    // look. `since`: when the tick began to wait (0: it did not).
+    U waitUntil(bool isDry, double limit, U now, U& since) noexcept {
+        if (isDry && double(now) < limit) {
+            if (!since) {
+                since = now;
                 stats_.rxSlackTicks.fetch_add(1, std::memory_order_relaxed);
             }
             return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(limit))));
         }
-        if (slackSince_) {
-            const U waited = now - slackSince_;
+        if (since) {
+            const U waited = now - since;
             if (waited > stats_.rxSlackMaxUs.load(std::memory_order_relaxed)) stats_.rxSlackMaxUs.store(waited, std::memory_order_relaxed);
-            stats_.rxSlackExpired.fetch_add(dry, std::memory_order_relaxed);
+            stats_.rxSlackExpired.fetch_add(isDry, std::memory_order_relaxed);
         }
         return 0;
+    }
+    // Tick rxK_ of all participants: waits while any of them is dry.
+    U waitForData(U now) noexcept {
+        bool any = false;
+        for (unsigned i = 0; i < cfg_.peers && !any; ++i) any = dry((*slots_)[i]);
+        return waitUntil(any, slackLimit(rxK_), now, slackSince_);
+    }
+    double tickDue(U k) const noexcept { return rxClock_.timeUs(double(k * cfg_.block)) + cfg_.rxPhase * double(periodUs()); }
+    // Runs tick sl.k of one participant (RX worker) and moves it to the next.
+    void slotTick(unsigned i, Slot& sl, double due, double rate, U now, U wakeLate) {
+        if (slotBlock(i, sl, due, rate, now, wakeLate) && sl.k >= playedTo_) {
+            stats_.rxPlaying.fetch_add(1, std::memory_order_relaxed);  // once per tick, whoever plays first
+            playedTo_ = sl.k + 1;
+        }
+        ++sl.k;
+    }
+    // One block of one participant. Returns whether it plays.
+    bool slotBlock(unsigned i, Slot& sl, double due, double rate, U now, U wakeLate) {
+        const double tagUs = sl.axis.tag(due, double(cfg_.block), rate * (1 - sl.u * 1e-6));
+        if (!sl.rxOn) return false;
+        const U tag = oscAt(U(std::llround(tagUs * 1000.0)));
+        float pcm[maxFrames];
+        float* out[]{pcm};
+        // APR-002 or BL-012 B3b, option on, a stream that has been out: the
+        // settling resampling ratio must not end it again (cmake/AooPatch.cmake).
+        // BL-027, option on: nor may it interrupt one that plays steadily.
+        const bool steady = cfg_.steadyRefill && sl.st == StreamState::playing;
+        jamroom_aoo_ratio_refill(steady || ((cfg_.recovery.supplyHoldMs || (cfg_.trimStart && (!sl.keepSurplus || sl.st == StreamState::playing))) && sl.wasOut));
+        // BL-012 B3: decided at the last tick; only if still unheard.
+        const bool trim = sl.trimDue && !session_.delivering();
+        sl.trimDue = false;
+        if (trim) jamroom_aoo_discard(true);
+        const bool playable = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
+        sl.stats.refills.fetch_add(jamroom_aoo_ratio_refill(false), std::memory_order_relaxed);
+        if (trim && !jamroom_aoo_discard(false)) {
+            sl.stats.startTrims.fetch_add(1, std::memory_order_relaxed);
+            sl.occN = 0;  // the guard's reference is taken again
+            sl.occRef = -1;
+        }
+        aoo_sink_handle_events(sl.sink, &P2Engine::sinkEvents, &sl);
+        float fill = -1.f;
+        if (sl.srcId >= 0) {  // 4.5.5f: buffer occupancy (RX worker only; not the device callback)
+            if (aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_buffer_fill_ratio, &fill, sizeof(fill))) {
+                sl.stats.fillSum.fetch_add(U(std::lround(double(fill) * 1000.0)), std::memory_order_relaxed);
+                sl.stats.fillN.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                fill = -1.f;
+            }
+        }
+        // 4.5.5e: the stream state decides whether this block plays.
+        const StreamState before = sl.st;
+        const unsigned arrivedNow = unsigned(sl.arrived);
+        const bool playing = advance(sl, playable, fill);
+        if (streamLog_ && (before != sl.st || (!playable && sl.st != StreamState::absent)))
+            streamLog_->add({now, sl.k, i, before, sl.st, playable, arrivedNow,
+                             sl.lastArrivalUs ? now - std::min(now, sl.lastArrivalUs) : ~U(0), wakeLate, fill, sl.u,
+                             sl.stats.resets.load(std::memory_order_relaxed)});
+        occupancy(sl, playing && playable, fill);
+        if (cfg_.trimStart) watchSurplus(sl, playing && playable, fill);
+        if (!playing) std::fill(pcm, pcm + cfg_.block, 0.f);
+        sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
+        sl.stats.playing.fetch_add(playing, std::memory_order_relaxed);
+        if (trace_ && i == 0) trace_->log[trace::produced].add(trace::nowNs(), sl.k, trace_->produced.add(pcm, cfg_.block));
+        U ahead = 0;
+        const auto w = sl.queue.write(sl.k + cfg_.lead, pcm, playing, sl.rxSeen, &ahead);
+        if (w == FrameQueue::Write::ok) {
+            sl.stats.aheadSum.fetch_add(ahead, std::memory_order_relaxed);
+            sl.stats.aheadN.fetch_add(1, std::memory_order_relaxed);
+            if (ahead > sl.stats.aheadMax.load(std::memory_order_relaxed)) sl.stats.aheadMax.store(ahead, std::memory_order_relaxed);
+            if (ahead < sl.stats.aheadMin.load(std::memory_order_relaxed)) sl.stats.aheadMin.store(ahead, std::memory_order_relaxed);
+        }
+        switch (w) {
+        case FrameQueue::Write::ok: break;
+        case FrameQueue::Write::late: stats_.rxLate.fetch_add(1, std::memory_order_relaxed); sl.stats.late.fetch_add(1, std::memory_order_relaxed); break;
+        case FrameQueue::Write::busy: stats_.rxBusy.fetch_add(1, std::memory_order_relaxed); sl.stats.busy.fetch_add(1, std::memory_order_relaxed); break;
+        case FrameQueue::Write::overflow: stats_.rxOverflow.fetch_add(1, std::memory_order_relaxed); sl.stats.overflow.fetch_add(1, std::memory_order_relaxed); break;
+        }
+        aoo_sink_send(sl.sink);
+        return playing;
+    }
+    // BL-012 B2, slackPerPeer: the ticks up to rxK_ of participants that wait
+    // for late data, each as soon as its data is there or its limit is
+    // reached. `again`: the earliest time to look again. Returns whether a
+    // tick ran.
+    bool catchUp(U now, U& again) {
+        bool ran = false;
+        for (unsigned i = 0; i < cfg_.peers; ++i) {
+            auto& sl = (*slots_)[i];
+            while (sl.k < rxK_) {
+                if (const U look = waitUntil(dry(sl), slackLimit(sl.k), now, sl.slackSince)) {
+                    again = again ? std::min(again, look) : look;
+                    break;
+                }
+                sl.slackSince = 0;
+                slotTick(i, sl, tickDue(sl.k), tagRate(rxClock_), now, 0);
+                ran = true;
+            }
+        }
+        return ran;
     }
     // TX worker: apply slot changes to the source's sink list.
     void syncTx() {
@@ -1498,17 +1557,17 @@ private:
         if (sl.down && arrived > sl.burst) sl.burst = arrived;
         auto& st = sl.stats;
         auto outageEnd = [&] {
-            const U ticks = rxK_ - sl.downSince;
+            const U ticks = sl.k - sl.downSince;
             if (ticks > st.outageTicksMax.load(std::memory_order_relaxed)) st.outageTicksMax.store(ticks, std::memory_order_relaxed);
         };
         auto promote = [&] {
             if (sl.down) {
-                const U ticks = rxK_ + 1 - sl.downSince;
+                const U ticks = sl.k + 1 - sl.downSince;
                 st.recoverTicksSum.fetch_add(ticks, std::memory_order_relaxed);
                 st.recoverN.fetch_add(1, std::memory_order_relaxed);
                 if (ticks > st.recoverTicksMax.load(std::memory_order_relaxed)) st.recoverTicksMax.store(ticks, std::memory_order_relaxed);
                 st.resumes.fetch_add(1, std::memory_order_relaxed);
-                sl.backAt = rxK_;
+                sl.backAt = sl.k;
             }
             sl.down = false;
             sl.resetDone = false;
@@ -1548,10 +1607,10 @@ private:
                 sl.burst = 0;
                 sl.settledBefore = sl.occRef >= 0;
                 sl.down = true;
-                if (sl.wasOut && double(rxK_ - sl.backAt) * double(cfg_.block) < cfg_.trimRepeatSec * (rate_ > 0 ? rate_ : 48000.0)) sl.keepSurplus = true;
+                if (sl.wasOut && double(sl.k - sl.backAt) * double(cfg_.block) < cfg_.trimRepeatSec * (rate_ > 0 ? rate_ : 48000.0)) sl.keepSurplus = true;
                 sl.wasOut = true;
                 sl.resetDone = false;
-                sl.downSince = rxK_;
+                sl.downSince = sl.k;
                 sl.downGen = rxClock_.generation();
                 sl.downSteps = rxClock_.steps();
                 st.gaps.fetch_add(1, std::memory_order_relaxed);
@@ -1569,7 +1628,7 @@ private:
                 resetSource(sl);
                 st.staleResets.fetch_add(1, std::memory_order_relaxed);
             }
-            if (sl.st == StreamState::gap && rxK_ + 1 - sl.downSince >= R.starveBlocks) {
+            if (sl.st == StreamState::gap && sl.k + 1 - sl.downSince >= R.starveBlocks) {
                 st.starves.fetch_add(1, std::memory_order_relaxed);
                 publish(sl, StreamState::starved);
             }
@@ -1578,7 +1637,7 @@ private:
             if (!playable) {
                 sl.okRun = 0;
                 if (!sl.down) { publish(sl, StreamState::absent); break; }
-                publish(sl, rxK_ + 1 - sl.downSince >= R.starveBlocks ? StreamState::starved : StreamState::gap);
+                publish(sl, sl.k + 1 - sl.downSince >= R.starveBlocks ? StreamState::starved : StreamState::gap);
             } else if (arrived > R.staleArrivals) {  // a backlog delivered faster than real time: drop it
                 resetSource(sl);
                 st.staleResets.fetch_add(1, std::memory_order_relaxed);
@@ -1722,10 +1781,14 @@ private:
         generation_ = timeline_.read(lastPoint_) ? lastPoint_.generation : generation_ + 1;
         txClock_ = StreamClock{cfg_.clockHorizonSec};
         rxClock_ = StreamClock{cfg_.clockHorizonSec};
-        for (unsigned i = 0; i < cfg_.peers; ++i) (*slots_)[i].axis = TagAxis{};
+        for (unsigned i = 0; i < cfg_.peers; ++i) {
+            auto& sl = (*slots_)[i];
+            sl.axis = TagAxis{};
+            sl.k = sl.slackSince = 0;
+        }
         txAxis_ = TagAxis{};
         txSent_ = 0;
-        rxK_ = 0;
+        rxK_ = playedTo_ = 0;
         slackSince_ = 0;
         rxStarted_ = false;
     }
@@ -1950,6 +2013,7 @@ private:
     StreamClock txClock_, rxClock_;  // TX and RX worker, one each
     TagAxis txAxis_;
     U txSent_{}, rxK_{};
+    U playedTo_{};    // RX worker: ticks before this are counted in rxPlaying
     U slackSince_{};  // BL-001 RX worker: tick rxK_ has waited for data since (0: not)
     bool rxStarted_{};
     FrameQueue::Shape shape_{};
