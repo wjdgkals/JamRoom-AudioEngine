@@ -262,6 +262,7 @@ int main(int argc, char** argv) {
         else if (k == "amp") amp = float(std::atof(v.c_str()));
         else if (k == "mmcss") mmcss = v == "1";
         else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());
+        else if (k == "slack") cfg.leadSlack = v == "1";  // BL-001 research: wait for late data inside the lead
         else if (k == "vdev_spin_us") spinUs = U(std::atoll(v.c_str()));
         else if (k == "win_s") winS = std::atof(v.c_str());
         else if (k == "growth_limit_ms") growthLimit = std::atof(v.c_str());

@@ -20,12 +20,14 @@ using ull = unsigned long long;
 
 // Read before the bench's own Stop, which ends the output too.
 struct Ends {
+    U slackTicks{}, slackExpired{}, slackMaxUs{};  // leadSlack
     U noReady{}, deadline{}, stopped{}, fault{}, other{}, frame{}, us{};
     OutputEnd last{OutputEnd::none};
 };
 inline Ends ends(const P2Engine& e) {
     const auto& s = e.session();
-    return {s.outputEndCount(OutputEnd::noReadySources), s.outputEndCount(OutputEnd::deadline), s.outputEndCount(OutputEnd::stopped),
+    return {e.stats().rxSlackTicks.load(), e.stats().rxSlackExpired.load(), e.stats().rxSlackMaxUs.load(),
+            s.outputEndCount(OutputEnd::noReadySources), s.outputEndCount(OutputEnd::deadline), s.outputEndCount(OutputEnd::stopped),
             s.outputEndCount(OutputEnd::fault), s.outputEndCount(OutputEnd::other), s.lastOutputEndFrame(), s.lastOutputEndUs(), s.lastOutputEnd()};
 }
 
@@ -71,10 +73,10 @@ inline void print(const char* name, const Ends& x, const tr::Pcm& out, U from, U
     const auto ms = [&](U us) { return us >= startUs ? double(us - startUs) / 1e3 : 0.0; };
     const auto r = zeroRuns(out, from, to, 32);
     std::printf("silence peer=%s runs=%llu longest_ms=%.1f total_ms=%.1f first_s=%.3f to_end=%d end_reason=%s end_ms=%.1f ends no_ready=%llu "
-                "deadline=%llu stopped=%llu fault=%llu other=%llu stream_events=%zu lost=%llu\n",
+                "deadline=%llu stopped=%llu fault=%llu other=%llu stream_events=%zu lost=%llu slack_ticks=%llu slack_expired=%llu slack_max_ms=%.2f\n",
                 name, (ull)r.n, double(r.longest) / 48.0, double(r.total) / 48.0, r.n ? double(r.first) / 48000.0 : -1.0, int(r.toEnd),
                 outputEndName(x.last), x.last == OutputEnd::none ? -1.0 : ms(x.us), (ull)x.noReady, (ull)x.deadline, (ull)x.stopped,
-                (ull)x.fault, (ull)x.other, log.n.load(), (ull)log.lost.load());
+                (ull)x.fault, (ull)x.other, log.n.load(), (ull)log.lost.load(), (ull)x.slackTicks, (ull)x.slackExpired, double(x.slackMaxUs) / 1e3);
     // Each entry into `gap` with the thread stalls just before it: which side
     // stopped (sender device, sender TX worker, this RX worker, this device).
     const std::size_t n = log.n.load();

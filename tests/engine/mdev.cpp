@@ -287,6 +287,7 @@ struct Sim {
     unsigned lead{2};
     int aooMs{10};
     unsigned block{256};                       // BL-001: network block
+    bool slack{false};                         // BL-001: P2Config::leadSlack
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
     std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
     bool noRef{false};                         // 4.5.5f: no whole-run references (long runs)
@@ -318,6 +319,7 @@ static void make(Sim& s, unsigned slots) {
         if (i < s.sizes.size() && !s.sizes[i].empty()) q.dev->sizes = s.sizes[i];
         P2Config c{};
         c.block = s.block;
+        c.leadSlack = s.slack;
         if (s.pace) {
             c.txQuantum = c.block;
             for (auto n : q.dev->sizes) c.txQuantum = std::gcd(c.txQuantum, n);
@@ -689,7 +691,13 @@ static GapResult gapRun(const GapCase& c) {
                 ++r.failedOut;
                 const int pl = play.played(t.f0[i], t.f0[i] + 256, unsigned(who[q] - 1));
                 if (pl == 0) ++r.engineUnplayed;
-                else if (pl == 1) {
+                else if (pl == 1 && [&] {  // beside another faulted slot's concealed tail: same rule as above
+                             bool conc = false;
+                             for (auto o : c.out) conc |= o != who[q] && play.any(t.f0[i], t.f0[i] + 256, 16 + unsigned(o - 1)) == 1;
+                             return conc;
+                         }()) {
+                    ++r.othersInterfered;
+                } else if (pl == 1) {
                     ++r.measurementOnly;
                     std::printf("INFO %s: p%zu block at %.4f s failed although played (fault arrives %.4f..%.4f s)\n", c.name.c_str(), who[q],
                                 double(t.f0[i]) / 48000, double(arrStart) / 48000, double(arrEnd) / 48000);
@@ -1996,6 +2004,15 @@ int main(int argc, char** argv) {
         c.conceal = true;
         expectOutage(c, gapRun(c));
     };
+    tests["lastone-plain"] = [] {  // the same without concealment: no signal beside the streams, nothing to except
+        GapCase c;
+        c.name = "lastone-plain";
+        c.out = {2, 3};
+        c.ms = 500;
+        const auto r = gapRun(c);
+        expectOutage(c, r);
+        expect(r.measurementOnly == 0 && r.othersInterfered == 0, "lastone-plain: every block the engine played is identified");
+    };
     tests["variable-gap"] = [] {
         GapCase c;
         c.name = "variable-gap";
@@ -2114,8 +2131,105 @@ int main(int argc, char** argv) {
             print((name + "-other").c_str(), 1, {0}, b);
             // A receive gap touches nothing at the other listener. (A stalled
             // device also stops its own sound card clock: not judged here.)
-            expect(stall || (clean(b.src[0]) && endsB == 0), name + ": the other direction is not affected by a receive gap");
+            if (!stall) expect(clean(b.src[0]) && endsB == 0, name + ": the other direction is not affected by a receive gap");
         };
+
+    // BL-001 leadSlack: the same interruption with the option off and on.
+    // `hold`: the network keeps the datagrams for `ms`, then delivers them all.
+    // `stall`: the sender's device stops for `ms`, then catches up (the blocks
+    // it finishes late are sent as zeros, as before).
+    struct SlackCase { unsigned block, lead; int aooMs; double ms; bool stall, slack; std::vector<std::vector<unsigned>> sizes; };
+    struct SlackResult { U ends{}, notReady{}, missing{}, late{}, ticks{}, expired{}, maxUs{}; OutputEnd why{}; Analysis before, after, all; };
+    const auto slackRun = [](const char* what, const SlackCase& c) {
+        auto s = build(2);
+        s->block = c.block;
+        s->lead = c.lead;
+        s->aooMs = c.aooMs;
+        s->seconds = 16;
+        s->slack = c.slack;
+        s->sizes = c.sizes.empty() ? std::vector<std::vector<unsigned>>{{c.block}, {c.block}} : c.sizes;
+        if (c.ms > 0 && !c.stall) {
+            s->p[0].fault = std::make_unique<FaultPlan>();
+            s->p[0].fault->rules.push_back({0, 11.0, 11.0 + c.ms / 1000, 2, 0});
+        }
+        make(*s, 1);
+        if (c.ms > 0 && c.stall) s->p[1].dev->stalls.push_back({11.0, c.ms});
+        mesh(*s, 2);
+        run(*s, {0, 1});
+        const auto& e = *s->p[0].eng;
+        SlackResult r{};
+        r.why = e.session().lastOutputEnd();
+        r.ends = e.session().outputEndCount(OutputEnd::noReadySources);
+        r.notReady = e.stats().notReady;
+        r.missing = e.stats().framesMissing;
+        r.late = e.stats().rxLate;
+        r.ticks = e.stats().rxSlackTicks;
+        r.expired = e.stats().rxSlackExpired;
+        r.maxUs = e.stats().rxSlackMaxUs;
+        r.before = analyse(*s, 0, {1}, sec(9), sec(10.9));
+        r.after = analyse(*s, 0, {1}, sec(11.2), sec(15.5));
+        r.all = analyse(*s, 0, {1}, sec(9), sec(15.5));
+        std::printf("INFO %s block=%u lead=%u %s_ms=%.0f slack=%d: ends=%llu missing=%llu late=%llu slack_ticks=%llu expired=%llu max_wait_us=%llu\n", what, c.block,
+                    c.lead, c.stall ? "stall" : "hold", c.ms, int(c.slack), (unsigned long long)r.ends, (unsigned long long)r.missing, (unsigned long long)r.late,
+                    (unsigned long long)r.ticks, (unsigned long long)r.expired, (unsigned long long)r.maxUs);
+        print(what, 0, {1}, r.all);
+        return r;
+    };
+    // The AOO receive queue alone (AooPatch.cmake, BL-001), no option: 4 blocks
+    // are queued at 128 frames and 5 ms, so datagrams 8 ms late cost nothing.
+    // Before the patch AOO underran with 2 received blocks still waiting: the
+    // output ended for good (841 of 1218 blocks silent).
+    tests["pair-hold"] = [slackRun] {
+        const auto r = slackRun("pair-hold", {128, 3, 5, 8, false, false, {}});
+        expect(r.ends == 0 && r.why == OutputEnd::none && r.ticks == 0, "pair-hold: datagrams 8 ms late do not end the output");
+        expect(clean(r.all.src[0]) && std::labs(r.after.src[0].lag - r.before.src[0].lag) <= 2, "pair-hold: every received block is heard, delay unchanged");
+    };
+    // Late data the lead can absorb: off, the output ends for good; on, every
+    // block plays and the delay is the same as before the interruption.
+    tests["slack-hold"] = [slackRun] {
+        const SlackCase cases[]{{128, 3, 5, 12, false, false, {}}, {64, 4, 5, 7, false, false, {}}, {256, 2, 10, 14, false, false, {}}};
+        for (SlackCase c : cases) {
+            const std::string n = "slack-hold " + std::to_string(c.block);
+            const auto off = slackRun("slack-hold-off", c);
+            expect(off.ends == 1 && off.why == OutputEnd::noReadySources && off.ticks == 0, n + ": off, the output ends (noReadySources), nothing waited");
+            c.slack = true;
+            const auto on = slackRun("slack-hold-on", c);
+            expect(on.ends == 0 && on.late == 0 && on.ticks > 0 && on.expired == 0, n + ": on, the output stays open and no block is late");
+            expect(clean(on.all.src[0]) && std::labs(on.after.src[0].lag - on.before.src[0].lag) <= 2, n + ": on, every block heard, delay unchanged");
+        }
+    };
+    tests["slack-stall"] = [slackRun] {  // the sender's device
+        SlackCase c{128, 3, 5, 12, true, false, {}};
+        const auto off = slackRun("slack-stall-off", c);
+        expect(off.ends == 1 && off.why == OutputEnd::noReadySources, "slack-stall: off, the output ends (noReadySources)");
+        c.slack = true;
+        const auto on = slackRun("slack-stall-on", c);
+        expect(on.ends == 0 && on.late == 0 && clean(on.after.src[0]) && std::labs(on.after.src[0].lag - on.before.src[0].lag) <= 2,
+               "slack-stall: on, the output stays open, heard again at the same delay");
+    };
+    // Beyond the lead the contract is unchanged; without faults nothing changes.
+    tests["slack-limit"] = [slackRun] {
+        const auto gone = slackRun("slack-limit", {128, 3, 5, 20, false, true, {}});
+        expect(gone.ends == 1 && gone.why == OutputEnd::noReadySources && gone.expired >= 1, "slack-limit: 20 ms late, the output ends as without the option");
+        const auto off = slackRun("slack-none-off", {128, 3, 5, 0, false, false, {}});
+        const auto on = slackRun("slack-none-on", {128, 3, 5, 0, false, true, {}});
+        expect(on.ends == 0 && on.late == 0 && clean(on.all.src[0]) && on.all.src[0].lag == off.all.src[0].lag && on.ticks == 0 && on.missing == off.missing,
+               "slack-limit: no fault, same delay as with the option off");
+        // Callbacks larger than B and not aligned to it: a waiting tick must
+        // still write its block before the first callback that reads it
+        // (missing frames: only those before the stream's start, as when off).
+        const SlackCase uneven[]{{128, 5, 10, 18, false, true, {{192, 64, 256, 128}, {128}}},
+                                 {128, 5, 10, 18, false, true, {{64, 256, 192}, {128}}},
+                                 {256, 3, 10, 14, false, true, {{480}, {256}}}};
+        for (SlackCase c : uneven) {
+            const auto v = slackRun("slack-variable", c);
+            c.ms = 0;
+            c.slack = false;
+            const auto base = slackRun("slack-variable-base", c);
+            expect(v.ends == 0 && v.ticks > 0 && v.missing == base.missing && clean(v.all.src[0]),
+                   "slack-limit: uneven callbacks (" + std::to_string(c.sizes[0][0]) + ", ...), no frame missing because of the wait");
+        }
+    };
 
     // Silence the sender sends is a stream, not a shortage.
     tests["silence"] = [] {

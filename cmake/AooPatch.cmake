@@ -22,6 +22,16 @@
 # sample). The engine's occupancy control reads it on the RX worker; nothing
 # else in AOO uses the option.
 #
+# BL-001, sink.cpp: received blocks wait in the block queue while the audio
+# queue is full and were moved on only when another datagram arrived. When
+# arrivals paused, the audio queue ran dry with complete blocks still waiting
+# (2 of 4 blocks with 128 frames and 5 ms), and the underrun recovery then
+# threw them away. source_desc::process() now moves them itself when it needs
+# more samples and its audio queue is empty, i.e. only where it would have
+# underrun. The engine calls
+# process() and handle_message() on one thread (the RX worker); AOO used with a
+# separate network thread would need a lock around the block queue.
+#
 # The fetched tree stays as verified by its manifest; the patched copy of
 # source.cpp is written to the build tree and compiled instead. The
 # configure fails if the original text is not found exactly once.
@@ -54,6 +64,14 @@ function(jae_aoo_patched_sink aoo_dir out_var)
         message(FATAL_ERROR "AOO patch: expected text not found exactly once in ${src}")
     endif()
     string(REPLACE "${old}" "${new}" text "${text}")
+    set(old2 "    while (audioqueue_.read_available() && infoqueue_.read_available()\n")
+    set(new2 "    while (readsamples > resampler_.read_available()  // JamRoom BL-001: refill an empty queue\n           && (audioqueue_.read_available() || (process_blocks(), audioqueue_.read_available())) && infoqueue_.read_available()\n")
+    string(FIND "${text}" "${old2}" first)
+    string(FIND "${text}" "${old2}" last REVERSE)
+    if(first EQUAL -1 OR NOT first EQUAL last)
+        message(FATAL_ERROR "AOO patch: expected text (process loop) not found exactly once in ${src}")
+    endif()
+    string(REPLACE "${old2}" "${new2}" text "${text}")
     set(dir "${CMAKE_BINARY_DIR}/aoo_patched")
     file(MAKE_DIRECTORY "${dir}")
     file(WRITE "${dir}/sink.cpp.new" "${text}")

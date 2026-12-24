@@ -370,7 +370,13 @@ int main(int argc, char** argv) {
         auto o = simulate(s, true);
         expect(clean(o.ab) && clean(o.ba), "synthetic: ident generated in fill (inputs=0) reaches the peer");
     };
-    tests["variable"] = [] {
+    // BL-001: B's callbacks 60 ms late every 12th callback, then on schedule.
+    const auto stops = [] {
+        decltype(Side::late) v;
+        for (U k = 12; k < 4000; k += 12) v.push_back({k, 60000, true});
+        return v;
+    };
+    tests["variable"] = [stops] {
         Script s = mk("variable");
         s.a.sizes = {192, 320, 256, 128, 384};  // mean 256, max 384 (8 ms)
         s.b.sizes = {240, 272, 64, 448};        // mean 256, max 448 (9.3 ms burst after 1.3 ms)
@@ -384,24 +390,39 @@ int main(int argc, char** argv) {
         expect(clean(o.ab), "variable: A->B clean (sender callbacks up to 8 ms, AOO sink buffer 10 ms)");
         expect(o.stepsA == 0 && o.stepsB == 0, "variable: no device-clock axis step from size variation");
         expect(o.missA <= 1024 && o.missB <= 1024, "variable: no missing queue frames after start (<= 1 + lead blocks)");
-        expect(!clean(o.ba) && o.rxPlayingA < o.rxTicksA && o.stateA == DeviceState::open && o.handedA < 100,
-               "variable: B->A with 9.3 ms sender bursts underruns the 10 ms AOO sink -> no ready source -> output locked, not reopened (documented supply shortage)");
+        // BL-001: 9.3 ms sender bursts fit the 10 ms AOO sink. Before the
+        // receive queue patch (AooPatch.cmake) AOO underran here with received
+        // blocks still waiting, and A's output locked.
+        expect(clean(o.ba) && o.stateA == DeviceState::open, "variable: B->A clean with 9.3 ms sender bursts inside the 10 ms AOO sink");
+        // A real shortage still locks the output: B's callbacks stop for 60 ms
+        // again and again and then catch up.
+        Script t = s;
+        t.name = "variable-short";
+        t.b.late = stops();
+        auto q = simulate(t, true);
+        expect(!clean(q.ba) && q.rxPlayingA < q.rxTicksA && q.stateA == DeviceState::open && q.handedA < 100,
+               "variable: 60 ms sender stops underrun the AOO sink -> no ready source -> output locked, not reopened (documented supply shortage)");
     };
-    // 4.5.5e default (resync after 2 playable ticks): the bursty B stream
-    // flaps between playable and unplayable and plays at A only in short
-    // resynced runs. It was not ready when A's one Recover was applied, so
-    // the Recover is refused (streamNotReady), A's output never opens and A
-    // does not send. A supply shortage, locked, not reopened (deterministic).
-    tests["variable-resync"] = [] {
+    // 4.5.5e default resync rule. 10 ms sink: the bursty stream plays (BL-001,
+    // as in `variable`). B stopping 60 ms at a time: a real shortage; the stream
+    // flaps and plays at A only in short resynced runs. It is not ready when
+    // A's one Recover is applied, so the Recover is refused (streamNotReady),
+    // A's output never opens and A does not send: locked, not reopened.
+    tests["variable-resync"] = [stops] {
         Script s = mk("variable-resync2");
         s.a.sizes = {192, 320, 256, 128, 384};
         s.b.sizes = {240, 272, 64, 448};
         s.a.lead = s.b.lead = 3;
         auto o = simulate(s, true);
-        std::printf("INFO variable-resync: A plays B in %llu of %llu RX ticks, A handed %llu blocks, A recovered %d\n",
-                    (unsigned long long)o.rxPlayingA, (unsigned long long)o.rxTicksA, (unsigned long long)o.handedA, int(o.recoveredA));
-        expect(!clean(o.ba) && o.rxPlayingA < o.rxTicksA / 2 && !o.recoveredA && o.handedA == 0 && o.stateA == DeviceState::open &&
-                   o.overCeiling == 0,
+        expect(clean(o.ab) && clean(o.ba) && o.recoveredA, "variable-resync: 10 ms sink, both directions clean with the default resync rule");
+        Script t = s;
+        t.name = "variable-resync-short";
+        t.b.late = stops();
+        auto q = simulate(t, true);
+        std::printf("INFO variable-resync-short: A plays B in %llu of %llu RX ticks, A handed %llu blocks, A recovered %d\n",
+                    (unsigned long long)q.rxPlayingA, (unsigned long long)q.rxTicksA, (unsigned long long)q.handedA, int(q.recoveredA));
+        expect(!clean(q.ba) && q.rxPlayingA < q.rxTicksA / 2 && !q.recoveredA && q.handedA == 0 && q.stateA == DeviceState::open &&
+                   q.overCeiling == 0,
                "variable-resync: the flapping stream plays only in short resynced runs; A stays locked (Recover refused, nothing handed)");
     };
     tests["variable20"] = [] {

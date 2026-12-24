@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <thread>
 #include <vector>
 
@@ -451,6 +452,19 @@ struct P2Config {
     // runs dry, and its underrun recovery then drops the blocks queued behind
     // it; with 0 the missing block becomes one zero block (counted as lost).
     int aooResendLimit{-1};
+    // BL-001 research option (default off): let the lead absorb late data too.
+    // RX tick k produces the block the device needs `lead` blocks later, but
+    // the tick runs early in that time, so a sender or network stall longer
+    // than the AOO buffer alone ends the stream (and, with one sender, the
+    // whole output: contract S7) while the lead is still unused. With this on,
+    // a tick that finds less than a block queued for a playing participant waits for
+    // its data, at most until `leadSlackMarginUs` before the device needs the
+    // block (0: half a block, at least 1 ms); then it runs as without the
+    // option. Same block, same tag, same output position: no added delay.
+    // Only streams in `playing` are waited for, never one that is out. A block
+    // that waits for a resend counts as queued: such a tick does not wait.
+    bool leadSlack{false};
+    unsigned leadSlackMarginUs{0};
     // Stage 4.5.5f: horizon (s) of the device clock fit (StreamClock).
     double clockHorizonSec{20};
     // Stage 4.5.5f occupancy guard, per participant (docs/CLOCK_455F.md).
@@ -514,11 +528,14 @@ struct P2Stats {
     std::atomic<U> clockSteps{}, clockSkipped{};
     std::atomic<U> rxUnknown{}, rxTickMaxUs{}, rxTickSumUs{};  // 4.5.5d: drops from unknown senders, tick cost
     std::atomic<U> rxWakeLateTicks{};  // 4.5.5e: RX ticks that ran more than half a period late
+    // BL-001 leadSlack: ticks that waited for data, those whose data did not
+    // come in time, the longest wait
+    std::atomic<U> rxSlackTicks{}, rxSlackExpired{}, rxSlackMaxUs{};
     void reset() {
         for (auto* a : {&callbacks, &notReady, &partial, &framesMissing, &framesPresent, &maxCallback, &captureFrames, &captureDropped,
                         &txBlocks, &txZero, &txLate, &txEnqueueFail, &txNoClock, &txUnknown, &rxTicks, &rxPlaying, &rxLate,
                         &rxBusy, &rxOverflow, &rxWakeLateMaxUs, &rxNoClock, &clockSteps, &clockSkipped, &rxUnknown,
-                        &rxTickMaxUs, &rxTickSumUs, &rxWakeLateTicks})
+                        &rxTickMaxUs, &rxTickSumUs, &rxWakeLateTicks, &rxSlackTicks, &rxSlackExpired, &rxSlackMaxUs})
             a->store(0);
         minCallback.store(~U(0));
     }
@@ -981,8 +998,16 @@ public:
         }
         const double due = rxClock_.timeUs(double(rxK_ * cfg_.block)) + cfg_.rxPhase * double(periodUs());
         const U now = clock_.now(clock_.data);
-        if (double(now) < due) return std::max<U>(2, U(std::ceil(due)));
-        const U wakeLate = U(double(now) - due);
+        if (double(now) < due) {
+            slackSince_ = 0;  // the clock fit moved the tick later: not due any more
+            return std::max<U>(2, U(std::ceil(due)));
+        }
+        if (cfg_.leadSlack) {
+            if (const U again = waitForData(now)) return again;
+        }
+        // The tick's own wake-up delay, without the time it waited for data.
+        const U wakeLate = U(std::max(0.0, double(slackSince_ ? slackSince_ : now) - due));
+        slackSince_ = 0;
         if (wakeLate > stats_.rxWakeLateMaxUs.load(std::memory_order_relaxed))
             stats_.rxWakeLateMaxUs.store(wakeLate, std::memory_order_relaxed);
         stats_.rxWakeLateTicks.fetch_add(wakeLate * 2 > periodUs(), std::memory_order_relaxed);
@@ -1111,6 +1136,7 @@ private:
         std::array<char, 2048> bytes{};
     };
     static constexpr std::size_t heldCapacity = 1024;
+    static constexpr U slackPollUs = 200;
 
     // Tag rate: the fitted device rate, or the nominal one (comparison mode).
     double tagRate(const StreamClock& c) const noexcept { return cfg_.nominalTags ? rate_ : c.rate(); }
@@ -1118,6 +1144,43 @@ private:
         DeviceTimeline::Point p{};
         if (timeline_.read(p)) c.observe(p);
         return c.generation() != 0 && c.generation() == generation_;
+    }
+    // BL-001 leadSlack, before tick rxK_ runs: the time (us) to look again, or
+    // 0 to run it now. RX worker only; it never blocks here, so the socket is
+    // drained at every look.
+    U waitForData(U now) noexcept {
+        // Dry: less than the block this tick must produce is queued (the fill
+        // counts queued blocks and the resampler's samples, AooPatch.cmake;
+        // + 1: the resampler rounds down).
+        bool dry = false;
+        const double need = double(cfg_.block + 1);
+        for (unsigned i = 0; i < cfg_.peers && !dry; ++i) {
+            auto& sl = (*slots_)[i];
+            float fill = 0.f;
+            dry = sl.rxOn && sl.st == StreamState::playing && sl.srcId >= 0 &&
+                  aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_buffer_fill_ratio, &fill, sizeof(fill)) &&
+                  double(fill) * double(aooCapacity_) < need;
+        }
+        // The first callback that reads block rxK_ + lead starts at most
+        // (largest - g) frames before it: callbacks start at multiples of the
+        // common divisor g of their sizes (and of B).
+        const U big = std::max<U>(stats_.maxCallback.load(std::memory_order_relaxed), 1);
+        const U g = std::gcd(std::max<U>(1, callbackGcd_.load(std::memory_order_relaxed)), U(cfg_.block));
+        const double margin = cfg_.leadSlackMarginUs ? double(cfg_.leadSlackMarginUs) : std::max(1000.0, double(periodUs()) / 2);
+        const double limit = rxClock_.timeUs(double((rxK_ + cfg_.lead) * cfg_.block) - double(big > g ? big - g : 0)) - margin;
+        if (dry && double(now) < limit) {
+            if (!slackSince_) {
+                slackSince_ = now;
+                stats_.rxSlackTicks.fetch_add(1, std::memory_order_relaxed);
+            }
+            return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(limit))));
+        }
+        if (slackSince_) {
+            const U waited = now - slackSince_;
+            if (waited > stats_.rxSlackMaxUs.load(std::memory_order_relaxed)) stats_.rxSlackMaxUs.store(waited, std::memory_order_relaxed);
+            stats_.rxSlackExpired.fetch_add(dry, std::memory_order_relaxed);
+        }
+        return 0;
     }
     // TX worker: apply slot changes to the source's sink list.
     void syncTx() {
@@ -1468,6 +1531,7 @@ private:
         txAxis_ = TagAxis{};
         txSent_ = 0;
         rxK_ = 0;
+        slackSince_ = 0;
         rxStarted_ = false;
     }
     bool makeSink(Slot& sl) {
@@ -1556,6 +1620,7 @@ private:
     static void fillThunk(void* p, Packet& packet, std::size_t n) noexcept { static_cast<P2Engine*>(p)->fill(packet, n); }
     void fill(Packet& packet, std::size_t n) noexcept {
         lastCallback_.store(n, std::memory_order_relaxed);
+        if (const U g = callbackGcd_.load(std::memory_order_relaxed); !g || n % g) callbackGcd_.store(std::gcd(g, U(n)), std::memory_order_relaxed);
         if (cfg_.input != InputSource::device) synth(n);
         const U pos = packet.stamp.firstFrame;
         bool anyReady = false;
@@ -1643,6 +1708,7 @@ private:
         }
         input_.reset();
         captured_.store(0, std::memory_order_release);
+        callbackGcd_.store(0, std::memory_order_relaxed);
         lastCallback_.store(cfg_.block, std::memory_order_relaxed);
         synthFrame_ = 0;
     }
@@ -1667,6 +1733,7 @@ private:
     P2Stats stats_;
     // device thread
     std::atomic<U> captured_{0}, lastCallback_{256};
+    std::atomic<U> callbackGcd_{0};  // BL-001: common divisor of the callback sizes since open
     U synthFrame_{};
     // owner / workers (workers own their part while running)
     std::thread txThread_, rxThread_;
@@ -1679,6 +1746,7 @@ private:
     StreamClock txClock_, rxClock_;  // TX and RX worker, one each
     TagAxis txAxis_;
     U txSent_{}, rxK_{};
+    U slackSince_{};  // BL-001 RX worker: tick rxK_ has waited for data since (0: not)
     bool rxStarted_{};
     FrameQueue::Shape shape_{};
     unsigned resyncNeed_{1};

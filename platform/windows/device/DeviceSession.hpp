@@ -236,6 +236,7 @@ public:
         if (state_ == DeviceState::open && fault_.load() != DeviceFault::none) {
             closing_.store(true);
             backend_.stop();
+            noteEnd(OutputEnd::fault, position_, clock_.now(clock_.data));  // no callback after the fault (joined)
             running_.store(false);
             device_.close();
             backend_.close();
