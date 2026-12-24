@@ -24,28 +24,29 @@
 ## 현재 작업
 
 ```
-id: BL-002 언더런 분류 계측 (Phase F, 앞당김)
-level: 2 (계측·시험, 엔진 소리 경로 변경 없음. 단일 에이전트)
-goal: 128 브릿지 언더런마다 원인(DAW 호출 간격, DAW 쓰기 지연, 본체 밀림, 본체 기상, 처리 시간)을 이름 붙여, OS별로 무엇을 고칠지 정한다
-class: 브릿지 기상 지연(목표 구조 2절), DAW 호출 지터
-done_when: 결정적 시험으로 원인별 분류 확인(완료), Linux·Windows 120 s 128의 언더런이 분류됨(CI 진행 중), 주원인에 맞는 다음 조치 결정
-done: 계측(HostBackend, 공유 메모리 배치 변경 없음), 시험 bridge_underrun_cause, 벤치·bridge.yml 출력, 문서 9.6절
-candidate_commit: ca5d719
-next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51675861569 (Linux), 51675864682 (Windows). bridge 작업 로그에서 '^underrun', 'daw_missed_calls'를 poll과 event로 비교한다
-open_questions: daw_interval 언더런이 daw_missed_calls와 일치하는가(일치하면 모의 DAW의 정지라 실제 장치도 끊겼을 상황). 원인 표를 본 뒤 BL-002 해결책 또는 BL-012 B3의 남은 후보로 간다
+id: APR-004 (BL-027 기본 켬)
+level: 3 (구현 뒤 독립 리뷰 1명)
+goal: steadyRefill을 개발 브랜치 기본값으로 켜고, 가짜 언더런과 실제 데이터 부족을 구분해 검증한다
+done_when: 결정적 회귀, 2~4명 비교, 지연·여유 측정, 독립 리뷰, 양 OS CI(256·128 direct·bridge, multi, 새니타이저, refill A/B)
+done: 기본 켬(a0d3a2a), 원인 표시와 리뷰 반영(75f733d), 결정적 185/185, 문서
+candidate_commit: 75f733d
+next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51684467976 (Linux), 51684470337 (Windows). 끝나면 75f733d의 CI를 실행한다(계측만 바뀜: Linux sanitizers, Windows msvc)
+open_questions: refill A/B에서 켠 쪽에만 있는 실패가 있는가
 ```
 
 ## 진행 중 CI
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 51675861569 | `ca5d719` | bridge, bench `120\|256\|bridge;120\|128\|bridge bridge:wake=event` | 계측 회귀, 128 언더런 원인 분류 | 2026-12-24 22:09 |
-| Windows | 51675864682 | 같음 | 같음 | 같음 | 같음 |
+| Linux | 51684467976 | `a0d3a2a` | bridge, multi, sanitizers, refill_ab, bench `120\|256 128\|direct bridge` | APR-004 기본 켬 검증 | 2026-12-24 23:14 |
+| Windows | 51684470337 | 같음 | bridge, multi, defaults_ab(key=refill), 같은 bench | 같음 | 같음 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-24 | Linux | 51675861569 | `ca5d719` | bridge, 120 s 256 poll, 128 poll·event | build-test 성공. 벤치 256 poll P, 128 poll P, 128 event **F**(언더런 2: 본체 기상 5.3 ms와 그에 따른 밀림, 5.3 ms 무음, 출력 유지. BL-002) |
+| 2026-12-24 | Windows | 51675864682 | 같음 | 같음 | msvc 성공. 벤치 256 poll P, 128 poll P, 128 event **F**(언더런 0. 상대 송신 13.5 ms 정지로 데이터 부족 → `no_ready_sources` 잠금, 28.1 s 무음. 브릿지·BL-027과 무관, BL-010·BL-013) |
 | 2026-12-24 | Linux | 51667583851 | `7ced0e8`(엔진 `603ea79`) | bridge, multi, sanitizers, 120 s 256·128 | build-test(179, 실시간 7), bridge(벤치 4개 모두 P, 128 bridge 언더런 0), ASan/UBSan, TSan 성공. multi **F**: `gap100_n6` 1건(p3→p0이 19.3 s에 끊김, BL-027과 같은 모양, 미확정). 2–4명은 600 s 포함 전부 P |
 | 2026-12-24 | Windows | 51667580290 | 같음 | bridge, multi, 같은 bench | msvc 성공. 벤치 256 P/P, 128 direct P, 128 bridge **F**(언더런 9, 본체 깨어남 최대 1.81 ms, 모의 DAW 지각 12회). multi **F**: 6명만 4건(20 s 1/3, `churn_n6`, 진단 2/8). 2–4명은 600 s 포함 전부 P |
 | 2026-12-24 | Windows | 51652115935 | `e5cc205`(엔진 `4e2f292`) | bridge, 120 s 256·128 `refill=0/1` | **전체 성공**. 벤치 8개 모두 P |
