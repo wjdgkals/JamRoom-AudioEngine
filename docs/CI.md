@@ -41,7 +41,7 @@ Stage 4.5.5j:
   - 브릿지 결정적 시험과 실시간 시험 64/128/256.
   - pluginval 1.0.4(Tracktion, GPLv3). 실행기 임시 폴더에만 받고 SHA-256을 기록한다. 엄격도 10이며, Linux는 가상 디스플레이에서 편집기 시험을 포함하고 Windows는 편집기 시험을 제외한다.
   - `tools/bridge_ci.sh`: 본체(`p2bridge mode=body`)와 시험 호스트 2 프로세스 단계, 본체가 동작 중일 때의 pluginval.
-  - `p2bridge` 벤치(브릿지/직접, 256/128/64, 각 1회).
+  - `p2bridge` 벤치. 입력 `bridge_bench`로 `초|블록들|구성들` 묶음을 `;`로 이어 지정한다. 구성은 `direct`, `bridge`, `bridge:wake=event`처럼 쓴다. 기본은 30 s × 256/128/64 × direct, poll, daw 축, hybrid, event로, 각 1회 실행한다.
   - Windows: 플러그인이 활성인 동안 `p2win probe`가 거부되는지 확인.
 - 텍스트 로그만 올린다. 플러그인과 실행 파일은 올리지 않는다. DAW 호환성은 판정하지 않는다.
 
