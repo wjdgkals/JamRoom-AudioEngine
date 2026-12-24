@@ -2005,7 +2005,9 @@ int main(int argc, char** argv) {
         c.out = {2, 3};
         c.ms = 500;
         c.conceal = true;
-        expectOutage(c, gapRun(c));
+        const auto r = gapRun(c);
+        expectOutage(c, r);
+        expect(r.othersInterfered <= 2, "lastone: at most one block per concealed tail is counted apart");
     };
     tests["lastone-plain"] = [] {  // the same without concealment: no signal beside the streams, nothing to except
         GapCase c;
@@ -2215,7 +2217,7 @@ int main(int argc, char** argv) {
                         a.src[0].lag, b.src[0].lag, (unsigned long long)b.src[0].failed, (unsigned long long)acts, (unsigned long long)gaps,
                         (unsigned long long)ends);
             if (mode == 1) expect(acts >= 1 && gaps >= 1 && ends == 1, "guard-dose: mode 1 drains the queue dry without any fault (known defect)");
-            else expect(acts >= 1 && gaps == 0 && ends == 0 && clean(b.src[0]) && fell > 0 && fell <= 384,
+            else expect(acts == 1 && gaps == 0 && ends == 0 && clean(b.src[0]) && fell > 0 && fell <= 384,
                         "guard-dose: mode 3 removes the excess once and the stream plays on (delay down by at most 3 blocks)");
         }
     };
@@ -2264,6 +2266,33 @@ int main(int argc, char** argv) {
             expect(v.ends == 0 && v.ticks > 0 && v.missing == base.missing && clean(v.all.src[0]),
                    "slack-limit: uneven callbacks (" + std::to_string(c.sizes[0][0]) + ", ...), no frame missing because of the wait");
         }
+    };
+
+    // One of two senders is held past the limit: the tick that waited for it
+    // must still write the other sender's block before the first callback that
+    // reads it (480-frame callbacks, B 256: up to 448 frames before the block).
+    tests["slack-other"] = [] {
+        U missing[2]{}, ticks = 0, expired = 0;
+        for (int on = 0; on < 2; ++on) {
+            auto s = build(3);
+            s->lead = 3;
+            s->seconds = 16;
+            s->slack = on != 0;
+            s->sizes = {{480}, {256}, {256}};
+            s->p[0].fault = std::make_unique<FaultPlan>();
+            for (double t = 11; t < 14; t += 0.5) s->p[0].fault->rules.push_back({0, t, t + 0.04, 2, 0});
+            make(*s, 2);
+            mesh(*s, 3);
+            run(*s, {0, 1, 2});
+            const auto& e = *s->p[0].eng;
+            missing[on] = e.peerStats(1).framesMissing;
+            ticks = e.stats().rxSlackTicks;
+            expired = e.stats().rxSlackExpired;
+            std::printf("INFO slack-other slack=%d: healthy slot missing frames %llu, slack ticks %llu, expired %llu, output ends %llu\n", on,
+                        (unsigned long long)missing[on], (unsigned long long)ticks, (unsigned long long)expired,
+                        (unsigned long long)e.session().outputEndCount(OutputEnd::noReadySources));
+        }
+        expect(ticks > 0 && expired > 0 && missing[1] == missing[0], "slack-other: waiting for one participant costs the other no frame");
     };
 
     // Silence the sender sends is a stream, not a shortage.

@@ -491,8 +491,9 @@ struct P2Config {
         // slew back, so mode 1, which stops at the reference, goes on
         // draining ~300 frames past it: harmless with 512 frames queued (256),
         // the whole queue at 128. What AOO finally drains is the integral of
-        // the correction, so mode 3 applies exactly the excess found at the
-        // start, slewing back included, and then waits `doseWaitSec`.
+        // the correction, so mode 3 applies the excess found when it starts,
+        // slewing back included, and then waits `doseWaitSec`; excess that
+        // comes later is left to the next dose.
         int mode{1};
         double doseWaitSec{60};
         double maxPpm{250};        // bound of the correction (0.43 cent; drains 15 ms/min)
@@ -1496,7 +1497,13 @@ private:
             sl.occN = 0;
             sl.occRef = -1;
             sl.occDir = 0;
-            sl.occWait = 0;
+            if (O.mode == 3 && sl.u != 0) {
+                // A dose cut short by an outage: end the correction now, and
+                // let what AOO still follows of it (~20 s) pass before another.
+                sl.u = 0;
+                sl.stats.corrMilliPpm.store(0, std::memory_order_relaxed);
+                sl.occWait = U(O.doseWaitSec * (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block));
+            }
             return;
         }
         const double tps = (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
