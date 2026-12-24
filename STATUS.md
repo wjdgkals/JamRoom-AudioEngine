@@ -12,40 +12,38 @@
 | 활성 브랜치 | `research/autonomous-audio` |
 | 출발 커밋 | `76248c2`(`research/stage455j1-bridge`, 4.5.5j.1 승인) |
 | 검증된 기준선 | `71552d0`(run-20261224-1447에서 승격, APR-003 기본값): 결정적 162(Windows 161)·실시간 7, 새니타이저 2종, pluginval, 256 direct·bridge 120 s, 4명 256 600 s가 Linux·Windows에서 통과. 128 120 s는 Windows direct·bridge와 Linux direct 통과, **Linux 128 브릿지는 불합격(BL-002 미해결)**. 개발 기준선이며 최종 제품 설정도, 128·64 장시간 안정 기준선도 아니다. 이전: `80d471f` |
-| 후보 커밋 | `4e2f292`(BL-027 `steadyRefill`, 옵션 기본 꺼짐, 기본 경로 불변). CI 51652112596·51652115935 진행 중. 끝나기 전에는 승격하지 않는다. 이전 후보 `c09afd7`의 CI는 끝났고(기본 경로 회귀 없음) 이 후보로 대체. 다중 참가자 묶음(multi)은 두 후보 모두 돌리지 않았다 |
+| 후보 커밋 | `4e2f292`(BL-027 `steadyRefill`, 옵션 기본 꺼짐, 기본 경로 불변). Windows 51652115935 전체 성공. Linux 51652112596은 128 브릿지(BL-002)와 `bridge_realtime_128` 실패로 승격하지 않는다. 이전 후보 `c09afd7`의 CI는 끝났고(기본 경로 회귀 없음) 이 후보로 대체. 다중 참가자 묶음(multi)은 두 후보 모두 돌리지 않았다 |
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | Development Strategy V3(2026-12-24, `DECISIONS.md` D-029): 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md`, Phase A–H(`ROADMAP.md` 3절) |
-| 진행 단계 | Phase A 추가 결함 BL-027: 원인 확정, 옵션 구현(CI 대기). Linux 128·64 브릿지 언더런은 **미해결**(BL-002/Phase F). **Phase B**: B1, B3, B3b 완료 |
-| 현재 작업 | BL-027 CI 확인 |
-| 다음 작업 | CI 결과 반영 → BL-027 기본 켬 요청(APR-004) 작성 → BL-012 B2 |
+| 진행 단계 | Phase A 추가 결함 BL-027: 원인 확정, 옵션 구현, CI 확인 끝. 기본 켬은 APR-004 대기. Linux 128·64 브릿지 언더런은 **미해결**(BL-002/Phase F). **Phase B**: B1, B3, B3b 완료 |
+| 현재 작업 | BL-012 B2(참가자별 재생 마감) |
+| 다음 작업 | B2 CI 결과 반영 → BL-012 B3의 남은 후보(AOO 버퍼 프레임 단위 지정) |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 모드 3, `txLateBlocks`=리드. `supplyHoldMs` 0 |
 | 미해결 문제 | 시작 약 2초의 가짜 언더런(BL-027: 128에서 2초 전에 Recover하면 무음이 될 수 있음을 가상 시험으로 확인, 해결 옵션은 기본 꺼짐), 여유를 넘는 공급 공백 한 번이 Recover까지의 무음이 되는 문제(`supplyHoldMs`는 기본 꺼짐), 128·64 브릿지 언더런(BL-002), 반복 장치 정지 뒤 모드 3의 느린 지연 회복(BL-011), 128 장시간 지연 성장(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
 
 ## 현재 작업
 
 ```
-id: BL-027 (Phase A 추가)
-level: 3 (독립 리뷰 1명 완료: 시험 유효성 1건, 지연·여유 문구 2건 반영. 수정본의 재리뷰는 하지 않음)
-goal: 재생 중 가짜 언더런과 그로 인한 출력 잠김을 없앤다(옵션 steadyRefill)
-done: 결정적 재현, 원인 확정, 구현, refill-* 시험 3개, 문서(docs/START_TRIM.md 6절)
-done_when: CI 2개에서 기본 경로 회귀 없음(128 bridge 실패는 BL-002일 수 있음)
-candidate_commit: 4e2f292
-next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51652112596 (Linux), 51652115935 (Windows). 벤치 stream 줄의 refills와 silence_gap(t_ms 약 2020)을 refill=0/1로 비교한다
-ci_so_far: Windows msvc 성공. Linux build-test **실패**: 결정적 175/175, 실시간 6/7(bridge_realtime_128: 언더런 44, 모의 DAW 지각 43/1873회, 본체 깨어남 최대 8.2 ms, wrong_pcm 0). 엔진을 쓰지 않는 시험이고 브릿지 코드는 바뀌지 않았다. 시험 스레드 자체가 늦어 측정 무효 조건이며 실행기 정지로 추정한다. 다음 Linux CI에서 다시 실패하면 BL-002로 조사한다
-open_questions: trimStart와 함께 켤 때 무작위 지각에서 22초 시점에 나빴던 원인(keepSurplus 30초 규칙으로 추정). 기본 켬을 단독으로 요청할지 trimStart와 묶을지
+id: BL-012 B2 (Phase B, 통합 재생 마감)
+level: 3 (구현 뒤 독립 리뷰 1명)
+goal: leadSlack이 늦은 참가자 한 명을 기다릴 때 다른 참가자의 틱까지 함께 미뤄, 정상 참가자의 여유가 줄어드는 문제를 없앤다(참가자별 재생 마감, 기본 꺼짐 옵션)
+class: 수신 작업자 지연 + 네트워크 지터의 상호작용(목표 구조 2절)
+done_when: 결정적 재현(끄면 실패, 켜면 통과), 2인 출력은 비트 단위로 같음, 새니타이저·실시간·CI 회귀 없음
+next_command: tests/engine/mdev.cpp의 slot-* 시험
 ```
 
 ## 진행 중 CI
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 51652112596 | `e5cc205`(엔진 `4e2f292`) | bridge, sanitizers, bench `120\|256 128\|direct direct:refill=1 bridge bridge:refill=1` | 기본 경로 회귀, 옵션 비교 | 2026-12-24 |
-| Windows | 51652115935 | 같음 | bridge, 같은 bench | 같음 | 같음 |
+| Linux(일부) | 51652112596 | `e5cc205` | sanitizers (thread) | 이 작업만 남음(시작 뒤 1시간 넘게 진행 중). 나머지는 아래 CI 이력 | 2026-12-24 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-24 | Windows | 51652115935 | `e5cc205`(엔진 `4e2f292`) | bridge, 120 s 256·128 `refill=0/1` | **전체 성공**. 벤치 8개 모두 P |
+| 2026-12-24 | Linux | 51652112596 | 같음 | 같음 + sanitizers | build-test **F**(결정적 175, 실시간 6/7: `bridge_realtime_128`). 벤치: 256 direct·bridge, 128 direct는 P. 128 bridge는 `refill=0` **F**(언더런 2, 본체 깨어남 최대 3.55 ms), `refill=1` **F**(언더런 4, 3.29 ms). 옵션과 무관한 BL-002. ASan/UBSan 성공, TSan 진행 중 |
 | 2026-12-24 | Windows | 51644446844 | `7dc33fe`(엔진 `c09afd7`) | bridge, 120 s 256·128 `trim=0/1` | **전체 성공**(171, JUCE 3, 실시간 7). 벤치 8개 모두 P |
 | 2026-12-24 | Linux | 51644443475 | 같음 | 같음 + sanitizers | build-test(172, 실시간 7), 새니타이저 2종 성공. 벤치 7 P, 128 bridge(`trim=1`) **F**(언더런 2, 본체 깨어남 최대 3.67 ms, BL-002) |
 | 2026-12-24 | Windows | 51635369130 | `a1e55c9` | bridge, 120 s 256·128 `trim=0/1` | **전체 성공**. 벤치 8개 모두 P |
@@ -82,6 +80,7 @@ open_questions: trimStart와 함께 켤 때 무작위 지각에서 22초 시점�
 | APR-001 | 승인됨(2026-12-24) | 4.5.5j.1 종료 | `DECISIONS.md` 2절 | — | — |
 | APR-002 | 승인됨(2026-12-24, 기본 꺼짐 옵션으로만. 조건은 `DECISIONS.md` 2절) | 유일한 송신자의 짧은 공백을 전역 잠금이 아니라 **제한된 무음**으로 다루는 옵션(안전 계약 S7 변경). 열린 출력에서만, 최대 시간(예: 500 ms) 동안 0을 내고, 그 안에 스트림이 기존 재동기와 페이드로 돌아오면 계속한다. 넘으면 지금처럼 잠근다. 마감 초과, 결함, Stop, 권한 상실은 변경 없음 | `docs/SILENCE_BL001.md` 1절. 2인에서 약 30 ms 끊김 한 번이 Recover를 누를 때까지의 무음이 된다(결정적 `pair-gap`, `pair-stall`) | 승인 권장(먼저 기본 꺼짐 옵션으로 구현). 대안: ① 현행 유지, 앱이 Recover를 안내 ② 버퍼 확대(지연 증가, 긴 끊김은 못 막음). 위험: 상대가 끊긴 동안 출력이 최대 시간만큼 열린 상태로 남는다(값은 0) | 언더런 자체를 줄이는 작업(`leadSlack` 측정, BL-019) |
 | APR-003 | **조건부 승인됨**(2026-12-24, 조건은 `DECISIONS.md` 2절) | `leadSlack`, 점유 보정 모드 3, `txLateBlocks`를 개발 브랜치 기본 동작으로 | `docs/SILENCE_BL001.md` 9절, D-032 | 되돌리기: `previousDefaults()`, 도구 `legacy=1` | 128·64의 제품 기본값 전환과 최종 제품 설정 확정은 승인되지 않음 |
+| APR-004 | **승인 대기**(2026-12-24 요청) | `steadyRefill`(BL-027)을 개발 브랜치 기본 동작으로 켠다. `trimStart`는 포함하지 않는다. 256/256/리드 2/AOO 10 ms는 그대로 | 두 장치를 함께 시작하고 1초에 Recover하면 128의 56개 조건 중 5개에서 출력이 잠겨 다시 Recover할 때까지 무음, 켜면 0(가상, `docs/START_TRIM.md` 6절). 공백 뒤 반복 끊김도 최대 14 → 1회. CI 51652112596·51652115935에서 켬·끔의 차이로 볼 실패 없음(실시간에서 보충이 실제로 일어난 것은 8개 중 1개라 실시간 근거는 약하다) | 승인 권장. 되돌리기: `steadyRefill=false`, 도구 `refill=0`. 대안: 현행 유지(앱이 시작 3초 뒤에 Recover를 안내). 위험: 보충이 일어난 스트림의 지연·늦은 도착 여유가 최대 1블록 달라짐, `trimStart`와 함께 켠 무작위 지각 1개 조건에서 끊김 1 → 2회(원인 미확정) | B2 이후 작업 전부 |
 
 ## 실행 이력 (최근 것을 위에 추가)
 
