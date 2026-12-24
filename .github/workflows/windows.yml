@@ -15,6 +15,10 @@ on:
         description: Stage 4.5.5f.2 same-runner comparison of 588a0d4 and this commit (ab.yml)
         type: boolean
         default: false
+      defaults_ab:
+        description: APR-003 same-runner comparison of the defaults and legacy=1 (defaults-ab.yml)
+        type: boolean
+        default: false
       asio:
         description: Stage 4.5.5i build with JUCE ASIO and the official SDK (GPLv3 option, runner temp only; asio.yml)
         type: boolean
@@ -79,6 +83,10 @@ jobs:
   ab:
     if: ${{ inputs.ab }}
     uses: ./.github/workflows/ab.yml
+
+  defaults-ab:
+    if: ${{ inputs.defaults_ab }}
+    uses: ./.github/workflows/defaults-ab.yml
 
   asio:
     if: ${{ inputs.asio }}

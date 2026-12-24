@@ -180,7 +180,7 @@ jobs:
             echo "fault=$name n=$n rc=$rc $(grep -E '^(faults|diag|summary)' "$out" | tr '\n' ' ' || true)" | tee -a faults.log
             if [ $rc -ne 0 ]; then
               fail=$((fail + 1))
-              grep -E '^(config|process|churn|peer=|analysis|pair|verdict)' "$out" || true
+              grep -E '^(options|config|process|churn|peer=|silence|analysis|pair|verdict)' "$out" || true
             fi
           }
           run gap100_n4 4 24 fault=gap fault_ms=100
