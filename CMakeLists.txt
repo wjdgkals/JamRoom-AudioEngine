@@ -186,6 +186,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     foreach(s gap1 gap2 gap5 gap10 gap50ms gap100ms gap500ms gap3s conceal1 conceal10 conceal500ms conceal-shape loss5
               backlog multi lastone variable-gap allout silence silence-all reuse-gap stop-resync restart-gap
               lastone-plain pair-gap pair-stall pair-hold slack-hold slack-stall slack-limit slack-other guard-dose  # BL-001
+              guard-step defaults  # APR-003
               early-recover  # BL-026
               txlate-stall txlate-limit txlate-variable  # BL-019
               hold-return hold-old hold-timeout hold-repeat hold-stop hold-fault hold-leave hold-stale)  # APR-002

@@ -443,6 +443,8 @@ int main(int argc, char** argv) {
     br::WakeMode wake = br::WakeMode::poll;
     U guardUs = 300;
     Jitter jitter;
+    for (int i = 3; i < argc; ++i)  // before the other keys, whatever the order
+        if (std::string(argv[i]) == "legacy=1") cfg.previousDefaults();
     for (int i = 3; i < argc; ++i) {
         std::string kv = argv[i];
         const auto eq = kv.find('=');
@@ -464,8 +466,9 @@ int main(int argc, char** argv) {
         else if (k == "wake" && (v == "poll" || v == "event" || v == "hybrid"))
             wake = v == "poll" ? br::WakeMode::poll : v == "event" ? br::WakeMode::event : br::WakeMode::hybrid;
         else if (k == "guard_us") guardUs = U(std::atoll(v.c_str()));
-        else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());  // research: 0 off, 1 guard (default)
+        else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());  // 0 off, 1 guard (before APR-003), 3 measured dose (default)
         else if (k == "hold_ms") cfg.recovery.supplyHoldMs = unsigned(std::atoi(v.c_str()));  // APR-002 research, 0: off
+        else if (k == "legacy") {}  // 1: the defaults before APR-003 (applied above)
         else if (k == "slack") cfg.leadSlack = v == "1";  // BL-001 research: wait for late data inside the lead
         else if (k == "txlate") cfg.txLateBlocks = unsigned(std::atoi(v.c_str()));  // BL-019 research: periods past the deadline that keep their PCM
         else if (k == "daw_ppm") dawPpm = std::atof(v.c_str());
@@ -640,6 +643,7 @@ int main(int argc, char** argv) {
     const U bodyCpu = bridge ? A.host->cpuUs() : 0;
     if (bridge) dawSide.stop();
 
+    std::printf("options %s\n", optionsText(cfg).c_str());
     std::printf("config mode=%s seconds=%.0f lead=%u block=%u aoo_ms=%d daw=%u sizes_b=%s margin=%u amp=%g monitor=%d axis=%s daw_sizes=%zu daw_ppm=%g "
                 "body_jitter_us=%llu every=%llu wake=%s\n", mode.c_str(), seconds, cfg.lead, cfg.block, cfg.aooBufferMs, daw, sb.c_str(), margin, double(amp),
                 int(monitor), dawAxis ? "daw" : "body", dawSizes.size(), dawPpm, (unsigned long long)jitter.us, (unsigned long long)jitter.every,

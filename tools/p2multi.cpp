@@ -22,7 +22,7 @@
 //              the workers run); its Recover from 12.5 s
 //     conceal=0|1  resync=0 (0: auto)  reset=1   (P2Config::recovery)
 //     4.5.5f:
-//     occ=1 (occupancy guard mode, P2Config::occupancy; 0 off)
+//     occ=3 (occupancy guard mode, P2Config::occupancy; 0 off), legacy=1 (defaults before APR-003)
 //     vdev_spin_us=1500 (virtual device wait: yield-spin over the last so
 //              many us before a callback, sleep before; 0 = sleep only)
 //     win_s=60 (latency medians per window of so many seconds: growth)
@@ -241,6 +241,8 @@ int main(int argc, char** argv) {
     std::vector<unsigned> devSizes{256};  // 4.5.5i: virtual device callback sizes (cycled)
     double faultMs = 100, faultEvery = 2, loss = 0.05;
     int faultWidth = 1;
+    for (int i = 4; i < argc; ++i)  // before the other keys, whatever the order
+        if (std::string(argv[i]) == "legacy=1") cfg.previousDefaults();
     for (int i = 4; i < argc; ++i) {
         std::string kv = argv[i];
         const auto eq = kv.find('=');
@@ -263,6 +265,7 @@ int main(int argc, char** argv) {
         else if (k == "mmcss") mmcss = v == "1";
         else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());
         else if (k == "hold_ms") cfg.recovery.supplyHoldMs = unsigned(std::atoi(v.c_str()));  // APR-002 research, 0: off
+        else if (k == "legacy") {}  // 1: the defaults before APR-003 (applied above)
         else if (k == "slack") cfg.leadSlack = v == "1";  // BL-001 research: wait for late data inside the lead
         else if (k == "txlate") cfg.txLateBlocks = unsigned(std::atoi(v.c_str()));  // BL-019 research: periods past the deadline that keep their PCM
         else if (k == "vdev_spin_us") spinUs = U(std::atoll(v.c_str()));
@@ -467,6 +470,7 @@ int main(int argc, char** argv) {
     (void)mmcss;
 #endif
     const P2Engine& e0 = *S[0].eng;
+    std::printf("options %s\n", optionsText(cfg).c_str());
     std::printf("config participants=%d seconds=%.0f dev=%u lead=%u block=%u aoo_ms=%d wake=%s amp=%g peers_per_engine=%d mmcss=%d "
                 "mmcss_threads=%u/%d fault=%s fault_ms=%g fault_every=%g fault_width=%d loss=%g faults=%zu churn=%d conceal=%d "
                 "resync_blocks=%u reset_on_resume=%d ramp_frames=%u occ=%d occ_max_ppm=%g vdev_spin_us=%llu win_s=%g growth_limit_ms=%g signed_lag=%d xval=%d vdev_stall=%d:%g:%g\n",

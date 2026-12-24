@@ -219,7 +219,7 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> kv{{"n", "2"}, {"dev", "128"}, {"block", "128"}, {"lead", "2"}, {"aoo_ms", "10"},
                                           {"seconds", "20"}, {"net_ms", "1"}, {"jitter_ms", "1"}, {"loss", "0"},
                                           {"ppm", "0,30,-20,10,-30,20"}, {"seed", "1"}, {"dev_jitter_us", "0"}, {"verbose", "0"},
-                                          {"resend", "-1"}};
+                                          {"resend", "-1"}, {"legacy", "0"}};
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const auto eq = a.find('=');
@@ -238,6 +238,8 @@ int main(int argc, char** argv) {
     cfg.lead = unsigned(std::atoi(kv["lead"].c_str()));
     cfg.aooBufferMs = std::atoi(kv["aoo_ms"].c_str());
     cfg.aooResendLimit = std::atoi(kv["resend"].c_str());
+    if (kv["legacy"] == "1") cfg.previousDefaults();
+    std::printf("options %s\n", optionsText(cfg).c_str());
     cfg.input = InputSource::device;
     cfg.peers = n - 1;
     aoo_initialize();

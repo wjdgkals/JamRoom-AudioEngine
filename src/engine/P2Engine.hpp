@@ -42,6 +42,7 @@
 #include <cstring>
 #include <memory>
 #include <numeric>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -409,7 +410,7 @@ struct P2Config {
     // immediate TX. Variable devices can spread batches on the frame axis.
     unsigned txQuantum{};
     bool zeroLateTx{true};    // a TX block handled after its deadline is sent as zeros
-    // BL-019 research option (default 0: off). A TX block handled at most this
+    // BL-019 (default: as many as `lead`, APR-003; 0: off). A TX block handled at most this
     // many periods after its deadline (never more than `lead`) keeps its PCM
     // instead of being zeroed. The block is sent at that moment either way,
     // with the same tag and sequence, so the receiver's queue and delay are
@@ -418,7 +419,7 @@ struct P2Config {
     // later than that is zeroed as before. The deadline already includes the
     // excess of the largest callback over `block`; the bound is this engine's
     // own `lead`, not a measurement of what the receiver can absorb.
-    unsigned txLateBlocks{0};
+    unsigned txLateBlocks{~0u};
     Wake wake{Wake::sleep};   // RX wait (stage455b dual default; hybrid yields: 134 % CPU on 4 cores, CP5)
     InputSource input{InputSource::device};
     U seed{1001};             // ident seed (synthetic input)
@@ -473,7 +474,7 @@ struct P2Config {
     // runs dry, and its underrun recovery then drops the blocks queued behind
     // it; with 0 the missing block becomes one zero block (counted as lost).
     int aooResendLimit{-1};
-    // BL-001 research option (default off): let the lead absorb late data too.
+    // BL-001 (default on, APR-003): let the lead absorb late data too.
     // RX tick k produces the block the device needs `lead` blocks later, but
     // the tick runs early in that time, so a sender or network stall longer
     // than the AOO buffer alone ends the stream (and, with one sender, the
@@ -484,7 +485,7 @@ struct P2Config {
     // option. Same block, same tag, same output position: no added delay.
     // Only streams in `playing` are waited for, never one that is out. A block
     // that waits for a resend counts as queued: such a tick does not wait.
-    bool leadSlack{false};
+    bool leadSlack{true};
     unsigned leadSlackMarginUs{0};
     // Stage 4.5.5f: horizon (s) of the device clock fit (StreamClock).
     double clockHorizonSec{20};
@@ -505,9 +506,9 @@ struct P2Config {
     // buffer (a backlog is never the reference). AOO keeps estimating the
     // device rates and resampling; the guard acts only beyond them.
     struct Occupancy {
-        // 0 off; 1 guard (default); 2 proportional control on the tick-read
+        // 0 off; 1 guard (default before APR-003); 2 proportional control on the tick-read
         // queue (research only: rejected, it follows the arrival phase).
-        // 3: guard with a measured dose (research, BL-001). AOO follows a tag
+        // 3 (default, APR-003): guard with a measured dose (BL-001). AOO follows a tag
         // rate change over ~20 s and the correction itself takes 12.5 s to
         // slew back, so mode 1, which stops at the reference, goes on
         // draining ~300 frames past it: harmless with 512 frames queued (256),
@@ -515,11 +516,17 @@ struct P2Config {
         // the correction, so mode 3 applies the excess found when it starts,
         // slewing back included, and then waits `doseWaitSec`; excess that
         // comes later is left to the next dose.
-        int mode{1};
+        int mode{3};
         double doseWaitSec{60};
+        // Mode 3: a backlog that arrives as a step (a stalled device, 35 ms)
+        // crosses the threshold while the filtered mean still rises, so the
+        // excess at that moment is far too small. The dose is measured again
+        // on every tick of this first part (many filterSec; the correction
+        // has drained ~2 frames by its end) and then fixed.
+        double doseMeasureSec{2};
         double maxPpm{250};        // bound of the correction (0.43 cent; drains 15 ms/min)
         double marginBlocks{0.0};  // beyond the one-block band
-        // Shortage: mean queue under this many blocks is refilled (to +0.5).
+        // Mode 1 only. Shortage: mean queue under this many blocks is refilled (to +0.5).
         // 0 = off (default): measured, the healthy steady queue of a link can
         // be as low as 1.15 blocks, so a trigger high enough to act before an
         // underrun (the sawtooth reaches it at a mean of ~1 block) raised the
@@ -544,7 +551,20 @@ struct P2Config {
         // in a burst is dropped while still silent (late burst; it resyncs).
         bool dropExcess{true};
     } occupancy{};
+    // The behaviour before APR-003 (D-032): the three options off again. Kept
+    // for comparison and as the way back until Phase H decides.
+    void previousDefaults() noexcept {
+        leadSlack = false;
+        occupancy.mode = 1;
+        txLateBlocks = 0;
+    }
 };
+
+// The options of D-032 and APR-002 in effect, for the tools' logs.
+inline std::string optionsText(const P2Config& c) {
+    return "slack=" + std::to_string(int(c.leadSlack)) + " occ=" + std::to_string(c.occupancy.mode) + " txlate=" +
+           std::to_string(std::min(c.txLateBlocks, c.lead)) + " hold_ms=" + std::to_string(c.recovery.supplyHoldMs);
+}
 
 // Lock-free counters: one writer each, read by the owner.
 struct P2Stats {
@@ -1168,6 +1188,8 @@ private:
         double occF{}, occRef{-1}, u{};
         U occN{};
         double occDose{};  // mode 3: correction still to apply (ppm x s)
+        double occGiven{}; // mode 3: correction applied since the dose began (ppm x s)
+        U occMeasure{};    // mode 3: ticks the dose is still being measured
         U occWait{};       // mode 3: ticks before the guard may act again
         int occDir{};  // guard: +1 draining a backlog, -1 refilling, 0 idle
         bool settledBefore{};  // 4.5.5f: the guard reference had settled before the current outage
@@ -1563,12 +1585,24 @@ private:
             want = std::clamp(O.gainPpm * (sl.occF - sl.occRef) / B, -O.maxPpm, O.maxPpm);
         } else if (O.mode == 3) {
             const double sum = sl.u / tps;  // ppm x s of the last tick
-            if (sl.occDir) sl.occDose -= sum;
+            // Excess to drain, as the integral of the correction. What was
+            // applied so far has hardly reached the queue: it counts against it.
+            const auto excess = [&] { return (sl.occF - sl.occRef) / ((rate_ > 0 ? rate_ : 48000.0) * 1e-6); };
+            if (sl.occDir) {
+                sl.occGiven += sum;
+                sl.occDose -= sum;
+                if (sl.occMeasure) {
+                    --sl.occMeasure;
+                    sl.occDose = excess() - sl.occGiven;
+                }
+            }
             if (sl.occWait) --sl.occWait;
             if (sl.occDir == 0 && !sl.occWait && sl.occF > sl.occRef + (1 + O.marginBlocks) * B) {
                 sl.occDir = 1;
                 // Correction still slewing back from before is part of the dose.
-                sl.occDose = (sl.occF - sl.occRef) / ((rate_ > 0 ? rate_ : 48000.0) * 1e-6);
+                sl.occDose = excess();
+                sl.occGiven = 0;
+                sl.occMeasure = U(O.doseMeasureSec * tps);
                 sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed);
             }
             if (sl.occDir && sl.occDose <= sl.u * std::fabs(sl.u) / (2 * O.slewPpmPerSec)) {

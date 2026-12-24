@@ -291,8 +291,9 @@ struct Sim {
     unsigned block{256};                       // BL-001: network block
     int occ{-1};                               // BL-001: P2Config::Occupancy::mode (-1: default)
     U openGapUs{667};                          // BL-001: device start phases
-    bool slack{false};                         // BL-001: P2Config::leadSlack
-    unsigned txLate{0};                        // BL-019: P2Config::txLateBlocks
+    int slack{-1};                             // BL-001: P2Config::leadSlack (-1: default)
+    int txLate{-1};                            // BL-019: P2Config::txLateBlocks (-1: default)
+    bool legacy{false};                        // APR-003: P2Config::previousDefaults()
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
     std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
     bool noRef{false};                         // 4.5.5f: no whole-run references (long runs)
@@ -324,8 +325,9 @@ static void make(Sim& s, unsigned slots) {
         if (i < s.sizes.size() && !s.sizes[i].empty()) q.dev->sizes = s.sizes[i];
         P2Config c{};
         c.block = s.block;
-        c.leadSlack = s.slack;
-        c.txLateBlocks = s.txLate;
+        if (s.legacy || std::getenv("MDEV_LEGACY")) c.previousDefaults();
+        if (s.slack >= 0) c.leadSlack = s.slack != 0;
+        if (s.txLate >= 0) c.txLateBlocks = unsigned(s.txLate);
         if (s.occ >= 0) c.occupancy.mode = s.occ;
         if (s.pace) {
             c.txQuantum = c.block;
@@ -615,7 +617,7 @@ struct GapResult {
 
 // No policy override in the environment: the engine defaults are under test.
 static bool defaultPolicy() {
-    for (const char* v : {"MDEV_POLICY", "MDEV_RESEND", "MDEV_RAMP", "MDEV_RESYNC", "MDEV_RESET", "MDEV_OCC", "MDEV_OCC_MAX", "MDEV_OCC_GAIN", "MDEV_HORIZON", "MDEV_DLL", "MDEV_OCC_FIXED", "MDEV_DROPX", "MDEV_OCC_SLEW", "MDEV_GAP_PPM", "MDEV_TXQ", "MDEV_CLOCK_SECONDS", "MDEV_CLOCK_EVERY"})
+    for (const char* v : {"MDEV_LEGACY", "MDEV_POLICY", "MDEV_RESEND", "MDEV_RAMP", "MDEV_RESYNC", "MDEV_RESET", "MDEV_OCC", "MDEV_OCC_MAX", "MDEV_OCC_GAIN", "MDEV_HORIZON", "MDEV_DLL", "MDEV_OCC_FIXED", "MDEV_DROPX", "MDEV_OCC_SLEW", "MDEV_GAP_PPM", "MDEV_TXQ", "MDEV_CLOCK_SECONDS", "MDEV_CLOCK_EVERY"})
         if (std::getenv(v)) return false;
     return true;
 }
@@ -881,6 +883,7 @@ struct ClockCase {
     int aooMs{10};
     bool pace{false};
     bool quiet{false};
+    bool legacy{false};  // P2Config::previousDefaults()
 };
 struct ClockPair {
     std::size_t l{}, q{};
@@ -939,6 +942,7 @@ static ClockResult clockRun(const ClockCase& cIn) {
     s->sizes = c.sizes;
     s->noRef = true;
     s->pace = c.pace && !std::getenv("MDEV_UNPACED");
+    s->legacy = c.legacy;
     for (std::size_t i = 0; i < c.n; ++i) s->p[i].hostPpm = vec(c.host, i);
     make(*s, c.n - 1);
     for (std::size_t i = 0; i < c.n; ++i) {
@@ -1858,10 +1862,19 @@ int main(int argc, char** argv) {
         c.name = "clock-stall";
         c.ppm = {0, 50, -50, 25};
         c.stalls = {{0, 30.0, 15}, {1, 40.0, 15}};
+        c.legacy = true;  // before APR-003: the streams go out and the burst is dropped
         const auto r = clockRun(c);
         expect(r.missingWindows == 0 && r.over == 0 && r.silenced == 0, c.name + ": every window identified, no output lock");
         expect(r.growthMax <= 7.5, c.name + ": delay of every pair at most the guard band (7.5 ms) above its earlier value after the stalls");
         if (defaultPolicy()) expect(r.excessDrops > 0, c.name + ": the late burst after a stall was dropped (not played as delay)");
+        // The defaults (APR-003): leadSlack bridges the 15 ms, so no stream
+        // goes out, no block is lost and there is no burst to drop.
+        c.name = "clock-stall-default";
+        c.legacy = false;
+        const auto d = clockRun(c);
+        expect(d.missingWindows == 0 && d.over == 0 && d.silenced == 0, c.name + ": every window identified, no output lock");
+        expect(d.growthMax <= 7.5, c.name + ": delay of every pair at most the guard band (7.5 ms) above its earlier value after the stalls");
+        if (defaultPolicy()) expect(d.gaps == 0 && d.failed == 0, c.name + ": no stream interrupted, every block heard");
     };
     // CP7: one hour of deviation (deterministic; windows every 60 s, bounded
     // memory). Label "long" in CTest: not in the default run.
@@ -2197,17 +2210,21 @@ int main(int argc, char** argv) {
     };
     // BL-001: the occupancy guard at 128 frames without any fault or jitter.
     // With this start phase listener 1's queue settles more than one block
-    // above the reference (2 blocks), so the guard drains it. Mode 1 (default)
+    // above the reference (2 blocks), so the guard drains it. Mode 1 (before APR-003)
     // goes on draining past the reference until AOO underruns: the output ends
     // though nothing was late (known defect, kept as evidence for the choice
     // of a default). Mode 3 drains the measured excess and stops.
     tests["guard-dose"] = [] {
-        for (const int mode : {1, 3}) {
+        // Mode 3 without leadSlack (which would hide a dry queue), then the defaults.
+        struct { int mode, slack; } const runs[]{{1, 0}, {3, 0}, {3, -1}};
+        for (const auto& [mode, slack] : runs) {
             auto s = build(2);
+            s->slack = slack;
             s->block = 128;
             s->lead = 3;
             s->aooMs = 5;
             s->seconds = 130;
+            s->legacy = mode == 1;  // before APR-003; leadSlack now hides the dry queue
             s->occ = mode;
             s->openGapUs = 2000;
             s->sizes = {{128}, {128}};
@@ -2219,13 +2236,60 @@ int main(int argc, char** argv) {
             const auto b = analyse(*s, 1, {0}, sec(120), sec(128));
             const long fell = a.src[0].lag - b.src[0].lag;
             const U ends = e.session().outputEndCount(OutputEnd::noReadySources), gaps = e.peerStats(0).gaps, acts = e.peerStats(0).guardActs;
-            std::printf("INFO guard-dose mode=%d: lag %ld at 9 s, %ld at 120 s, failed %llu, guard acts %llu, gaps %llu, output ends %llu\n", mode,
+            const U dry = e.stats().rxSlackTicks;
+            std::printf("INFO guard-dose mode=%d slack=%d ticks waited %llu: lag %ld at 9 s, %ld at 120 s, failed %llu, guard acts %llu, gaps %llu, output ends %llu\n", mode, slack, (unsigned long long)dry,
                         a.src[0].lag, b.src[0].lag, (unsigned long long)b.src[0].failed, (unsigned long long)acts, (unsigned long long)gaps,
                         (unsigned long long)ends);
             if (mode == 1) expect(acts >= 1 && gaps >= 1 && ends == 1, "guard-dose: mode 1 drains the queue dry without any fault (known defect)");
-            else expect(acts == 1 && gaps == 0 && ends == 0 && clean(b.src[0]) && fell > 0 && fell <= 384,
+            else expect(acts == 1 && gaps == 0 && ends == 0 && dry == 0 && clean(b.src[0]) && fell > 0 && fell <= 384,
                         "guard-dose: mode 3 removes the excess once and the stream plays on (delay down by at most 3 blocks)");
         }
+    };
+    // APR-003: a device stall of 35 ms at listener 0 (128 frames, re-anchored)
+    // leaves ~2 blocks more at once. The dose must be the whole step, not the one block
+    // seen when the filtered mean crosses the threshold, and must not drain
+    // past the reference. The stall locks the only sender's output (S7), so
+    // the user recovers at 31 s.
+    tests["guard-step"] = [] {
+        auto s = build(2);
+        s->block = 128;
+        s->lead = 3;
+        s->aooMs = 5;
+        s->seconds = 230;
+        s->sizes = {{128}, {128}};
+        make(*s, 1);
+        s->p[0].dev->stallMode = 2;  // the frame axis goes on: delays stay comparable
+        s->p[0].dev->stalls.push_back({30.0, 35});
+        mesh(*s, 2);
+        bool rec = false;
+        U gaps31 = 0, slack31 = 0;
+        s->event = [&](double t, Sim& m) {
+            if (rec || t < 31) return;
+            rec = true;
+            gaps31 = m.p[0].eng->peerStats(0).gaps;
+            slack31 = m.p[0].eng->stats().rxSlackTicks;
+            m.p[0].own.recover();
+        };
+        run(*s, {0, 1});
+        const auto& e = *s->p[0].eng;
+        const auto a = analyse(*s, 0, {1}, sec(20), sec(29)), b = analyse(*s, 0, {1}, sec(32), sec(34)), c = analyse(*s, 0, {1}, sec(215), sec(228));
+        const U gaps = e.peerStats(0).gaps - gaps31;
+        std::printf("INFO guard-step: lag %ld before, %ld after the stall, %ld at 215 s, guard acts %llu, gaps after Recover %llu, output ends %llu\n",
+                    a.src[0].lag, b.src[0].lag, c.src[0].lag, (unsigned long long)e.peerStats(0).guardActs.load(), (unsigned long long)gaps,
+                    (unsigned long long)e.session().outputEndCount(OutputEnd::noReadySources));
+        expect(clean(a.src[0]) && clean(b.src[0]) && b.src[0].lag > a.src[0].lag + 3 * 64, "guard-step: the stall leaves more than one and a half blocks of delay");
+        expect(clean(c.src[0]) && c.src[0].lag <= a.src[0].lag + 128 && c.src[0].lag >= a.src[0].lag - 128, "guard-step: 180 s later the delay is within a block of the one before");
+        expect(gaps == 0 && e.peerStats(0).guardActs == 1 && e.stats().rxSlackTicks == slack31, "guard-step: one dose for the whole step, no interruption and the queue never dry");
+    };
+    // APR-003 (D-032): the defaults, the way back, and what must stay as it was.
+    tests["defaults"] = [] {
+        const P2Config d{};
+        P2Config o{};
+        o.previousDefaults();
+        expect(d.leadSlack && d.occupancy.mode == 3 && d.txLateBlocks >= d.lead, "defaults: leadSlack, occupancy mode 3, txLateBlocks up to the lead");
+        expect(!o.leadSlack && o.occupancy.mode == 1 && o.txLateBlocks == 0, "defaults: previousDefaults() turns all three back");
+        expect(d.block == 256 && d.lead == 2 && d.aooBufferMs == 10 && d.recovery.supplyHoldMs == 0 && !d.recovery.conceal,
+               "defaults: 256 frames, lead 2, AOO 10 ms, supply hold and concealment off");
     };
     // BL-026: every other scenario presses Recover at 8 s. A user (and the
     // bridge test host) presses it within the first seconds, while the clock
@@ -2344,7 +2408,7 @@ int main(int argc, char** argv) {
 
     // BL-019: the sender's TX worker does not run for a few milliseconds every
     // 0.5 s; its device goes on. The receiver absorbs the delay (leadSlack), but
-    // by default the blocks past their deadline carry zeros. `txLate` keeps
+    // without txLateBlocks the blocks past their deadline carry zeros. `txLate` keeps
     // their PCM: same packets, same times, so the same delay.
     struct TxLateResult { U zeroed{}, sent{}, maxUs{}, ends{}, blocks{}, notReady{}; PerSource heard{}, after{}; std::vector<float> left; };
     struct TxLateSender { std::vector<unsigned> sizes; bool quantum; int occ; };  // sender callbacks (empty: the block), txQuantum = their gcd, occupancy mode
@@ -2355,7 +2419,7 @@ int main(int argc, char** argv) {
         s->aooMs = block == 256 ? 10 : 5;
         s->seconds = 16;
         s->slack = true;
-        s->txLate = txLate;
+        s->txLate = int(txLate);
         s->sizes = {{block}, sender.sizes.empty() ? std::vector<unsigned>{block} : sender.sizes};
         s->pace = sender.quantum;
         s->occ = sender.occ;

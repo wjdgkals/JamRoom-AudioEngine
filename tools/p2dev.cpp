@@ -69,6 +69,8 @@ int main(int argc, char** argv) {
     P2Config cfg{};
     std::string sa = "256", sb = "256";
     float amp = 0.1f;
+    for (int i = 3; i < argc; ++i)  // before the other keys, whatever the order
+        if (std::string(argv[i]) == "legacy=1") cfg.previousDefaults();
     for (int i = 3; i < argc; ++i) {
         std::string kv = argv[i];
         const auto eq = kv.find('=');
@@ -81,9 +83,11 @@ int main(int argc, char** argv) {
         else if (k == "sizes_b") sb = v;
         else if (k == "wake") cfg.wake = v == "hybrid" ? Wake::hybrid : Wake::sleep;
         else if (k == "nominal_tags") cfg.nominalTags = v == "1";
+        else if (k == "legacy") {}  // 1: the defaults before APR-003 (applied above)
         else if (k == "amp") amp = float(std::atof(v.c_str()));
         else { std::fprintf(stderr, "unknown key %s\n", k.c_str()); return 2; }
     }
+    std::printf("options %s\n", optionsText(cfg).c_str());
     if (!(amp > 0 && amp <= 0.25f)) { std::fprintf(stderr, "amp 0..0.25\n"); return 2; }
     aoo_initialize();
     Side A, B;
