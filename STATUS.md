@@ -12,7 +12,7 @@
 | 활성 브랜치 | `research/autonomous-audio` |
 | 출발 커밋 | `76248c2`(`research/stage455j1-bridge`, 4.5.5j.1 승인) |
 | 검증된 기준선 | `71552d0`(run-20261224-1447에서 승격, APR-003 기본값): 결정적 162(Windows 161)·실시간 7, 새니타이저 2종, pluginval, 256 direct·bridge 120 s, 4명 256 600 s가 Linux·Windows에서 통과. 128 120 s는 Windows direct·bridge와 Linux direct 통과, **Linux 128 브릿지는 불합격(BL-002 미해결)**. 개발 기준선이며 최종 제품 설정도, 128·64 장시간 안정 기준선도 아니다. 이전: `80d471f` |
-| 후보 커밋 | `4e2f292`(BL-027 `steadyRefill`, 옵션 기본 꺼짐, 기본 경로 불변). Windows 51652115935 전체 성공. Linux 51652112596은 128 브릿지(BL-002)와 `bridge_realtime_128` 실패로 승격하지 않는다. 이전 후보 `c09afd7`의 CI는 끝났고(기본 경로 회귀 없음) 이 후보로 대체. 다중 참가자 묶음(multi)은 두 후보 모두 돌리지 않았다 |
+| 후보 커밋 | `603ea79`(BL-012 B2 `slackPerPeer`, 옵션 기본 꺼짐. BL-027 `4e2f292`를 포함). CI 51667583851·51667580290 진행 중, 끝나기 전에는 승격하지 않는다. `4e2f292`의 CI: Windows 51652115935 전체 성공, Linux 51652112596은 128 브릿지(BL-002)와 `bridge_realtime_128` 실패 |
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | Development Strategy V3(2026-12-24, `DECISIONS.md` D-029): 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md`, Phase A–H(`ROADMAP.md` 3절) |
 | 진행 단계 | Phase A 추가 결함 BL-027: 원인 확정, 옵션 구현, CI 확인 끝. 기본 켬은 APR-004 대기. Linux 128·64 브릿지 언더런은 **미해결**(BL-002/Phase F). **Phase B**: B1, B3, B3b 완료 |
@@ -29,21 +29,25 @@ level: 3 (구현 뒤 독립 리뷰 1명)
 goal: leadSlack이 늦은 참가자 한 명을 기다릴 때 다른 참가자의 틱까지 함께 미뤄, 정상 참가자의 여유가 줄어드는 문제를 없앤다(참가자별 재생 마감, 기본 꺼짐 옵션)
 class: 수신 작업자 지연 + 네트워크 지터의 상호작용(목표 구조 2절)
 done_when: 결정적 재현(끄면 실패, 켜면 통과), 2인 출력은 비트 단위로 같음, 새니타이저·실시간·CI 회귀 없음
-next_command: tests/engine/mdev.cpp의 slot-* 시험
+done: 재현, 구현(slackPerPeer), slot-* 시험 4개, 독립 리뷰 1명 반영(엔진 소리 경로 결함 없음, 시험·진단 지적 4건 수정. 수정본의 재리뷰는 하지 않음), 문서(docs/PLAYOUT_DEADLINE.md)
+candidate_commit: 603ea79
+next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51667583851 (Linux), 51667580290 (Windows). 128 bridge 실패는 BL-002일 수 있다(언더런 수와 본체 깨어남 최대값 확인). bridge_realtime_128이 다시 실패하면 BL-002로 조사한다
+open_questions: 3~4인 실시간에서 slack_peer=0/1을 같은 실행기에서 번갈아 비교하는 묶음(defaults_ab 방식)이 필요한지. 기본 켬 요청은 그 결과를 본 뒤
 ```
 
 ## 진행 중 CI
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux(일부) | 51652112596 | `e5cc205` | sanitizers (thread) | 이 작업만 남음(시작 뒤 1시간 넘게 진행 중). 나머지는 아래 CI 이력 | 2026-12-24 |
+| Linux | 51667583851 | `7ced0e8`(엔진 `603ea79`) | bridge, multi, sanitizers, bench `120\|256 128\|direct bridge` | 후보 회귀. multi는 후보 3개 만에 처음 돌린다. 새 옵션은 결정적 시험에서만 켜진다 | 2026-12-24 21:10 |
+| Windows | 51667580290 | 같음 | bridge, multi, 같은 bench | 같음 | 같음 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
 | 2026-12-24 | Windows | 51652115935 | `e5cc205`(엔진 `4e2f292`) | bridge, 120 s 256·128 `refill=0/1` | **전체 성공**. 벤치 8개 모두 P |
-| 2026-12-24 | Linux | 51652112596 | 같음 | 같음 + sanitizers | build-test **F**(결정적 175, 실시간 6/7: `bridge_realtime_128`). 벤치: 256 direct·bridge, 128 direct는 P. 128 bridge는 `refill=0` **F**(언더런 2, 본체 깨어남 최대 3.55 ms), `refill=1` **F**(언더런 4, 3.29 ms). 옵션과 무관한 BL-002. ASan/UBSan 성공, TSan 진행 중 |
+| 2026-12-24 | Linux | 51652112596 | 같음 | 같음 + sanitizers | build-test **F**(결정적 175, 실시간 6/7: `bridge_realtime_128`). 벤치: 256 direct·bridge, 128 direct는 P. 128 bridge는 `refill=0` **F**(언더런 2, 본체 깨어남 최대 3.55 ms), `refill=1` **F**(언더런 4, 3.29 ms). 옵션과 무관한 BL-002. ASan/UBSan, TSan 성공 |
 | 2026-12-24 | Windows | 51644446844 | `7dc33fe`(엔진 `c09afd7`) | bridge, 120 s 256·128 `trim=0/1` | **전체 성공**(171, JUCE 3, 실시간 7). 벤치 8개 모두 P |
 | 2026-12-24 | Linux | 51644443475 | 같음 | 같음 + sanitizers | build-test(172, 실시간 7), 새니타이저 2종 성공. 벤치 7 P, 128 bridge(`trim=1`) **F**(언더런 2, 본체 깨어남 최대 3.67 ms, BL-002) |
 | 2026-12-24 | Windows | 51635369130 | `a1e55c9` | bridge, 120 s 256·128 `trim=0/1` | **전체 성공**. 벤치 8개 모두 P |
