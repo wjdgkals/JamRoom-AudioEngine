@@ -10,7 +10,9 @@
 //     net_ms=1  jitter_ms=1  loss=0 (per datagram, at each listener)
 //     ppm=0,30,..  (per participant device clock)  seed=1
 //     dev_jitter_us=0 (device callback entry up to this late; frames are not)
-//     verbose=0
+//     verbose=0 (1: a stage line for every direction)
+//     open_gap_us=667 (participant i opens i gaps after the first: start phase)
+//     legacy=0 (1: the engine defaults before APR-003)
 //
 // The device model is ASIO-like: one callback per period hands n input
 // frames (recorded during the previous period) and takes n output frames
@@ -219,7 +221,7 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> kv{{"n", "2"}, {"dev", "128"}, {"block", "128"}, {"lead", "2"}, {"aoo_ms", "10"},
                                           {"seconds", "20"}, {"net_ms", "1"}, {"jitter_ms", "1"}, {"loss", "0"},
                                           {"ppm", "0,30,-20,10,-30,20"}, {"seed", "1"}, {"dev_jitter_us", "0"}, {"verbose", "0"},
-                                          {"resend", "-1"}, {"legacy", "0"}};
+                                          {"resend", "-1"}, {"legacy", "0"}, {"open_gap_us", "667"}};
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const auto eq = a.find('=');
@@ -275,6 +277,7 @@ int main(int argc, char** argv) {
     }
     const U t0 = vnow;
     const DeviceRequest req{"lat", 48000, 0, 0, 1, 0, ""};
+    const U openGap = U(std::atoll(kv["open_gap_us"].c_str()));
     const double recoverAt = 4, from = 6, to = seconds - 1;
     std::vector<P2Stats> snap0(n);
     std::vector<std::vector<U>> peer0(n, std::vector<U>(n * 8, 0));
@@ -294,7 +297,7 @@ int main(int argc, char** argv) {
     U nextOwner = vnow;
     const U end = t0 + U(seconds * 1e6);
     while (vnow < end) {
-        while (opened < n && vnow >= t0 + 667 * opened) {
+        while (opened < n && vnow >= t0 + openGap * opened) {
             if (P[opened].eng->open(req) != OpenError::none) { std::fprintf(stderr, "open\n"); return 2; }
             ++opened;
         }
