@@ -244,8 +244,10 @@ public:
     // 4.5.5j.1: supplied entry times used for / rejected from the time axis.
     std::uint64_t axisSupplied() const noexcept { return axisSupplied_.load(); }
     std::uint64_t axisRejected() const noexcept { return axisRejected_.load(); }
-    // 4.5.5j.1: blocks past their deadline that locked the output (until an explicit Recover).
+    // 4.5.5j.1: blocks past their deadline that locked the output (until an
+    // explicit Recover): in the core's callback or at either delivery gate.
     std::uint64_t deadlineLocks() const noexcept { return deadlineLocks_.load(); }
+    std::uint64_t lockAfterUsMax() const noexcept { return lockAfterUsMax_.load(); }
     // Owner thread. Safety revision of the last block handed to the driver, 0
     // if the last callback ended silent, the device is not open or faulted, or
     // that delivery is older than the stall limit (statusFreshUs if unset).
@@ -418,6 +420,8 @@ private:
         // 4.5.4c latency lab: the common Audio Core mixed this callback.
         if (auto* tc = traceCore_.load(std::memory_order_relaxed)) tc->add(trace::nowNs(), number_, n);
         if (receipt.delivery == Delivery::submitted && beforeCopy_) beforeCopy_(copyData_);
+        // 4.5.5j.1 (counted only): the core missed this block's deadline and stopped its output.
+        if (receipt.delivery == Delivery::missedDeadline) noteLock(start);
         if (receipt.delivery != Delivery::submitted || !deliverable()) {
             delivered_.store(0);
             silence(outs, 2, frames);
@@ -449,11 +453,19 @@ private:
 
     // Stop, revoke, owner lease and revision via canDeliver; device fault; and
     // the block deadline, whose miss locks output like VirtualDevice does.
+    // 4.5.5j.1 (measurement only): a deadline lock and how far past its
+    // callback's start (us) it was found.
+    void noteLock(std::uint64_t start) noexcept {
+        deadlineLocks_.fetch_add(1, std::memory_order_relaxed);
+        const auto now = clock_.now(clock_.data);
+        const auto late = now > start ? now - start : 0;
+        if (late > lockAfterUsMax_.load(std::memory_order_relaxed)) lockAfterUsMax_.store(late, std::memory_order_relaxed);
+    }
     bool deliverable() noexcept {
         if (fault_.load() != DeviceFault::none) return false;
         if (clock_.now(clock_.data) >= packet_.deadlineUs) {
             device_.lockOutput();
-            deadlineLocks_.fetch_add(1, std::memory_order_relaxed);  // 4.5.5j.1: counted only
+            noteLock(packet_.deadlineUs - packet_.stamp.frames * 1000000ULL / static_cast<std::uint64_t>(negotiated_.rate));
             return false;
         }
         return device_.stillDeliverable();
@@ -467,7 +479,7 @@ private:
     bool captureSeen_{false};
     std::uint64_t suppliedUs_{0}, lastAxisUs_{0};  // driver thread only (4.5.5j.1)
     bool suppliedSet_{false};
-    std::atomic<std::uint64_t> axisSupplied_{}, axisRejected_{}, deadlineLocks_{};
+    std::atomic<std::uint64_t> axisSupplied_{}, axisRejected_{}, deadlineLocks_{}, lockAfterUsMax_{};
     VirtualDevice device_;
     DeviceRequest request_{};
     Negotiated negotiated_{};

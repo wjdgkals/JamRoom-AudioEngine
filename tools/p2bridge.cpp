@@ -685,11 +685,12 @@ int main(int argc, char** argv) {
                 missing = s.missingAtStop - s.missingAtOpen;
         const U nzStop = i == 0 ? nonZeroAfterStopA : nonZeroAfterStopB;
         std::printf("peer=%s recover=%d stop_ack=%d callbacks=%llu silenced_after_recover=%llu not_ready_after=%llu missing_after=%llu "
-                    "tx_late=%llu rx_late=%llu tx_enqueue_fail=%llu nonzero_after_stop=%llu trace_lost=%llu output_locks=%llu\n",
+                    "tx_late=%llu rx_late=%llu tx_enqueue_fail=%llu nonzero_after_stop=%llu trace_lost=%llu output_locks=%llu lock_after_us_max=%llu\n",
                     s.name, s.applied, s.stopAck, (unsigned long long)st.callbacks.load(), (unsigned long long)locked,
                     (unsigned long long)notReady, (unsigned long long)missing, (unsigned long long)st.txLate.load(),
                     (unsigned long long)st.rxLate.load(), (unsigned long long)st.txEnqueueFail.load(), (unsigned long long)nzStop,
-                    (unsigned long long)s.tr.lost(), (unsigned long long)s.eng->session().deadlineLocks());
+                    (unsigned long long)s.tr.lost(), (unsigned long long)s.eng->session().deadlineLocks(),
+                    (unsigned long long)s.eng->session().lockAfterUsMax());
         ok &= s.applied && s.stopAck && locked == 0 && notReady == 0 && missing == 0 && st.txEnqueueFail == 0 && nzStop == 0 &&
               s.tr.lost() == 0;
     }

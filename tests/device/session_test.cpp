@@ -283,9 +283,12 @@ void handoff() {
     f.session.service();
     REQUIRE(f.session.restart() == OpenError::none);
     f.recover();
+    const auto locks = f.session.deadlineLocks();
     f.session.setBoundary([](void* p) noexcept { static_cast<Fixture*>(p)->us += 1000000; }, &f);
     f.pump(128);
     REQUIRE(f.silent(128));
+    // 4.5.5j.1: the core's deadline lock is counted, with how late it was found.
+    REQUIRE(f.session.deadlineLocks() == locks + 1 && f.session.lockAfterUsMax() >= 1000000);
     f.session.setBoundary(nullptr, nullptr);
     f.pump(128);
     REQUIRE(f.silent(128));  // The miss locked output; no automatic resume.
@@ -339,6 +342,7 @@ void finalGate() {
             f.pump(128);
             REQUIRE(f.silent(128) && f.session.handedOff() == handed);
             REQUIRE(f.session.zeroedAfterCopy() == zeroed + (after ? 1 : 0));
+            REQUIRE(f.session.deadlineLocks() == (what == deadline ? 1u : 0u));  // 4.5.5j.1: gate deadline locks counted
             f.session.setCopySeams(nullptr, nullptr, nullptr);
             REQUIRE(f.session.state() == DeviceState::open);
             if (what != fault && what != revoke && what != lease) REQUIRE(f.session.heartbeat(f.session.authority()));
