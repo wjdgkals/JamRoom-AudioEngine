@@ -27,6 +27,7 @@
 #include "device/Trace.hpp"
 
 #include <atomic>
+#include <cstdio>
 #include <thread>
 #include <vector>
 #if defined(__linux__)
@@ -116,6 +117,53 @@ inline const char* stallName(StallCause c) noexcept {
     return "?";
 }
 
+// BL-002: why one plugin call found no down PCM. The frames a call reads come
+// from an earlier record (its position - L). The time from that record's DAW
+// entry to its output being published is split into parts that do not overlap:
+//   publish  entry -> the body last saw the ring without it (the DAW thread
+//            stopped between entering process() and writing the record)
+//   backlog  the body was still handling an earlier record
+//   wake     the body thread slept past the record
+//   process  capture + render of the record
+// daw_interval: the body met the nominal deadline (entry + distance between
+// the two calls at the sample rate), but the DAW's calls came closer together.
+enum class UnderrunCause : unsigned { dawInterval, publish, backlog, wake, process, unknown, count };
+
+inline const char* underrunName(UnderrunCause c) noexcept {
+    switch (c) {
+        case UnderrunCause::dawInterval: return "daw_interval";
+        case UnderrunCause::publish: return "publish";
+        case UnderrunCause::backlog: return "backlog";
+        case UnderrunCause::wake: return "wake";
+        case UnderrunCause::process: return "process";
+        case UnderrunCause::unknown:
+        case UnderrunCause::count: break;
+    }
+    return "unknown";
+}
+
+struct UnderrunInfo {
+    U atUs{};        // the entry of the call that played silence (nowUs clock)
+    U pos{};         // its position
+    UnderrunCause cause{UnderrunCause::unknown};
+    U nominalUs{};   // distance to the supplying record at the sample rate
+    U intervalUs{};  // measured distance (DAW entry times)
+    U publishUs{}, backlogUs{}, wakeUs{}, processUs{};  // parts of the supplying record's time
+    U bodyUs() const noexcept { return publishUs + backlogUs + wakeUs + processUs; }
+};
+
+// The largest part, once the nominal deadline was missed.
+inline UnderrunCause classify(const UnderrunInfo& u) noexcept {
+    if (u.bodyUs() <= u.intervalUs) return UnderrunCause::unknown;  // written in time as measured: not explained
+    if (u.bodyUs() <= u.nominalUs) return UnderrunCause::dawInterval;
+    UnderrunCause c = UnderrunCause::publish;
+    U most = u.publishUs;
+    if (u.backlogUs > most) { most = u.backlogUs; c = UnderrunCause::backlog; }
+    if (u.wakeUs > most) { most = u.wakeUs; c = UnderrunCause::wake; }
+    if (u.processUs > most) c = UnderrunCause::process;
+    return c;
+}
+
 enum class Refusal { none, noPlugin, rate, block, channels };
 
 inline const char* refusalName(Refusal r) noexcept {
@@ -161,6 +209,8 @@ public:
         actual.exactInputs = true;
         first_ = true;
         nextDueUs_ = 0;
+        pastN_ = 0;
+        emptyUs_ = 0;
         faulted_.store(false);
         stallCause_.store(StallCause::none);
         lastFault_.store(wl::DeviceFault::none);
@@ -240,7 +290,12 @@ public:
         for (;;) {
             const U rd = r_->upRead.load(std::memory_order_relaxed);
             const U w = r_->upWrite.load(std::memory_order_acquire);
-            if (rd == w) break;
+            if (rd == w) {
+                // Not written yet at this time (taken before the check above).
+                emptyUs_ = handled ? lastRecordUs_ : now;
+                break;
+            }
+            const U begin = nowUs();
             const UpRecord& rec = r_->up[rd % kUpSlots];
             const U epoch = rec.epoch, pos = rec.pos, tUs = rec.tUs;  // copied: the slot is reused once upRead moves
             const std::uint32_t n = rec.n, flags = rec.flags;
@@ -269,7 +324,10 @@ public:
             // Underruns the plugin reported (it played silence: this body was
             // late): `underrunFault` of them within 128 records stall the session.
             if (++windowRecords_ > 128) { windowRecords_ = 1; underrunRun_ = 0; }
-            if (flags & fUnderrun) ++underrunRun_;
+            if (flags & fUnderrun) {
+                ++underrunRun_;
+                noteUnderrun();
+            }
             if (o_.underrunFault && underrunRun_ >= o_.underrunFault) {
                 r_->upRead.store(rd + 1, std::memory_order_release);
                 return stall(StallCause::underruns), fault(wl::DeviceFault::stalled);
@@ -313,6 +371,7 @@ public:
             // exact for fixed blocks called on time (a late DAW call shortens
             // the next interval, which only the check above sees).
             nextDueUs_ = tUs + U(double(n) * 1e6 / double(rate_));  // hybrid wake: the next record's expected entry
+            past_[pastN_++ % kPast] = {pos, tUs, begin, t, emptyUs_, n};
             const U due = tUs + U(double(L_) * 1e6 / double(rate_));
             slack_.add(t > due ? 0 : due - t);
             lastRecordUs_ = t;
@@ -386,8 +445,50 @@ public:
     U cpuUs() const noexcept { return cpuUs_.load(); }
     U waits() const noexcept { return waits_.load(); }
     U lateRecords() const noexcept { return lateRecords_.load(); }
+    // BL-002: the underruns the plugin reported, by cause, and the first
+    // kUnderrunLog of them. The backend thread writes; read after stop().
+    // An underrun is reported by the next record: one on the last call is not seen.
+    static constexpr std::size_t kUnderrunLog = 256;
+    U underrunCount(UnderrunCause c) const noexcept { return underrunBy_[std::size_t(c)]; }
+    std::size_t underrunLogged() const noexcept { return underrunLogN_; }
+    const UnderrunInfo& underrun(std::size_t i) const noexcept { return underrunLog_[i]; }
 
 private:
+    // One handled record (backend thread only): what an underrun is traced back to.
+    struct Past { U pos, tUs, begin, end, empty; std::uint32_t n; };
+    static constexpr std::size_t kPast = 512;
+    // The previous record's call played silence. Before that record's
+    // successor is added: past_[pastN_ - 1] is the call, an older one its supplier.
+    void noteUnderrun() noexcept {
+        UnderrunInfo u;
+        if (pastN_ > 0) {
+            const Past& call = past_[(pastN_ - 1) % kPast];
+            u.atUs = call.tUs;
+            u.pos = call.pos;
+            const U last = call.pos + call.n - 1;  // the last frame it needed
+            for (U k = pastN_ - 1; k > 0 && pastN_ - k + 1 < kPast; --k) {
+                const Past& s = past_[(k - 1) % kPast];
+                if (last < s.pos + L_ || last >= s.pos + L_ + s.n) continue;
+                u.nominalUs = U(double(call.pos - s.pos) * 1e6 / double(rate_));
+                u.intervalUs = call.tUs > s.tUs ? call.tUs - s.tUs : 0;
+                // Consecutive points in time, clamped to [entry, end] (tUs is untrusted).
+                const U entry = std::min(s.tUs, s.end);
+                const U seen = std::clamp(s.empty, entry, s.end);
+                const U prevEnd = k > 1 ? past_[(k - 2) % kPast].end : 0;
+                const U ready = std::clamp(prevEnd, seen, s.end);
+                const U begin = std::clamp(s.begin, ready, s.end);
+                u.publishUs = seen - entry;
+                u.backlogUs = ready - seen;
+                u.wakeUs = begin - ready;
+                u.processUs = s.end - begin;
+                u.cause = classify(u);
+                break;
+            }
+        }
+        ++underrunBy_[std::size_t(u.cause)];
+        if (underrunLogN_ < kUnderrunLog) underrunLog_[underrunLogN_++] = u;
+    }
+
     bool refuse(Refusal r) noexcept {
         refusal_ = r;
         if (r_) {  // tell the plugin why (its UI shows it); no PCM flows
@@ -480,7 +581,28 @@ private:
     Hist wake_, slack_;
     std::atomic<U> lateRecords_{}, cpuUs_{}, waits_{};
     U nextDueUs_{};
+    Past past_[kPast]{};
+    U pastN_{}, emptyUs_{};
+    U underrunBy_[std::size_t(UnderrunCause::count)]{};
+    UnderrunInfo underrunLog_[kUnderrunLog]{};
+    std::size_t underrunLogN_{};
     void wakeClearSlack() noexcept { slack_.clear(); lateRecords_.store(0); }
 };
+
+// Tools and tests, after stop(): the causes, then up to `most` single underruns
+// (t_ms from t0Us, nowUs clock). No names or paths.
+inline void printUnderruns(const HostBackend& h, U t0Us, std::size_t most = 40) {
+    std::printf("underrun_causes");
+    for (unsigned c = 0; c < unsigned(UnderrunCause::count); ++c)
+        std::printf(" %s=%llu", underrunName(UnderrunCause(c)), (unsigned long long)h.underrunCount(UnderrunCause(c)));
+    std::printf(" logged=%zu\n", h.underrunLogged());
+    for (std::size_t i = 0; i < std::min(most, h.underrunLogged()); ++i) {
+        const auto& u = h.underrun(i);
+        std::printf("underrun t_ms=%.1f cause=%s daw_interval_us=%llu nominal_us=%llu body_us=%llu publish=%llu backlog=%llu wake=%llu process=%llu\n",
+                    (double(u.atUs) - double(t0Us)) / 1e3, underrunName(u.cause), (unsigned long long)u.intervalUs, (unsigned long long)u.nominalUs,
+                    (unsigned long long)u.bodyUs(), (unsigned long long)u.publishUs, (unsigned long long)u.backlogUs,
+                    (unsigned long long)u.wakeUs, (unsigned long long)u.processUs);
+    }
+}
 
 }  // namespace jamroom::bridge

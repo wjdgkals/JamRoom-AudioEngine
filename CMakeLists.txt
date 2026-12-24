@@ -144,7 +144,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     target_link_libraries(bridge_test PRIVATE jae_bridge)
     target_compile_options(bridge_test PRIVATE ${jae_warnings})
     set(jae_bridge_cases integrity_fixed integrity_variable stereo rates restart_epoch offline stop_resume body_restart
-        multi_instance overflow_underrun ceiling safety_stop session oversize_in_place bypass mode_switch time_axis)
+        multi_instance overflow_underrun ceiling safety_stop session oversize_in_place bypass mode_switch time_axis underrun_cause)
     if(NOT WIN32)
         list(APPEND jae_bridge_cases crash)
     endif()

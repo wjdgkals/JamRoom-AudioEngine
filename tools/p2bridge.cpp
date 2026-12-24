@@ -120,6 +120,7 @@ struct MockDaw {
     U seed{};
     float amp{};
     U lateCalls{}, calls{};
+    U missedCalls{};  // calls that ended after their own block period: a real device would have dropped out, bridge or not
     U markFrame{};  // the DAW frame of the mark (read after stop())
     std::atomic<bool> afterStop{false};
     // Measurement axis: the DAW runs before the peers open. Its input is
@@ -171,6 +172,7 @@ struct MockDaw {
             const float* ins[2]{inL.data(), inR.data()};
             float* outs[2]{outL.data(), outR.data()};
             plugin->process(ins, 2, outs, 2, int(n));
+            if (double(br::nowUs()) > double(next) + periodUs) ++missedCalls;
             float pk = 0;
             U nz = 0, over = 0;
             for (unsigned i = 0; i < n; ++i) {
@@ -415,6 +417,8 @@ static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp
     if (aOpen) { A.eng->emergencyStop(); A.eng->close(); }
     B.eng->emergencyStop();
     B.eng->close();
+    A.host->close();
+    br::printUnderruns(*A.host, t0Abs);  // BL-002: every session of this body
     std::printf("body done\n");
     return 0;
 }
@@ -540,7 +544,7 @@ int main(int argc, char** argv) {
         s.eng->setStreamLog(s.streamLog.get());
     }
     if (!A.eng->connect(*B.eng) || !B.eng->connect(*A.eng)) { std::fprintf(stderr, "loopback setup failed\n"); return 2; }
-    const U t0 = steadyUs(nullptr);
+    const U t0 = steadyUs(nullptr), t0Bridge = br::nowUs();
     for (auto* s : S) {
         const DeviceRequest req{s == &A && bridge ? br::HostBackend::kName : "virtual", 48000, 0, 0, 1, 0, ""};
         if (s == &A && bridge)  // the plugin needs a moment to beat (it was activated above)
@@ -665,11 +669,12 @@ int main(int argc, char** argv) {
     }
     if (bridge)
         std::printf("bridge latency_frames=%u latency_ms=%.3f up_wake_us p50=%.0f p95=%.0f p99=%.0f max=%llu underruns=%llu overflows=%llu "
-                    "daw_calls=%llu daw_late_calls=%llu fault=%d stall=%s peak=%g over_ceiling=%llu\n",
+                    "daw_calls=%llu daw_late_calls=%llu daw_missed_calls=%llu fault=%d stall=%s peak=%g over_ceiling=%llu\n",
                     Lframes, double(Lframes) * 1000.0 / 48000.0, wakeP50, wakeP95, wakeP99, (unsigned long long)wakeMax,
                     (unsigned long long)underruns, (unsigned long long)overflows, (unsigned long long)dawSide.calls,
-                    (unsigned long long)dawSide.lateCalls, int(hostFaulted), br::stallName(stall), double(dawSide.peak.load()),
+                    (unsigned long long)dawSide.lateCalls, (unsigned long long)dawSide.missedCalls, int(hostFaulted), br::stallName(stall), double(dawSide.peak.load()),
                     (unsigned long long)dawSide.overCeiling.load());
+    if (bridge) br::printUnderruns(*A.host, t0Bridge);  // BL-002 (closed above)
     bool ok = true;
     const U from = U(9.5 * 48000), to = U((seconds - 2) * 48000);
     // A's output and input logs: the DAW's in bridge mode, the device's/engine's in direct mode.

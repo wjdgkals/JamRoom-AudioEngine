@@ -14,6 +14,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <random>
 #include <string>
 #include <thread>
@@ -827,6 +828,7 @@ static int realtime(int B, double seconds, unsigned margin, WakeMode wake) {
     wl::Negotiated nego{};
     CHECK(h.open(req(), nego) && h.start(sink));
     std::atomic<bool> go{true};
+    const U t0 = nowUs();
     U checked = 0, bad = 0, calls = 0;
     U lateCalls = 0;
     std::thread daw([&] {
@@ -868,6 +870,7 @@ static int realtime(int B, double seconds, unsigned margin, WakeMode wake) {
                 wakeName(wake), w.q(0.999), double(h.cpuUs()) / 1e4 / seconds, (unsigned long long)h.waits(),
                 (unsigned long long)rg->wakeSignals.load(), rg->wakeSignals.load() ? double(rg->wakeSignalNsSum.load()) / double(rg->wakeSignals.load()) : 0.0,
                 (unsigned long long)rg->wakeSignalNsMax.load(), (unsigned long long)h.lateRecords());
+    printUnderruns(h, t0);
     // Poll and hybrid make no system call on the DAW thread.
     if (wake != WakeMode::event) CHECK(rg->wakeSignals.load() == 0);
     std::printf("realtime margin=%u ", margin);
@@ -952,6 +955,84 @@ static void timeAxis() {
     }
 }
 
+// BL-002: each cause of an underrun, produced on purpose, is named correctly.
+// 1024-frame blocks (21.3 ms) and 40 ms delays: a slow test machine does not
+// change which part is the largest.
+static void underrunCause() {
+    constexpr int B = 1024;
+    const auto wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(40)); };
+    struct SlowSink final : wl::DeviceSink {
+        std::function<void()> during;  // run once, inside the next render
+        void started(double, int) noexcept override {}
+        void render(float* const* outs, int, int frames) noexcept override {
+            for (int c = 0; c < 2; ++c) std::fill(outs[c], outs[c] + frames, 0.f);
+            if (during) { const auto f = std::move(during); during = nullptr; f(); }
+        }
+        void fault(wl::DeviceFault) noexcept override {}
+    };
+    // Runs `act` after some normal calls and returns the causes seen.
+    const auto run = [&](const char* tag, auto act) {
+        Pair pr(tag);
+        BridgeClient c(pr.plugin.get(), 90);
+        CHECK(c.activate(48000, B, 2, true));
+        HostOptions o; o.manual = true;
+        HostBackend h(pr.body.get(), o);
+        SlowSink sink;
+        wl::Negotiated nego{};
+        CHECK(h.open(req(), nego) && h.start(sink));
+        Daw d(B);
+        for (int k = 0; k < 3; ++k) { d.call(c, B); h.pump(); wait(); }
+        CHECK(pr.body.get()->downUnderrun.load() == 0);
+        const U t0 = nowUs();
+        act(c, h, sink, d, *pr.body.get());
+        for (int k = 0; k < 3; ++k) { wait(); d.call(c, B); h.pump(); }  // the next record reports the underrun
+        std::printf("%s ", tag);
+        printUnderruns(h, t0);
+        U seen = 0;
+        std::vector<UnderrunCause> v;
+        for (unsigned k = 0; k < unsigned(UnderrunCause::count); ++k) seen += h.underrunCount(UnderrunCause(k));
+        for (std::size_t i = 0; i < h.underrunLogged(); ++i) v.push_back(h.underrun(i).cause);
+        CHECK(seen == pr.body.get()->downUnderrun.load() && seen == v.size());  // none missed
+        h.close();
+        return v;
+    };
+    using V = std::vector<UnderrunCause>;
+    using C = UnderrunCause;
+    // The DAW calls twice in a row; the body is quick.
+    CHECK((run("interval", [&](auto& c, auto& h, auto&, auto& d, auto&) { d.call(c, B); d.call(c, B); h.pump(); }) == V{C::dawInterval}));
+    // The body sleeps past the next call.
+    CHECK((run("wake", [&](auto& c, auto& h, auto&, auto& d, auto&) { d.call(c, B); wait(); d.call(c, B); h.pump(); }) == V{C::wake}));
+    // Rendering takes longer than a block: the call during it underruns
+    // (process), and the record that waited for it is late in turn (backlog).
+    CHECK((run("process", [&](auto& c, auto& h, auto& s, auto& d, auto&) {
+        d.call(c, B);
+        s.during = [&] { wait(); d.call(c, B); };
+        h.pump();
+    }) == V{C::process}));
+    CHECK((run("backlog", [&](auto& c, auto& h, auto& s, auto& d, auto&) {
+        d.call(c, B);
+        s.during = [&] { wait(); d.call(c, B); wait(); d.call(c, B); };
+        h.pump();
+    }) == V{C::process, C::backlog}));
+    // The DAW thread stopped after entering process(), before the record was
+    // written: the body looked meanwhile and found nothing.
+    CHECK((run("publish", [&](auto& c, auto& h, auto&, auto& d, auto& r) {
+        const U entry = nowUs();
+        wait();
+        h.pump();
+        d.call(c, B);
+        r.up[(r.upWrite.load() - 1) % kUpSlots].tUs = entry;
+        d.call(c, B);
+        h.pump();
+    }) == V{C::publish}));
+    // Variable calls: the supplier is several records back.
+    CHECK((run("variable", [&](auto& c, auto& h, auto&, auto& d, auto&) {
+        for (int k = 0; k < 4; ++k) { d.call(c, B / 4); h.pump(); }  // on time
+        for (int k = 0; k < 5; ++k) d.call(c, B / 4);                // the fifth needs the first of these
+        h.pump();
+    }) == V{C::dawInterval}));
+}
+
 int main(int argc, char** argv) {
     const std::string k = argc > 1 ? argv[1] : "";
     if (k == "integrity_fixed") integrityFixed();
@@ -974,6 +1055,7 @@ int main(int argc, char** argv) {
     else if (k == "crash") crash();
 #endif
     else if (k == "time_axis") timeAxis();
+    else if (k == "underrun_cause") underrunCause();
     else if (k.rfind("realtime_", 0) == 0) {
         const std::string w = argc > 4 ? argv[4] : "poll";
         realtime(std::atoi(k.c_str() + 9), argc > 2 ? std::atof(argv[2]) : 5, argc > 3 ? unsigned(std::atoi(argv[3])) : 0u,
