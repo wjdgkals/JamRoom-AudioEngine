@@ -723,10 +723,10 @@ int main(int argc, char** argv) {
                     growth = measure::Summary::unavailable;
                     if (growthLimit > 0) peerOk = false;
                 } else ++growingDirections;
-                std::printf("pairwin%s %s->%s win_s=%g medians_ms=%s growth_ms=%.3f corr_max_ppm=%.1f corr_ppm_end=%.1f guard_acts=%llu "
+                std::printf("pairwin%s %s->%s win_s=%g medians_ms=%s growth_ms=%.3f corr_max_ppm=%.1f corr_ppm_end=%.1f guard_acts=%llu start_trims=%llu "
                             "excess_drops=%llu corr_ticks=%llu fill_mean=%.3f occ_ref=%llu\n",
                             label, S[std::size_t(j)].name.c_str(), s.name.c_str(), winS, meds.c_str(), growth,
-                            double(p.corrMaxMilliPpm.load()) / 1000, double(p.corrMilliPpm.load()) / 1000, (ull)p.guardActs.load(),
+                            double(p.corrMaxMilliPpm.load()) / 1000, double(p.corrMilliPpm.load()) / 1000, (ull)p.guardActs.load(), (ull)p.startTrims.load(),
                             (ull)p.excessDrops.load(), (ull)p.corrTicks.load(),
                             p.fillN ? double(p.fillSum.load()) / 1000 / double(p.fillN.load()) : 0.0, (ull)p.occRef.load());
                 growthMax = std::max(growthMax, growth);

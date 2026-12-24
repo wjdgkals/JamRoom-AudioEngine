@@ -159,6 +159,7 @@ public:
         pos_ += n;
         ++j_;
         exact_ += double(n) * upf;
+        if (after) after();
         if (stallMode && double(vnow) > exact_ + 20000) {
             if (stallMode == 1) {  // SimDevice: re-anchor, the frames continue from where they were
                 exact_ = double(vnow);
@@ -181,6 +182,7 @@ public:
         base += k;
     }
     U inOffset{};  // global frame of input frame 0
+    std::function<void()> after;  // BL-012 B3: called after every callback
 
 private:
     struct Sched { U frame; double us, usPerFrame; };
@@ -295,6 +297,7 @@ struct Sim {
     int txLate{-1};                            // BL-019: P2Config::txLateBlocks (-1: default)
     bool legacy{false};                        // APR-003: P2Config::previousDefaults()
     bool trim{false};                          // BL-012 B3: P2Config::trimStart
+    double trimWindow{1.0};                    // P2Config::trimWindowSec
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
     std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
     bool noRef{false};                         // 4.5.5f: no whole-run references (long runs)
@@ -331,6 +334,7 @@ static void make(Sim& s, unsigned slots) {
         if (s.txLate >= 0) c.txLateBlocks = unsigned(s.txLate);
         if (s.occ >= 0) c.occupancy.mode = s.occ;
         c.trimStart = s.trim || std::getenv("MDEV_TRIM");
+        c.trimWindowSec = s.trimWindow;
         if (s.pace) {
             c.txQuantum = c.block;
             for (auto n : q.dev->sizes) c.txQuantum = std::gcd(c.txQuantum, n);
@@ -2345,6 +2349,36 @@ int main(int argc, char** argv) {
             expect(clean(held.a.src[0]) && held.gaps == 0 && held.ends == 0, n + "on: datagrams 8 ms late still cost nothing");
         }
     };
+    // A long locked wait: at -100 ppm the arrival phase drifts across the RX
+    // tick and the queue read there rises by a block without any surplus
+    // (found in review: removed at 106 s, and a 14 ms late arrival that is
+    // harmless otherwise then ended the output).
+    tests["trim-late"] = [] {
+        for (const bool on : {false, true}) {
+            auto s = build(2);
+            s->block = 128;
+            s->lead = 3;
+            s->aooMs = 5;
+            s->seconds = 160;
+            s->noRef = true;
+            s->trim = on;
+            s->sizes = {{128}, {128}};
+            s->p[0].recoverAt = 120;
+            s->p[0].fault = std::make_unique<FaultPlan>();
+            s->p[0].fault->rules.push_back({0, 150.0, 150.014, 2, 0});
+            make(*s, 1);
+            s->p[1].dev->ppm = -100;
+            mesh(*s, 2);
+            U early = 0;
+            s->event = [&](double t, Sim& m) { if (t < 6) early = m.p[0].eng->peerStats(0).startTrims; };
+            run(*s, {0, 1});
+            const auto& e = *s->p[0].eng;
+            const U trims = e.peerStats(0).startTrims, ends = e.session().outputEndCount(OutputEnd::noReadySources);
+            std::printf("INFO trim-late trim=%d: removed %llu before 6 s, %llu in all, output ends %llu\n", int(on), (unsigned long long)early,
+                        (unsigned long long)trims, (unsigned long long)ends);
+            expect(trims == early && ends == 0 && s->p[0].own.applied, "trim-late: nothing removed after the start, a 14 ms late arrival costs nothing");
+        }
+    };
     // An output that is already open is never touched, whatever is queued.
     tests["trim-open"] = [trimRun] {
         const auto off = trimRun(false, 2000, 0.5, 0), on = trimRun(true, 2000, 0.5, 0);
@@ -2360,26 +2394,35 @@ int main(int argc, char** argv) {
         const double w = 2 * 3.14159265358979323846 * 440 / 48000, amp = 0.05;
         // The tone's own slope, plus the fade-in over 64 frames.
         const double outBound = 1.3 * amp * (w + 1.0 / 64);
-        for (int i = 0; i < 12; ++i) {
+        // The decision moves by one RX tick (5.33 ms) per run, Recover is fixed:
+        // before, between decision and removal, just after, and later.
+        for (int i = 0; i < 16; ++i) {
             auto s = build(2);
             s->seconds = 3;
+            s->trimWindow = 0.96 + i * 256 / 48000.0;
             s->openGapUs = 2000;
             s->trim = true;
             s->noRef = true;
             s->sizes = {{256}, {256}};
-            s->p[0].recoverAt = 0.98 + 0.01 * i;
+            s->p[0].recoverAt = 1.05;
             s->p[1].recoverAt = 0.5;  // the sender's tone starts well before
             make(*s, 1);
             for (auto& q : s->p) q.dev->gen = [=](U f) { return float(amp * std::sin(w * double(f))); };
             mesh(*s, 2);
+            bool opened = false;
+            U atOpen = 0;  // blocks removed when the output opened
+            s->p[0].dev->after = [&, eng = s->p[0].eng.get()] {
+                if (!opened && eng->session().delivering()) { opened = true; atOpen = eng->peerStats(0).startTrims; }
+            };
             run(*s, {0, 1});
             const auto& e = *s->p[0].eng;
             const U trims = e.peerStats(0).startTrims;
+            expect(opened && trims == atOpen, "trim-race: nothing is removed once the output is open");
             (trims ? removed : kept) += 1;
             double out = 0;
             const auto& L = s->p[0].dev->left;
             for (std::size_t f = 1; f < L.size(); ++f) out = std::max(out, double(std::fabs(L[f] - L[f - 1])));
-            std::printf("INFO trim-race recover=%.2f trims=%llu largest output step %.5f (bound %.5f) ends=%llu\n", 0.98 + 0.01 * i,
+            std::printf("INFO trim-race window=%.4f trims=%llu largest output step %.5f (bound %.5f) ends=%llu\n", s->trimWindow,
                         (unsigned long long)trims, out, outBound, (unsigned long long)e.session().outputEndCount(OutputEnd::noReadySources));
             expect(trims <= 1 && out <= outBound && e.session().outputEndCount(OutputEnd::noReadySources) == 0, "trim-race: no step in the output and no interruption");
         }

@@ -498,9 +498,13 @@ struct P2Config {
     // the buffer plus (almost) one whole block for `trimWindowSec` loses one
     // block, only while this device's output is locked, i.e. unheard. The
     // buffer itself always stays; an irregular arrival lowers the minimum and
-    // nothing is removed. Not while the occupancy control works on the queue.
+    // nothing is removed. Not while the occupancy control works on the queue,
+    // and only in the first `trimStartSec` a participant plays: later the
+    // queue read at the ticks also rises by a block when the arrival phase
+    // drifts across a tick, with the delay unchanged (that is no surplus).
     bool trimStart{false};
     double trimWindowSec{1.0};
+    double trimStartSec{4.0};
     // Stage 4.5.5f: horizon (s) of the device clock fit (StreamClock).
     double clockHorizonSec{20};
     // Stage 4.5.5f occupancy guard, per participant (docs/CLOCK_455F.md).
@@ -1219,7 +1223,7 @@ private:
         U occMeasure{};    // mode 3: ticks the dose is still being measured
         U occWait{};       // mode 3: ticks before the guard may act again
         // BL-012 B3: ticks watched, the lowest queue in them, drop a block at the next tick
-        U trimN{};
+        U trimN{}, trimSeen{};  // trimSeen: ticks played since the participant (or its sink) began
         double trimMin{};
         bool trimDue{};
         int occDir{};  // guard: +1 draining a backlog, -1 refilling, 0 idle
@@ -1325,7 +1329,7 @@ private:
             sl.occN = 0;
             sl.occDir = 0;
             sl.occWait = 0;
-            sl.trimN = 0;
+            sl.trimN = sl.trimSeen = 0;
             sl.trimDue = false;
             sl.u = 0;
             sl.settledBefore = false;
@@ -1668,13 +1672,16 @@ private:
     // BL-012 B3, once per RX tick of one slot (RX worker): is a whole block
     // more than the AOO buffer queued at every tick of the window?
     void watchSurplus(Slot& sl, bool steady, float fill) noexcept {
-        if (!steady || fill < 0.f || sl.occDir || sl.u != 0 || session_.delivering()) {
+        const double tps = (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
+        sl.trimSeen += steady;
+        if (!steady || fill < 0.f || double(sl.trimSeen) > cfg_.trimStartSec * tps || sl.occDir || sl.occWait || sl.u != 0 ||
+            session_.delivering()) {
             sl.trimN = 0;
             return;
         }
         const double q = double(fill) * double(aooCapacity_);
         sl.trimMin = sl.trimN++ ? std::min(sl.trimMin, q) : q;
-        if (double(sl.trimN) < cfg_.trimWindowSec * (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block)) return;
+        if (double(sl.trimN) < cfg_.trimWindowSec * tps) return;
         // 1/8 block: the resampler's fraction (measured: 767 of 768 queued).
         sl.trimDue = sl.trimMin >= double(aooCapacity_) + 0.875 * double(cfg_.block);
         sl.trimN = 0;
