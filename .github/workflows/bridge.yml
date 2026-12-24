@@ -85,14 +85,16 @@ jobs:
         run: bash tools/bridge_ci.sh build "$PLUGINVAL" Release 2>&1 | tee -a pluginval.log; exit ${PIPESTATUS[0]}
       - name: p2bridge bench (engine over the bridge vs the device directly; 48 kHz, 2 participants)
         run: |
+          set +e +o pipefail  # every run is executed and recorded, failures included
           rc=0
           exe=$(find build -type f \( -name p2bridge -o -name p2bridge.exe \) -not -path '*/CMakeFiles/*' | head -1)
           for c in "256 2 10" "128 3 5" "64 4 5"; do
             set -- $c
             for m in bridge direct; do
               echo "== $m block=$1 lead=$2 aoo_ms=$3" | tee -a bench.log
-              "$exe" --allow-loopback-and-recover ${{ inputs.bench_seconds }} mode=$m block=$1 lead=$2 aoo_ms=$3 2>&1 | tee -a bench.log | grep -E '^(e2e|body|bridge_cost|self|peer|verdict)'
-              r=${PIPESTATUS[0]}; echo "run=${m}_$1 rc=$r" | tee -a bench.log
+              "$exe" --allow-loopback-and-recover ${{ inputs.bench_seconds }} mode=$m daw=$1 sizes_b=$1 block=$1 lead=$2 aoo_ms=$3 2>&1 | tee -a bench.log | grep -E '^(e2e|body|bridge_cost|self|peer|verdict)'
+              r=${PIPESTATUS[0]}
+              echo "run=${m}_$1 rc=$r" | tee -a bench.log
               [ $r -eq 0 ] || rc=1
             done
           done
