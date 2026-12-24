@@ -108,10 +108,10 @@ jobs:
           p2win=$(find build/p2win_artefacts/Release -name '*.exe' | head -1)
           "$host" "$vst" nobody 8 > host.log 2>&1 &
           sleep 3
-          out=$("$p2win" probe type=wasapi-shared 2>&1)
+          out=$("$p2win" probe type=wasapi-shared 2>&1) || true  # a refusal exits 1
           echo "$out" | head -5 | tee mode.log
           wait
-          after=$("$p2win" probe type=wasapi-shared 2>&1)
+          after=$("$p2win" probe type=wasapi-shared 2>&1) || true  # the runner has no audio device
           echo "after the plugin is gone: $(echo "$after" | head -2)" | tee -a mode.log
           echo "$after" | grep -q 'daw_bridge_active' && { echo "::error::p2win still refused after the plugin was released"; exit 1; }
           echo "$out" | grep -q 'daw_bridge_active' || { echo "::error::p2win did not refuse while the plugin was active"; exit 1; }
