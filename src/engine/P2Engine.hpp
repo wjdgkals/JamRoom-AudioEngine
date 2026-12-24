@@ -502,6 +502,11 @@ struct P2Config {
     // and only in the first `trimStartSec` a participant plays: later the
     // queue read at the ticks also rises by a block when the arrival phase
     // drifts across a tick, with the delay unchanged (that is no surplus).
+    // B3b: a stream that returns after an outage came up one sample short in
+    // the same way, once at its first tick (the surplus block again) and, at
+    // 128 frames, up to 8 more times within seconds, each an audible gap. With
+    // this on such a stream takes the next block instead (AooPatch.cmake, as
+    // with supplyHoldMs): it returns at the AOO buffer, without a surplus.
     bool trimStart{false};
     double trimWindowSec{1.0};
     double trimStartSec{4.0};
@@ -1107,9 +1112,9 @@ public:
             const U tag = oscAt(U(std::llround(tagUs * 1000.0)));
             float pcm[maxFrames];
             float* out[]{pcm};
-            // APR-002, option on, a stream that has been out: the settling
-            // resampling ratio must not end it again (cmake/AooPatch.cmake).
-            jamroom_aoo_ratio_refill(cfg_.recovery.supplyHoldMs && sl.wasOut);
+            // APR-002 or BL-012 B3b, option on, a stream that has been out: the
+            // settling resampling ratio must not end it again (cmake/AooPatch.cmake).
+            jamroom_aoo_ratio_refill((cfg_.recovery.supplyHoldMs || cfg_.trimStart) && sl.wasOut);
             // BL-012 B3: decided at the last tick; only if still unheard.
             const bool trim = sl.trimDue && !session_.delivering();
             sl.trimDue = false;

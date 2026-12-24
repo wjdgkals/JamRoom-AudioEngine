@@ -39,7 +39,8 @@
 # takes the next block in that case if the caller switched this on for its
 # thread (jamroom_aoo_ratio_refill, off by default). Not for every stream: the
 # false underrun at a stream's start also discards one surplus block, and
-# without it the steady delay at 256 frames is 5.3 ms longer.
+# without it the steady delay at 256 frames is 5.3 ms longer. BL-012 B3b: the
+# engine option trimStart uses it too, for streams that have been out.
 #
 # BL-012 B3, sink.cpp: the caller may ask process() on its thread to take one
 # whole block out of the audio queue without playing it (jamroom_aoo_discard,

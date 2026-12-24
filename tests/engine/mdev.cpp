@@ -2379,6 +2379,86 @@ int main(int argc, char** argv) {
             expect(trims == early && ends == 0 && s->p[0].own.applied, "trim-late: nothing removed after the start, a 14 ms late arrival costs nothing");
         }
     };
+    // B3b: a stream that returned after an outage was one sample short again
+    // while the resampling ratio settled: at its first tick (the surplus block
+    // is back) and, at 128 frames with equal clocks, several more times (each a
+    // gap of a few blocks). Three participants, so listener 0's output stays
+    // open; slot 1 (p2) is faulted.
+    struct Resync { std::unique_ptr<Sim> s; Analysis a, b; U gaps{}; bool open{}; };
+    const auto resyncRun = [](unsigned block, unsigned lead, int aooMs, bool on, std::vector<Rule> rules, double ppm, double at, double back, U openGap = 667) {
+        Resync r;
+        r.s = build(3);
+        auto& s = *r.s;
+        s.block = block;
+        s.lead = lead;
+        s.aooMs = aooMs;
+        s.seconds = back + 3;
+        s.openGapUs = openGap;
+        s.trim = on;
+        s.sizes = {{block}, {block}, {block}};
+        s.p[0].fault = std::make_unique<FaultPlan>();
+        s.p[0].fault->rules = std::move(rules);
+        make(s, 2);
+        s.p[2].dev->ppm = ppm;
+        mesh(s, 3);
+        U g0 = 0;
+        s.event = [&](double t, Sim& m) { if (t < at - 1) g0 = m.p[0].eng->peerStats(1).gaps; };
+        run(s, {0, 1, 2});
+        const auto& e = *s.p[0].eng;
+        r.gaps = e.peerStats(1).gaps - g0;
+        r.open = e.session().outputEndCount(OutputEnd::noReadySources) == 0;
+        r.a = analyse(s, 0, {1, 2}, sec(at - 1), sec(at - 0.05));
+        r.b = analyse(s, 0, {1, 2}, sec(back + 0.3), sec(back + 2.5));
+        return r;
+    };
+    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}}) {
+        tests["trim-resync-" + std::to_string(block)] = [resyncRun, block = block, lead = lead, aoo = aoo] {
+            unsigned later = 0, more = 0;
+            for (const U phase : {U(667), U(2000)})
+                for (const double ms : {30.0, 300.0}) {
+                    const double back = 11.0 + ms / 1000;
+                    const std::vector<Rule> gap{{1, 11.0, back, 1, 0}};
+                    auto late = gap;  // and datagrams 1.5 blocks late once the stream is back
+                    late.push_back({1, back + 1.5, back + 1.5 + 1.5 * block / 48000.0, 2, 0});
+                    const auto off = resyncRun(block, lead, aoo, false, gap, 0, 11, back, phase);
+                    const auto on = resyncRun(block, lead, aoo, true, late, 0, 11, back, phase);
+                    const std::string n = "trim-resync " + std::to_string(block) + " phase " + std::to_string(phase) + " us, " + std::to_string(int(ms)) + " ms: ";
+                    std::printf("INFO %slag off %ld -> %ld, on %ld -> %ld, interruptions off %llu, on %llu\n", n.c_str(), off.a.src[1].lag, off.b.src[1].lag,
+                                on.a.src[1].lag, on.b.src[1].lag, (unsigned long long)off.gaps, (unsigned long long)on.gaps);
+                    later += off.b.src[1].lag - on.b.src[1].lag >= long(block) - 2;
+                    more += off.gaps > 1;
+                    expect(on.a.src[1].lag >= 0 && std::labs(on.b.src[1].lag - on.a.src[1].lag) <= 2, n + "the delay after the outage is the one before it");
+                    expect(on.gaps == 1 && on.open, n + "one interruption, the outage itself");
+                    expect(clean(on.b.src[0]) && clean(on.b.src[1]), n + "every block after the return is heard, datagrams 1.5 blocks late cost nothing");
+                }
+            // Kept as evidence that the runs meet the defect.
+            expect(later > 0 && (block != 128 || more > 0), "trim-resync: without the option the surplus is back (128: and the stream drops out again)");
+        };
+    }
+    // Clock differences and outages at several arrival phases (128 frames,
+    // 100 ppm: the phase drifts by one block in 26.7 s).
+    tests["trim-resync-phase"] = [resyncRun] {
+        for (int i = 0; i < 8; ++i) {
+            const double at = 20 + i * 3.4;
+            const std::vector<Rule> gap{{1, at, at + 0.1, 1, 0}, {1, at + 1.5, at + 1.504, 2, 0}};
+            const auto off = resyncRun(128, 3, 5, false, gap, i % 2 ? 100 : -100, at, at + 0.1);
+            const auto on = resyncRun(128, 3, 5, true, gap, i % 2 ? 100 : -100, at, at + 0.1);
+            std::printf("INFO trim-resync-phase at %.1f s: lag off %ld -> %ld, on %ld -> %ld, interruptions %llu/%llu\n", at, off.a.src[1].lag, off.b.src[1].lag,
+                        on.a.src[1].lag, on.b.src[1].lag, (unsigned long long)off.gaps, (unsigned long long)on.gaps);
+            expect(on.a.src[1].lag >= 0 && on.b.src[1].lag >= 0 && on.b.src[1].lag <= off.b.src[1].lag + 2, "trim-resync-phase: never later than without the option");
+            expect(on.gaps == 1 && on.open && on.b.src[1].failed == 0, "trim-resync-phase: one interruption, datagrams 4 ms late after the return cost nothing");
+        }
+    };
+    // Jittery arrivals (some datagrams 7 ms late all the time), three outages.
+    tests["trim-resync-repeat"] = [resyncRun] {
+        std::vector<Rule> rules{{1, 11.0, 11.1, 1, 0}, {1, 13.0, 13.1, 1, 0}, {1, 15.0, 15.1, 1, 0}};
+        for (double t = 1; t < 18; t += 0.037) rules.push_back({1, t, t + 0.007, 2, 0});
+        const auto off = resyncRun(256, 2, 10, false, rules, 0, 11, 15.1), on = resyncRun(256, 2, 10, true, rules, 0, 11, 15.1);
+        std::printf("INFO trim-resync-repeat: lag off %ld -> %ld, on %ld -> %ld, interruptions %llu/%llu\n", off.a.src[1].lag, off.b.src[1].lag,
+                    on.a.src[1].lag, on.b.src[1].lag, (unsigned long long)off.gaps, (unsigned long long)on.gaps);
+        expect(on.gaps == 3 && on.open && clean(on.b.src[1]), "trim-resync-repeat: interrupted by the three outages only, heard afterwards");
+        expect(on.b.src[1].lag <= on.a.src[1].lag + 2 && on.b.src[1].lag <= off.b.src[1].lag + 2, "trim-resync-repeat: the delay does not grow over the outages");
+    };
     // An output that is already open is never touched, whatever is queued.
     tests["trim-open"] = [trimRun] {
         const auto off = trimRun(false, 2000, 0.5, 0), on = trimRun(true, 2000, 0.5, 0);
