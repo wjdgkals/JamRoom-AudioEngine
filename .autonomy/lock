@@ -1,5 +1,5 @@
-state=held
-holder=run-20261224-1657
-started=2026-12-24T16:57:50Z
-heartbeat=2026-12-24T17:34:03Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261224-1657 2026-12-24T17:34:06Z BL-012 B3 trimStart option done (default off), CI 51635365505 and 51635369130 running; next: CI results, B3b
