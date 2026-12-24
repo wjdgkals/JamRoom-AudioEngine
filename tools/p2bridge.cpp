@@ -598,20 +598,14 @@ int main(int argc, char** argv) {
     for (auto* s : S) s->eng->stopWorkers();
     const auto underruns = bridge ? bodyMap.get()->downUnderrun.load() : 0;
     const auto overflows = bridge ? bodyMap.get()->upOverflow.load() : 0;
-    const auto wakeP50 = bridge ? A.host->wake().q(0.5) : 0, wakeP95 = bridge ? A.host->wake().q(0.95) : 0,
-               wakeP99 = bridge ? A.host->wake().q(0.99) : 0;
-    const U wakeMax = bridge ? A.host->wake().maxUs : 0;
     const bool hostFaulted = bridge && A.host->faulted();
     const auto stall = bridge ? A.host->stallCause() : br::StallCause::none;
     const unsigned Lframes = bridge ? A.host->latencyFrames() : 0;
     const U firstPos = bridge ? bodyMap.get()->hostFirstPos.load() : 0;
     const U lateRecords = bridge ? A.host->lateRecords() : 0;
-    const double wakeP999 = bridge ? A.host->wake().q(0.999) : 0;
-    U bodyCpu = 0;  // read after close: the backend thread stores it when it ends
     const U bodyWaits = bridge ? A.host->waits() : 0;
     const U sigN = bridge ? bodyMap.get()->wakeSignals.load() : 0, sigSum = bridge ? bodyMap.get()->wakeSignalNsSum.load() : 0,
             sigMax = bridge ? bodyMap.get()->wakeSignalNsMax.load() : 0;
-    const double slackP01 = bridge ? A.host->slack().q(0.01) : 0, slackP50 = bridge ? A.host->slack().q(0.5) : 0;
     // 4.5.5j.1: each engine's device clock (RX fit) and A's time axis source.
     for (int i = 0; i < 2; ++i) {  // 4.5.5j.1: each peer's receive stream state and its sender's TX state
         const auto& e = *S[i]->eng;
@@ -636,7 +630,14 @@ int main(int argc, char** argv) {
                   e.session().axisRejected(), e.stats().rxWakeLateMaxUs.load(), e.stats().rxWakeLateTicks.load()};
     }
     for (auto* s : S) s->eng->close();
-    if (bridge) bodyCpu = A.host->cpuUs();
+    // BL-020: the backend thread writes the histograms (not atomic) and stores
+    // its CPU time when it ends, so these are read only after close() joined it.
+    const auto wakeQ = [&](double p) { return bridge ? A.host->wake().q(p) : 0; };
+    const auto slackQ = [&](double p) { return bridge ? A.host->slack().q(p) : 0; };
+    const double wakeP50 = wakeQ(0.5), wakeP95 = wakeQ(0.95), wakeP99 = wakeQ(0.99), wakeP999 = wakeQ(0.999);
+    const double slackP01 = slackQ(0.01), slackP50 = slackQ(0.5);
+    const U wakeMax = bridge ? A.host->wake().maxUs : 0;
+    const U bodyCpu = bridge ? A.host->cpuUs() : 0;
     if (bridge) dawSide.stop();
 
     std::printf("config mode=%s seconds=%.0f lead=%u block=%u aoo_ms=%d daw=%u sizes_b=%s margin=%u amp=%g monitor=%d axis=%s daw_sizes=%zu daw_ppm=%g "
