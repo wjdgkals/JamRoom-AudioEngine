@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261224-1335 2026-12-24T13:41:33Z strategy V3 docs; BL-026 recorded; CI 51594989593/51594992628 still running
+state=held
+holder=run-20261224-1344
+started=2026-12-24T13:44:02Z
+heartbeat=2026-12-24T13:44:02Z
+note=-
