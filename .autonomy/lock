@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261224-1447 2026-12-24T16:17:16Z APR-003 defaults validated and promoted (development baseline), BL-012 B1 done; next BL-012 B3
+state=held
+holder=run-20261224-1657
+started=2026-12-24T16:57:50Z
+heartbeat=2026-12-24T16:57:50Z
+note=-
