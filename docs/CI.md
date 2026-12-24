@@ -35,6 +35,16 @@ Stage 4.5.5i:
 - `windows.yml`의 입력 `asio`가 `asio.yml`을 호출한다. 공식 SDK를 받아(해시·GPLv3 고지 확인) `asio_compat.py`를 적용하고 `-DJAE_ASIO=ON`으로 빌드, 장치 없는 시험(ctest), `windows-juce` 시험, `p2win list`(ASIO 형식 등록 확인)를 실행한다. 텍스트 로그만 올린다. 드라이버 실행은 판정하지 않는다.
 - `linux.yml`의 입력 `blocks`가 `blocks.yml`을 호출한다. Linux·Windows에서 장치 콜백/네트워크 블록 후보(`dev:block:lead:aoo_ms`)를 `p2multi`로 실행한다: 후보마다 2명 3회, 3회 모두 통과하면 4명 3회, 지정 후보는 4명 짧은 실행이 모두 통과할 때만 120 s, 그다음 600 s. 실패 실행도 모두 세고 실패 분류(슬롯 카운터 합, 가상 장치 콜백 진입 지연 최대)를 작업 로그에 남긴다. 입력 `blocks_candidates`, `blocks_long`, `blocks_extra`로 목록과 추가 키를 바꾼다.
 
+Stage 4.5.5j:
+- `windows.yml`과 `linux.yml`의 입력 `bridge`가 `bridge.yml`을 호출한다. `-DJAE_BRIDGE_PLUGIN=ON`으로 JamRoom Bridge VST3 플러그인, 시험 호스트(`bridgehost`), `p2bridge`, `bridge_test`(Windows는 `p2win`도)를 빌드한다.
+- 실행 내용:
+  - 브릿지 결정적 시험과 실시간 시험 64/128/256.
+  - pluginval 1.0.4(Tracktion, GPLv3). 실행기 임시 폴더에만 받고 SHA-256을 기록한다. 엄격도 10이며, Linux는 가상 디스플레이에서 편집기 시험을 포함하고 Windows는 편집기 시험을 제외한다.
+  - `tools/bridge_ci.sh`: 본체(`p2bridge mode=body`)와 시험 호스트 2 프로세스 단계, 본체가 동작 중일 때의 pluginval.
+  - `p2bridge` 벤치(브릿지/직접, 256/128/64, 각 1회).
+  - Windows: 플러그인이 활성인 동안 `p2win probe`가 거부되는지 확인.
+- 텍스트 로그만 올린다. 플러그인과 실행 파일은 올리지 않는다. DAW 호환성은 판정하지 않는다.
+
 Stage 4.5.5h: `linux.yml`의 입력 `aoo`가 `aoo-compare.yml`을 호출한다. Linux와 Windows(MSVC)에서 `-DJAE_AOO_OFFICIAL=ON`으로 두 벤치를 빌드하고, 벤치 시험과 `tools/aoobench/compare.py`의 모든 비교 계열(결정적, 표 형식 텍스트)을 실행한다. 두 벤치는 ASan+UBSan으로도 9개 조건을 실행한다. 공식 AOO의 알려진 vptr 하향 변환 1건(`events.hpp:77`, `docs/AOO_COMPARE_455H.md` 6절)만 허용하며, 다른 보고가 있으면 실패한다.
 
 Stage 4.5.5e: 정상 연속 실행 뒤 같은 작업에서 장애·참가자 교체 묶음(입력 `faults`, 기본 켬)을 따로 판정한다. 4명 gap 100 ms(은닉 끔/켬), gap 500 ms 2명 동시, gap 3 s, backlog 500 ms, 5 % 손실 2 s(은닉 끔/켬), 6명 gap 100 ms, 참가자 교체 3·4(2회)·6명. 2명 장애 실행은 넣지 않는다(유일한 송신자의 공백은 전역 잠금이 계약이며, 결정적 시험 `engine_recovery_allout`이 확인한다). 장애 묶음의 실패도 모두 기록하며, 정상 묶음의 판정과 섞지 않는다.

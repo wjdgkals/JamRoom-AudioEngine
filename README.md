@@ -21,6 +21,7 @@ Windows: `cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_WINDOWS_DE
 | `JAE_BUILD_TOOLS` | ON | `p2dev` (1:1 real-time loopback runner), `p2multi` (multi-participant runner); `p2win` on Windows |
 | `JAE_WINDOWS_DEVICE` | ON on Windows | JUCE WASAPI adapter targets (MSVC only) |
 | `JAE_ASIO` / `JAE_ASIO_SDK` | OFF | Local ASIO build with your own official SDK (never in CI, never committed) |
+| `JAE_BRIDGE_PLUGIN` | OFF | JamRoom Bridge VST3 plugin and its test host (JUCE GPLv3 modules, VST3 SDK GPLv3 option; see `docs/VST3_BRIDGE_IO.md`). Not tested in a DAW |
 | `JAE_SONOBUS_SOURCE` | empty | Use an existing checkout of the pinned SonoBus commit instead of fetching |
 | `JAE_SANITIZE` | empty | `address,undefined` or `thread` (GCC/Clang) |
 
@@ -30,6 +31,7 @@ Windows: `cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_WINDOWS_DE
 |---|---|
 | `include/jamroom/`, `src/core/` | Audio Core and EngineControl |
 | `src/engine/P2Engine.hpp` | P2 engine: loopback UDP port, FrameQueue, StreamClock, TX/RX workers |
+| `platform/bridge/`, `plugin/bridge/` | Shared-memory PCM bridge between a DAW plugin and the engine process; the VST3 plugin |
 | `platform/windows/` | Device layer (portable despite the name), JUCE WASAPI adapter, threaded virtual device |
 | `tests/` | Audio Core, device layer and deterministic P2 tests |
 | `tools/` | `p2dev`, `p2multi`, `p2win`, latency and multi-participant measurement, trial script, optional ASIO compatibility patch |
@@ -38,7 +40,7 @@ Windows: `cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_WINDOWS_DE
 
 ## 한국어 요약
 
-AOO 기반 저지연 합주 엔진이다. 장치 콜백에서는 할당·잠금·소켓·로그를 하지 않는다. 출력은 열 때마다 잠긴 상태로 시작하며, 명시적 Recover로만 열린다. 결함과 비상 정지는 스스로 재개하지 않는다. 다중 참가자 구조는 `MULTIPEER.md`, 참가자별 스트림 복구(4.5.5e)는 `RECOVERY_455E.md`에 있다. 문서는 `docs/`에 있다: 구조 `ARCHITECTURE.md`, 시험 `TESTING.md`, 실제 PC 시험 `PC_TEST_GUIDE.md`, 라이선스 `LICENSING.md`, CI `CI.md`, 연동 `INTEGRATION.md`.
+AOO 기반 저지연 합주 엔진이다. 장치 콜백에서는 할당·잠금·소켓·로그를 하지 않는다. 출력은 열 때마다 잠긴 상태로 시작하며, 명시적 Recover로만 열린다. 결함과 비상 정지는 스스로 재개하지 않는다. 다중 참가자 구조는 `MULTIPEER.md`, 참가자별 스트림 복구(4.5.5e)는 `RECOVERY_455E.md`에 있다. 문서는 `docs/`에 있다: 구조 `ARCHITECTURE.md`, 시험 `TESTING.md`, 실제 PC 시험 `PC_TEST_GUIDE.md`, VST3 Bridge `VST3_BRIDGE_IO.md`와 DAW 시험 안내 `DAW_TEST_GUIDE_KO.md`, 라이선스 `LICENSING.md`, CI `CI.md`, 연동 `INTEGRATION.md`.
 
 Third-party components and their licenses: `THIRD_PARTY_NOTICES.md`.
 

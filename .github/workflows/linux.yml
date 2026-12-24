@@ -33,6 +33,10 @@ on:
         description: "blocks.yml: extra p2multi keys"
         type: string
         default: ""
+      bridge:
+        description: Stage 4.5.5j JamRoom Bridge VST3 plugin, pluginval, two-process bridge and benches (bridge.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -108,3 +112,9 @@ jobs:
       candidates: ${{ inputs.blocks_candidates }}
       long: ${{ inputs.blocks_long }}
       extra: ${{ inputs.blocks_extra }}
+
+  bridge:
+    if: ${{ inputs.bridge }}
+    uses: ./.github/workflows/bridge.yml
+    with:
+      os_list: '["ubuntu-24.04"]'

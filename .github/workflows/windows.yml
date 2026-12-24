@@ -19,6 +19,10 @@ on:
         description: Stage 4.5.5i build with JUCE ASIO and the official SDK (GPLv3 option, runner temp only; asio.yml)
         type: boolean
         default: false
+      bridge:
+        description: Stage 4.5.5j JamRoom Bridge VST3 plugin, pluginval, two-process bridge and benches (bridge.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -75,3 +79,9 @@ jobs:
   asio:
     if: ${{ inputs.asio }}
     uses: ./.github/workflows/asio.yml
+
+  bridge:
+    if: ${{ inputs.bridge }}
+    uses: ./.github/workflows/bridge.yml
+    with:
+      os_list: '["windows-2022"]'

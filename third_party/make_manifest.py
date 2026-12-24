@@ -22,6 +22,13 @@ SETS = {
         "deps/juce/extras/Build", "deps/juce/modules/juce_core", "deps/juce/modules/juce_events",
         "deps/juce/modules/juce_audio_basics", "deps/juce/modules/juce_audio_devices",
     ],
+    # Stage 4.5.5j: the JamRoom Bridge VST3 plugin (JAE_BRIDGE_PLUGIN), with
+    # the VST3 SDK bundled in juce_audio_processors (GPLv3 option).
+    "juce_plugin.sha256": [
+        "deps/juce/modules/juce_audio_processors", "deps/juce/modules/juce_audio_plugin_client",
+        "deps/juce/modules/juce_gui_extra", "deps/juce/modules/juce_gui_basics",
+        "deps/juce/modules/juce_graphics", "deps/juce/modules/juce_data_structures",
+    ],
 }
 
 OFFICIAL = {

@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stage 4.5.5j: JamRoom Bridge VST3 plugin and the two-process PCM bridge.
+# Called from windows.yml and linux.yml (input bridge). No DAW, no audio
+# device, loopback only; this is not a DAW compatibility test.
+#
+# Builds the plugin (JAE_BRIDGE_PLUGIN=ON, VST3 SDK from JUCE 7.0.8 under its
+# GPLv3 option), the VST3 test host and p2bridge; runs bridge_test, pluginval
+# (Tracktion, GPLv3; downloaded into the runner's temporary folder for this job
+# only, its SHA-256 logged), test-host phases against a running body, and the
+# short p2bridge bridge/direct benches. Executables are never uploaded: text
+# logs only.
+name: Bridge (VST3 plugin and PCM bridge)
+
+on:
+  workflow_call:
+    inputs:
+      os_list:
+        type: string
+        default: '["ubuntu-24.04", "windows-2022"]'
+      bench_seconds:
+        type: string
+        default: "30"
+
+permissions:
+  contents: read
+
+jobs:
+  bridge:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os_list) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Linux packages for the JUCE plugin build and a virtual display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libasound2-dev libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev \
+            libfreetype-dev libfontconfig1-dev xvfb
+      - name: Configure (plugin on; pinned SonoBus, AOO and JUCE checksums)
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_WINDOWS_DEVICE=ON -DJAE_ASIO=OFF -DJAE_BRIDGE_PLUGIN=ON 2>&1 | tee configure.log
+          else
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJAE_BRIDGE_PLUGIN=ON 2>&1 | tee configure.log
+          fi
+          exit ${PIPESTATUS[0]}
+      - name: Build (plugin, test host, p2bridge, bridge_test, p2win on Windows)
+        run: |
+          t="--target jamroom_bridge_VST3 --target bridgehost --target p2bridge --target bridge_test"
+          [ "$RUNNER_OS" = Windows ] && t="$t --target p2win"
+          cmake --build build --config Release --parallel 2 $t 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          echo "warnings_in_bridge_sources=$(grep -cE '(PcmBridge|HostBackend|BridgePlugin|bridgehost|p2bridge|bridge_test)[^ ]*[:(][0-9]+.*warning' build.log)"
+          exit $rc
+      - name: Bridge tests (deterministic, then real time 64/128/256)
+        run: |
+          ctest --test-dir build -C Release -R '^bridge_' -LE realtime --output-on-failure --timeout 600 2>&1 | tee ctest.log
+          rc=${PIPESTATUS[0]}
+          ctest --test-dir build -C Release -R '^bridge_realtime' -V --timeout 120 2>&1 | tee realtime.log
+          exit $(( rc | ${PIPESTATUS[0]} ))
+      - name: pluginval (runner temp only, SHA-256 logged)
+        run: |
+          d="$RUNNER_TEMP/pluginval"; mkdir -p "$d"
+          if [ "$RUNNER_OS" = Windows ]; then z=pluginval_Windows.zip; else z=pluginval_Linux.zip; fi
+          curl -fsSL -o "$d/$z" "https://github.com/Tracktion/pluginval/releases/download/v1.0.4/$z"
+          echo "pluginval_zip=$z sha256=$( (sha256sum "$d/$z" 2>/dev/null || certutil -hashfile "$d/$z" SHA256) | head -2 | tail -1 | cut -c1-64)" | tee pluginval.log
+          unzip -q -o "$d/$z" -d "$d/out"
+          pv=$(find "$d/out" -type f \( -name pluginval -o -name pluginval.exe \) | head -1)
+          chmod +x "$pv"
+          echo "PLUGINVAL=$pv" >> "$GITHUB_ENV"
+      - name: Plugin binary and two processes (pluginval, test host against the body)
+        run: bash tools/bridge_ci.sh build "$PLUGINVAL" Release 2>&1 | tee -a pluginval.log; exit ${PIPESTATUS[0]}
+      - name: p2bridge bench (engine over the bridge vs the device directly; 48 kHz, 2 participants)
+        run: |
+          rc=0
+          exe=$(find build -type f \( -name p2bridge -o -name p2bridge.exe \) -not -path '*/CMakeFiles/*' | head -1)
+          for c in "256 2 10" "128 3 5" "64 4 5"; do
+            set -- $c
+            for m in bridge direct; do
+              echo "== $m block=$1 lead=$2 aoo_ms=$3" | tee -a bench.log
+              "$exe" --allow-loopback-and-recover ${{ inputs.bench_seconds }} mode=$m block=$1 lead=$2 aoo_ms=$3 2>&1 | tee -a bench.log | grep -E '^(e2e|body|bridge_cost|self|peer|verdict)'
+              r=${PIPESTATUS[0]}; echo "run=${m}_$1 rc=$r" | tee -a bench.log
+              [ $r -eq 0 ] || rc=1
+            done
+          done
+          # Every run is kept; a failed run is reported, not repeated.
+          exit $rc
+      - name: Standalone refuses while the plugin is active (Windows, p2win)
+        if: runner.os == 'Windows'
+        run: |
+          host=$(find build/bridgehost_artefacts -type f -name '*.exe' | head -1)
+          vst=$(find build -type d -name 'JamRoom Bridge.vst3' | head -1)
+          p2win=$(find build/p2win_artefacts/Release -name '*.exe' | head -1)
+          "$host" "$vst" nobody 8 > host.log 2>&1 &
+          sleep 3
+          out=$("$p2win" probe type=wasapi-shared 2>&1)
+          echo "$out" | head -5 | tee mode.log
+          wait
+          after=$("$p2win" probe type=wasapi-shared 2>&1)
+          echo "after the plugin is gone: $(echo "$after" | head -2)" | tee -a mode.log
+          echo "$after" | grep -q 'daw_bridge_active' && { echo "::error::p2win still refused after the plugin was released"; exit 1; }
+          echo "$out" | grep -q 'daw_bridge_active' || { echo "::error::p2win did not refuse while the plugin was active"; exit 1; }
+      - name: Keep text logs only (no plugin, no executable)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: bridge-logs-${{ matrix.os }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            configure.log
+            build.log
+            ctest.log
+            realtime.log
+            pluginval.log
+            body.log
+            bench.log
+            mode.log

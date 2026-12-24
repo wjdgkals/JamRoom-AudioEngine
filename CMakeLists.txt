@@ -10,6 +10,7 @@ option(JAE_BUILD_TOOLS "Build the real-time tools (p2dev; p2win on Windows)" ON)
 option(JAE_WINDOWS_DEVICE "Build the JUCE WASAPI adapter targets (Windows only)" ${WIN32})
 option(JAE_ASIO "JUCE ASIO in the Windows adapter (needs a local official ASIO SDK; not in CI)" OFF)
 set(JAE_ASIO_SDK "" CACHE PATH "Official Steinberg ASIO SDK root (local copy, never committed)")
+option(JAE_BRIDGE_PLUGIN "Stage 4.5.5j: build the JamRoom Bridge VST3 plugin (JUCE, VST3 SDK under GPLv3)" OFF)
 option(JAE_AOO_OFFICIAL "Stage 4.5.5h research: also build aoobench_official on official AOO v2.0-pre4 (fetched; engine unchanged)" OFF)
 set(JAE_SANITIZE "" CACHE STRING "GCC/Clang sanitizers, e.g. address,undefined or thread")
 
@@ -78,6 +79,14 @@ add_library(jae_device INTERFACE)
 target_include_directories(jae_device INTERFACE platform/windows platform/windows/device)
 target_link_libraries(jae_device INTERFACE jamroom_audio_core Threads::Threads)
 
+# Stage 4.5.5j: PCM bridge (plugin <-> body, shared memory) and HostBackend.
+add_library(jae_bridge INTERFACE)
+target_include_directories(jae_bridge INTERFACE platform)
+target_link_libraries(jae_bridge INTERFACE jae_device)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(jae_bridge INTERFACE rt)  # shm_open (older glibc)
+endif()
+
 add_library(jae_engine INTERFACE)
 target_include_directories(jae_engine INTERFACE src/engine platform/windows tools)
 target_link_libraries(jae_engine INTERFACE jae_device jae_aoo)
@@ -130,6 +139,23 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         add_test(NAME timeline_${s} COMMAND device_timeline ${s})
     endforeach()
 
+    # Stage 4.5.5j: PCM bridge and HostBackend (deterministic; crash uses fork on POSIX).
+    add_executable(bridge_test tests/bridge/bridge_test.cpp)
+    target_link_libraries(bridge_test PRIVATE jae_bridge)
+    target_compile_options(bridge_test PRIVATE ${jae_warnings})
+    set(jae_bridge_cases integrity_fixed integrity_variable stereo rates restart_epoch offline stop_resume body_restart
+        multi_instance overflow_underrun ceiling safety_stop session oversize_in_place bypass mode_switch)
+    if(NOT WIN32)
+        list(APPEND jae_bridge_cases crash)
+    endif()
+    foreach(s ${jae_bridge_cases})
+        add_test(NAME bridge_${s} COMMAND bridge_test ${s})
+    endforeach()
+    foreach(b 64 128 256)
+        add_test(NAME bridge_realtime_${b} COMMAND bridge_test realtime_${b} 5)
+        set_tests_properties(bridge_realtime_${b} PROPERTIES LABELS realtime)
+    endforeach()
+
     # P2 engine: deterministic virtual-time suite (real AOO over loopback UDP).
     add_executable(vdev tests/engine/vdev.cpp)
     target_link_libraries(vdev PRIVATE jae_engine)
@@ -170,6 +196,13 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
 endif()
 
 if(JAE_BUILD_TOOLS)
+    # Stage 4.5.5j: the engine through the PCM bridge (mock DAW) vs a direct device.
+    add_executable(p2bridge tools/p2bridge.cpp)
+    target_link_libraries(p2bridge PRIVATE jae_engine jae_bridge)
+    target_compile_options(p2bridge PRIVATE ${jae_warnings})
+    if(WIN32)
+        target_link_libraries(p2bridge PRIVATE winmm avrt)
+    endif()
     add_executable(p2dev tools/p2dev.cpp)
     target_link_libraries(p2dev PRIVATE jae_engine)
     target_compile_options(p2dev PRIVATE ${jae_warnings})
@@ -232,6 +265,37 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     endforeach()
 endif()
 
+# ------------------------------------------------ JamRoom Bridge VST3 plugin
+# Stage 4.5.5j CP4. The plugin is the DAW side of the PCM bridge only: no
+# network code, no audio device (docs/VST3_BRIDGE_IO.md). Built in CI on
+# Windows (and locally on Linux); not distributed (docs/LICENSING.md).
+function(jae_add_bridge_plugin)
+    jae_verify_manifest("${JAE_SONOBUS_DIR}" "${PROJECT_SOURCE_DIR}/third_party/manifests/juce_plugin.sha256")
+    juce_add_plugin(jamroom_bridge
+        PRODUCT_NAME "JamRoom Bridge"
+        COMPANY_NAME "JamRoom"
+        PLUGIN_MANUFACTURER_CODE Jmrm
+        PLUGIN_CODE Jrbr
+        FORMATS VST3
+        IS_SYNTH FALSE
+        NEEDS_MIDI_INPUT FALSE
+        NEEDS_MIDI_OUTPUT FALSE
+        EDITOR_WANTS_KEYBOARD_FOCUS FALSE
+        COPY_PLUGIN_AFTER_BUILD FALSE
+        VST3_CATEGORIES Fx Network)
+    target_sources(jamroom_bridge PRIVATE plugin/bridge/BridgePlugin.cpp)
+    target_compile_definitions(jamroom_bridge PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0
+        JUCE_DISPLAY_SPLASH_SCREEN=0)
+    target_link_libraries(jamroom_bridge PRIVATE jae_bridge juce::juce_audio_processors juce::juce_gui_basics
+        juce::juce_recommended_config_flags)
+    # A minimal VST3 test host for the plugin binary (no audio device; the
+    # body runs as its own process: p2bridge mode=body).
+    juce_add_console_app(bridgehost PRODUCT_NAME "JamRoom Bridge test host")
+    target_sources(bridgehost PRIVATE tools/bridgehost/bridgehost.cpp)
+    target_compile_definitions(bridgehost PRIVATE JUCE_PLUGINHOST_VST3=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_link_libraries(bridgehost PRIVATE jae_bridge juce::juce_audio_processors juce::juce_recommended_config_flags)
+endfunction()
+
 # ------------------------------------------------------- Windows device adapter
 if(JAE_WINDOWS_DEVICE)
     include(cmake/VerifyManifest.cmake)
@@ -247,6 +311,7 @@ if(JAE_WINDOWS_DEVICE)
         message(FATAL_ERROR "JAE_ASIO_SDK must be the official SDK root with common/ headers")
     endif()
     add_subdirectory("${JAE_JUCE_DIR}" juce EXCLUDE_FROM_ALL)
+    set(jae_juce_added ON)
     set(jae_juce_defs JUCE_WASAPI=1 JUCE_DIRECTSOUND=0 JUCE_ASIO=$<BOOL:${JAE_ASIO}> JUCE_ALSA=0 JUCE_JACK=0
         JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
 
@@ -265,7 +330,7 @@ if(JAE_WINDOWS_DEVICE)
         juce_add_console_app(p2win PRODUCT_NAME "JamRoom AudioEngine P2")
         target_sources(p2win PRIVATE tools/p2win/p2win.cpp)
         target_compile_definitions(p2win PRIVATE ${jae_juce_defs})
-        target_link_libraries(p2win PRIVATE jae_engine juce::juce_audio_devices winmm avrt)
+        target_link_libraries(p2win PRIVATE jae_engine jae_bridge juce::juce_audio_devices winmm avrt)
     endif()
     if(JAE_ASIO)
         foreach(t device_juce p2win)
@@ -274,4 +339,12 @@ if(JAE_WINDOWS_DEVICE)
             endif()
         endforeach()
     endif()
+endif()
+
+if(JAE_BRIDGE_PLUGIN)
+    if(NOT jae_juce_added)
+        jae_verify_manifest("${JAE_SONOBUS_DIR}" "${PROJECT_SOURCE_DIR}/third_party/manifests/juce.sha256")
+        add_subdirectory("${JAE_JUCE_DIR}" juce EXCLUDE_FROM_ALL)
+    endif()
+    jae_add_bridge_plugin()
 endif()

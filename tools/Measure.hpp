@@ -30,10 +30,11 @@ struct Summary {
     double minCorr{1};
     long lagMin{0}, lagMax{0};
     static constexpr double unavailable = std::numeric_limits<double>::quiet_NaN();
-    double p50{unavailable}, p99{unavailable}, maxMs{unavailable}, minMs{unavailable};
+    double p50{unavailable}, p95{unavailable}, p99{unavailable}, maxMs{unavailable}, minMs{unavailable};
     U missingCapture{};
     U latencyN{};
     U reacquired{};           // lag searched again after 8 unidentified blocks in a row
+    U searches{};             // full lag searches made after a miss run (4.5.5j: may be capped by the caller)
 };
 
 // Host ns at frame `f` of a log of (t, firstFrame, frames) records, the record
@@ -67,7 +68,7 @@ inline double corrAt(const float* out, U f0, std::size_t n, U seed, float amp, l
 // frame, b = frames). Lag search 0..maxLag frames (corr >= 0.8 on 2048), then
 // tracking +-2 frames per 256-frame block (AOO resampling moves it).
 inline Summary analyse(const tr::Pcm& outPcm, const tr::Log& handoff, const tr::Log& ring, U seed, float amp, U from, U to,
-                       double rate = 48000, long maxLag = 19200) {
+                       double rate = 48000, long maxLag = 19200, U maxSearches = ~U(0)) {
     Summary s{};
     const float* out = outPcm.data();
     if (to <= from) return s;
@@ -105,7 +106,8 @@ inline Summary analyse(const tr::Pcm& outPcm, const tr::Log& handoff, const tr::
         s.minCorr = std::min(s.minCorr, bc);
         if (bc < 0.8) {
             // A device schedule slip moves the frame lag at once: search again.
-            if (++miss >= 8 && f0 + 512 <= end) {
+            if (++miss >= 8 && f0 + 512 <= end && s.searches < maxSearches) {
+                ++s.searches;
                 const long again = search(f0 + 256);
                 if (again >= 0) {
                     if (s.lag0 < 0) s.lag0 = s.lagMin = s.lagMax = again;
@@ -129,6 +131,7 @@ inline Summary analyse(const tr::Pcm& outPcm, const tr::Log& handoff, const tr::
         std::sort(lat.begin(), lat.end());
         s.latencyN = lat.size();
         s.p50 = lat[lat.size() / 2];
+        s.p95 = lat[std::min(lat.size() - 1, lat.size() * 95 / 100)];
         s.p99 = lat[std::min(lat.size() - 1, lat.size() * 99 / 100)];
         s.maxMs = lat.back();
         s.minMs = lat.front();
@@ -138,10 +141,10 @@ inline Summary analyse(const tr::Pcm& outPcm, const tr::Log& handoff, const tr::
 
 inline void print(const char* what, const Summary& s, std::FILE* to = stdout) {
     std::fprintf(to, "%s lag0_frames=%ld blocks=%llu identified=%llu identified_pct=%.3f corr_min=%.3f lag_range=%ld..%ld "
-                "capture_missing=%llu latency_n=%llu latency_status=%s latency_ms_p50=%.3f p99=%.3f min=%.3f max=%.3f reacquired=%llu\n",
+                "capture_missing=%llu latency_n=%llu latency_status=%s latency_ms_p50=%.3f p95=%.3f p99=%.3f min=%.3f max=%.3f reacquired=%llu\n",
                 what, s.lag0, (unsigned long long)s.blocks, (unsigned long long)s.identified,
                 s.blocks ? 100.0 * double(s.identified) / double(s.blocks) : 0.0, s.minCorr, s.lagMin, s.lagMax,
-                (unsigned long long)s.missingCapture, (unsigned long long)s.latencyN, s.latencyN ? "ok" : "NA", s.p50, s.p99, s.minMs, s.maxMs, (unsigned long long)s.reacquired);
+                (unsigned long long)s.missingCapture, (unsigned long long)s.latencyN, s.latencyN ? "ok" : "NA", s.p50, s.p95, s.p99, s.minMs, s.maxMs, (unsigned long long)s.reacquired);
 }
 
 }  // namespace jamroom::audio::p2::measure

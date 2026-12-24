@@ -47,5 +47,12 @@ built from this repository must include this file and those texts.
 ## Not included
 
 - **Steinberg ASIO SDK.** Not downloaded, not compiled and not used in CI. An optional local ASIO build needs the user's own copy of the official SDK (Steinberg proprietary license or GPLv3). See `docs/LICENSING.md` before distributing any ASIO build.
-- **Opus, SonoBus application code, VST3 SDK, md5** (present in the SonoBus tree, not compiled).
+- **Opus, SonoBus application code, md5** (present in the SonoBus tree, not compiled). The VST3 SDK is compiled only into the optional plugin (below); the ASIO SDK note above is separate.
 - **Windows system libraries** (`ws2_32`, `winmm`, `avrt`): operating-system components, not redistributed.
+
+## JUCE 7.0.8 GPL modules and the Steinberg VST3 SDK — VST3 plugin only (`JAE_BRIDGE_PLUGIN=ON`, default OFF)
+
+- Source: SonoBus `deps/juce` (JUCE 7.0.8). Modules: juce_audio_processors, juce_audio_plugin_client, juce_gui_basics, juce_gui_extra, juce_graphics, juce_data_structures, used under their GPLv3 option (JUCE 7: commercial EULA or GPLv3; `third_party/licenses/JUCE-LICENSE.md`).
+- Steinberg VST3 SDK as bundled in JUCE 7.0.8 (`juce_audio_processors/format_types/VST3_SDK`), used under its GPLv3 option (dual license: Steinberg VST3 License or GPLv3; text in that folder's `LICENSE.txt`). Some SDK files carry their own BSD-style notice. VST is a trademark of Steinberg Media Technologies GmbH.
+- juce_graphics compiles the bundled IJG libjpeg and libpng (their own licenses, in those folders).
+- Not distributed by this repository; the plugin is built locally or in CI only.

@@ -36,6 +36,10 @@
 // callbacks) and a one-way estimate: the engine path A->B plus the driver's
 // input and output latency (the peer assumed on the same driver and buffer;
 // network delay not included).
+// 4.5.5j: ASIO Direct and VST3 Bridge are never active together. While a
+// JamRoom Bridge plugin is active in a DAW (its heartbeat in the bridge's
+// shared memory), the DAW owns the audio device: probe, run, `t` and `b`
+// refuse to open a device (error=daw_bridge_active).
 #ifndef _WIN32
 #error "Windows only (Linux uses tools/p2dev.cpp)"
 #endif
@@ -44,6 +48,7 @@
 #include "device/SimDevice.hpp"
 #include "device/JuceWasapi.hpp"
 #include "WinTimer.hpp"
+#include "bridge/PcmBridge.hpp"
 
 #include <timeapi.h>
 #include <avrt.h>
@@ -134,6 +139,10 @@ int probe(int argc, char** argv) {
     }
     auto type = makeType(kv["type"]);
     if (!type) { std::printf("P2WIN probe error=type %s not available in this build\n", kv["type"].c_str()); return 1; }
+    if (jamroom::bridge::bridgePluginActive()) {
+        std::printf("P2WIN probe error=daw_bridge_active (a JamRoom Bridge plugin is active in a DAW; the DAW owns the audio device)\n");
+        return 1;
+    }
     wl::JuceBackend dev(std::move(type));
     const wl::DeviceRequest req{kv["device"], unsigned(std::atoi(kv["rate"].c_str())), std::atoi(kv["buffer"].c_str()),
                                 std::atoi(kv["first_out"].c_str()), std::atoi(kv["inputs"].c_str()), std::atoi(kv["first_in"].c_str()),
@@ -235,6 +244,10 @@ int main(int argc, char** argv) {
     const wl::DeviceRequest rb{"virtual", 48000, 0, 0, 1, 0, ""};
     log.line("P2WIN config type=%s rate=%u buffer=%d inputs=%d input=%s level_db=%.1f lead=%u block=%u aoo_ms=%d seconds=%.0f\n",
              kv["type"].c_str(), ra.rate, ra.buffer, inputs, in.c_str(), levelDb, cfg.lead, cfg.block, cfg.aooBufferMs, seconds);
+    if (jamroom::bridge::bridgePluginActive()) {
+        log.line("P2WIN error=daw_bridge_active (a JamRoom Bridge plugin is active in a DAW; the DAW owns the audio device)\n");
+        return 1;
+    }
     auto e = A.open(ra);
     if (e != wl::OpenError::none) {
         log.line("P2WIN error=device open %s format_check=%d\n", eng::openErrorName(e), int(A.session().formatCheck()));
@@ -301,12 +314,14 @@ int main(int argc, char** argv) {
             break;
         case 's': log.line("P2WIN t=%.3f emergency_stop ack=%d\n", t, int(A.emergencyStop())); break;
         case 't':
+            if (jamroom::bridge::bridgePluginActive()) { log.line("P2WIN t=%.3f restart refused: daw_bridge_active\n", t); break; }
             e = A.restart();
             log.line("P2WIN t=%.3f restart %s generation=%llu (output locked: type r)\n", t, eng::openErrorName(e),
                      (unsigned long long)A.generation());
             break;
         case 'b':
             if (buffers.empty()) { log.line("P2WIN t=%.3f no buffers= list\n", t); break; }
+            if (jamroom::bridge::bridgePluginActive()) { log.line("P2WIN t=%.3f buffer_change refused: daw_bridge_active\n", t); break; }
             bufAt = (bufAt + 1) % buffers.size();
             ra.buffer = buffers[bufAt];
             A.close();
