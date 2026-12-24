@@ -50,6 +50,11 @@
 # another block is queued behind it, which is cross-faded with the removed one,
 # so the signal has no step.
 #
+# APR-004, sink.cpp: when process() plays nothing, jamroom_aoo_shortage() on its
+# thread says why (report only, no effect on the audio): 0 no data was left, 1 a
+# playable block was still queued (the false underrun above), 2 blocks were
+# queued behind a missing one that may still be resent (packet loss).
+#
 # The fetched tree stays as verified by its manifest; the patched copy of
 # source.cpp is written to the build tree and compiled instead. The
 # configure fails if the original text is not found exactly once.
@@ -132,9 +137,20 @@ function(jae_aoo_patched_sink aoo_dir out_var)
         message(FATAL_ERROR "AOO patch: expected text (process start) not found exactly once in ${src}")
     endif()
     string(REPLACE "${old4}" "${new4}" text "${text}")
+    set(old5 "        // buffer ran out -> push \"stop\" event\n")
+    set(new5 "${old5}        jamroomShortage = audioqueue_.read_available() ? 1 : blockqueue_.empty() ? 0
+            : (blockqueue_.front().sequence == next_ && blockqueue_.front().complete()) ? 1 : 2; // JamRoom APR-004: report only
+")
+    string(FIND "${text}" "${old5}" first)
+    string(FIND "${text}" "${old5}" last REVERSE)
+    if(first EQUAL -1 OR NOT first EQUAL last)
+        message(FATAL_ERROR "AOO patch: expected text (underrun) not found exactly once in ${src}")
+    endif()
+    string(REPLACE "${old5}" "${new5}" text "${text}")
     # The switches: before the function that uses them, outside any namespace.
     string(PREPEND text "static thread_local bool jamroomDiscard = false; // JamRoom BL-012\nbool jamroom_aoo_discard(bool on) noexcept { const bool was = jamroomDiscard; jamroomDiscard = on; return was; }\n")
     string(PREPEND text "static thread_local bool jamroomRatioRefill = false, jamroomRefilled = false; // JamRoom APR-002\nbool jamroom_aoo_ratio_refill(bool on) noexcept { const bool did = jamroomRefilled; jamroomRefilled = false; jamroomRatioRefill = on; return did; }\n")
+    string(PREPEND text "static thread_local int jamroomShortage = 0; // JamRoom APR-004\nint jamroom_aoo_shortage() noexcept { return jamroomShortage; }\n")
     set(dir "${CMAKE_BINARY_DIR}/aoo_patched")
     file(MAKE_DIRECTORY "${dir}")
     file(WRITE "${dir}/sink.cpp.new" "${text}")

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The engine defaults against the ones before, on one runner, alternating, a
 # fixed number of runs. key=legacy: APR-003 (D-032), all options, 4 participants
-# at 256. key=refill: APR-004 (D-037), steadyRefill alone, 2 to 4 at 128 frames. Loopback, virtual
+# at 256 (0 new, 1 old). key=refill (0 old, 1 new): APR-004 (D-037), steadyRefill alone, 2 to 4 at 128 frames. Loopback, virtual
 # devices. Every run is recorded; none is repeated. The job fails only when a
 # run gives no result: the comparison is read from the table.
 name: Defaults comparison (real time)
@@ -53,7 +53,9 @@ jobs:
         run: |
           mkdir -p logs; bad=0
           exe=build/p2multi; [ -x "$exe" ] || exe=build/Release/p2multi.exe
-          sum() { grep -oE "$1=[0-9]+" "$2" | cut -d= -f2 | awk '{s+=$1} END {print s+0}'; }
+          # churn runs print the same end counters twice: pairwin_before is left out.
+          # Whole-run totals, before Recover too: not a count of audible gaps.
+          sum() { grep -v '^pairwin_before' "$2" | grep -oE "$1=[0-9]+" | cut -d= -f2 | awk '{s+=$1} END {print s+0}'; }
           run() {  # scenario, key value, index, participants, options...
             local out="logs/$1_$2_$3.txt" rc=0 s="$1" l="$2" r="$3" n="$4"; shift 4
             "$exe" --allow-loopback-and-recover "$n" 24 "$KEY=$l" "$@" > "$out" 2>&1 || rc=$?

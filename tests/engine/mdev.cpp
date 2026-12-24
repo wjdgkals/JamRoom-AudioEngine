@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <string>
 
 using namespace jamroom::audio;
@@ -2627,7 +2628,7 @@ int main(int argc, char** argv) {
     // an outage with its resync. Listener 0 hears the faults; the sum over
     // every direction of every participant.
     struct Mix { U gaps{}, falseGaps{}, refills{}, ends{}, failed{}, faulted{}; long lag{}, lagEnd{}; bool steady{true}; };
-    const auto mixRun = [](unsigned n, unsigned block, unsigned lead, int aoo, U phase, double ppm, double lateMs, bool outage, int refill) {
+    const auto mixRun = [](unsigned n, unsigned block, unsigned lead, int aoo, U phase, double ppm, double lateMs, bool outage, int refill, U seed = 0, double loss = 0) {
         Mix r;
         auto s = build(n);
         s->block = block;
@@ -2640,7 +2641,12 @@ int main(int argc, char** argv) {
         const unsigned slot = n - 2;  // listener 0 hears participant n - 1 there
         auto f = std::make_unique<FaultPlan>();
         if (outage) f->rules.push_back({slot, 11.0, 11.1, 1, 0});
-        if (lateMs > 0) for (double t = 12.5; t < 22; t += 1.3) f->rules.push_back({slot, t, t + lateMs / 1000, 2, 0});
+        if (loss > 0) f->rules.push_back({slot, 9.0, 20.0, 1, loss});
+        if (seed) {  // irregular: up to lateMs late, 0.1 to 1 s apart
+            std::minstd_rand rnd{unsigned(seed)};
+            const auto u = [&] { return double(rnd() - 1) / double(std::minstd_rand::max()); };
+            for (double t = 9; t < 22; t += 0.1 + 0.9 * u()) f->rules.push_back({slot, t, t + lateMs * u() / 1000, 2, 0});
+        } else if (lateMs > 0) for (double t = 12.5; t < 22; t += 1.3) f->rules.push_back({slot, t, t + lateMs / 1000, 2, 0});
         s->p[0].fault = std::move(f);
         make(*s, n - 1);
         for (std::size_t i = 0; i < n; ++i) s->p[i].dev->ppm = i % 2 ? ppm : -ppm * double(i) / 2;
@@ -2688,14 +2694,23 @@ int main(int argc, char** argv) {
                         falseOff += off.falseGaps; falseOn += on.falseGaps; gapsOff += off.gaps; gapsOn += on.gaps; refills += on.refills;
                         expect(on.falseGaps == 0, m + "on: no interruption with a block still queued");
                         expect(on.gaps <= off.gaps && on.ends <= off.ends, m + "on: no more interruptions than off");
-                        expect(!outage || on.gaps >= 1, m + "on: the outage itself is still an interruption");
+                        if (outage) expect(on.gaps >= 1, m + "on: the outage itself is still an interruption");
                         expect(on.steady, m + "on: every block of every direction is heard afterwards");
                         expect(std::labs(on.lagEnd - off.lagEnd) <= long(block) + 2 || on.lagEnd < off.lagEnd, m + "on: at most one block later than off");
                     }
         std::printf("INFO refill-mix total: gaps %llu -> %llu, false %llu -> %llu, refills %llu\n", (unsigned long long)gapsOff, (unsigned long long)gapsOn,
                     (unsigned long long)falseOff, (unsigned long long)falseOn, (unsigned long long)refills);
-        // Two participants meet it at the start (refill-start), three and four here.
-        expect(n == 2 ? gapsOn == 0 : falseOff > 0 && refills > 0, "refill-mix: the runs meet the defect (two participants: no interruption at all)");
+        // A pair without an outage does not meet it above: irregular late data does.
+        if (n == 2)
+            for (U seed = 1; seed <= 8; ++seed) {
+                const auto off = mixRun(2, 128, 3, 5, 667, 1, 16, false, 0, seed), on = mixRun(2, 128, 3, 5, 667, 1, 16, false, -1, seed);
+                const std::string m = "refill-mix 2 peers 128 irregular " + std::to_string(seed) + ": ";
+                std::printf("INFO %sgaps %llu -> %llu, false %llu -> %llu, output ends %llu -> %llu, refills %llu\n", m.c_str(), (unsigned long long)off.gaps, (unsigned long long)on.gaps,
+                            (unsigned long long)off.falseGaps, (unsigned long long)on.falseGaps, (unsigned long long)off.ends, (unsigned long long)on.ends, (unsigned long long)on.refills);
+                falseOff += off.falseGaps; refills += on.refills;
+                expect(on.falseGaps == 0 && on.gaps <= off.gaps && on.ends <= off.ends, m + "on: no false interruption, no more of them than off");
+            }
+        expect(falseOff > 0 && refills > 0, "refill-mix: the runs meet the defect");
     };
     // Measurement, not in CTest (docs/START_TRIM.md 6.5): the delay and the
     // longest single late arrival a steady stream absorbs, off and on, for
@@ -2745,6 +2760,17 @@ int main(int argc, char** argv) {
                 std::printf("INFO refill-short %u refill=%d: faulted stream gaps %llu, false %llu, output ends %llu\n", block, refill ? 1 : 0,
                             (unsigned long long)r.faulted, (unsigned long long)r.falseGaps, (unsigned long long)r.ends);
                 expect(r.faulted >= 1 && r.ends >= 1 && (refill == 0 || r.falseGaps == 0), "refill-short: a lack of data is reported as one and ends the output (S7)");
+            }
+    };
+    // Packet loss with resend on (128 frames, 10 ms): AOO waits for the lost
+    // block with others queued behind it. That is loss, never a false underrun.
+    tests["refill-loss"] = [mixRun] {
+        for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{128, 3, 10}, {64, 4, 5}})
+            for (const int refill : {0, -1}) {
+                const auto r = mixRun(3, block, lead, aoo, 667, 10, 0, false, refill, 0, 0.03);
+                std::printf("INFO refill-loss %u refill=%d: gaps %llu, false %llu, refills %llu\n", block, refill ? 1 : 0, (unsigned long long)r.faulted,
+                            (unsigned long long)r.falseGaps, (unsigned long long)r.refills);
+                expect(r.faulted > 0 && (refill == 0 || r.falseGaps == 0) && r.steady, "refill-loss: a lost block interrupts and is not called a false underrun");
             }
     };
     // An output that is already open is never touched, whatever is queued.

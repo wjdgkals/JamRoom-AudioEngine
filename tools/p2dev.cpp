@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
         else if (k == "wake") cfg.wake = v == "hybrid" ? Wake::hybrid : Wake::sleep;
         else if (k == "nominal_tags") cfg.nominalTags = v == "1";
         else if (k == "refill") cfg.steadyRefill = v == "1";  // BL-027 (default 1, APR-004)
-        else if (k == "legacy") {}  // 1: the defaults before APR-003 (applied above)
+        else if (k == "legacy") {}  // 1: the defaults before APR-003 and APR-004 (applied above)
         else if (k == "amp") amp = float(std::atof(v.c_str()));
         else { std::fprintf(stderr, "unknown key %s\n", k.c_str()); return 2; }
     }

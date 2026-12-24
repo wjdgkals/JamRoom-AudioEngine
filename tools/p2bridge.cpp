@@ -474,7 +474,7 @@ int main(int argc, char** argv) {
         else if (k == "hold_ms") cfg.recovery.supplyHoldMs = unsigned(std::atoi(v.c_str()));  // APR-002 research, 0: off
         else if (k == "refill") cfg.steadyRefill = v == "1";  // BL-027 (default 1, APR-004): no false underrun while playing
         else if (k == "trim") cfg.trimStart = v == "1";  // BL-012 B3 research: drop a start surplus block while the output is locked
-        else if (k == "legacy") {}  // 1: the defaults before APR-003 (applied above)
+        else if (k == "legacy") {}  // 1: the defaults before APR-003 and APR-004 (applied above)
         else if (k == "slack_peer") cfg.slackPerPeer = v == "1";  // BL-012 B2 research: only the late participant waits
         else if (k == "slack") cfg.leadSlack = v == "1";  // BL-001 research: wait for late data inside the lead
         else if (k == "txlate") cfg.txLateBlocks = unsigned(std::atoi(v.c_str()));  // BL-019 research: periods past the deadline that keep their PCM
@@ -694,8 +694,8 @@ int main(int argc, char** argv) {
         std::printf("growth a->b first_p50=%.3f last_p50=%.3f delta_ms=%.3f lag=%ld..%ld b->a first_p50=%.3f last_p50=%.3f delta_ms=%.3f lag=%ld..%ld\n",
                     ab1.p50, ab3.p50, ab3.p50 - ab1.p50, ab.lagMin, ab.lagMax, ba1.p50, ba3.p50, ba3.p50 - ba1.p50, ba.lagMin, ba.lagMax);
     }
-    silence::print("a", A.ends, outA, from, to, *A.streamLog, A.tr, &B.tr, t0, cfg.block);
-    silence::print("b", B.ends, B.tr.output, from, to, *B.streamLog, B.tr, &A.tr, t0, cfg.block);
+    silence::print("a", A.ends, outA, from, to, *A.streamLog, A.tr, &B.tr, t0);
+    silence::print("b", B.ends, B.tr.output, from, to, *B.streamLog, B.tr, &A.tr, t0);
     if (bridge) {
         // The same two directions at the body's device (HostBackend callbacks):
         // the engine's own result; the difference to the lines above is the bridge.

@@ -63,6 +63,9 @@ bool jamroom_aoo_ratio_refill(bool on) noexcept;
 // BL-012 B3: ask the next aoo_sink_process() on this thread to drop one queued
 // block; returns whether an earlier request was still open.
 bool jamroom_aoo_discard(bool on) noexcept;
+// APR-004: why the last failed aoo_sink_process() on this thread played nothing
+// (Shortage below). Report only.
+int jamroom_aoo_shortage() noexcept;
 
 namespace jamroom::audio::p2 {
 
@@ -676,7 +679,7 @@ struct PeerStats {
     std::atomic<U> occRef{}, corrTicks{}, guardActs{}, excessDrops{};
     std::atomic<U> startTrims{};  // BL-012 B3: blocks removed while the output was locked
     std::atomic<U> refills{};     // BL-027: ticks saved from a false underrun by taking the next block
-    std::atomic<U> falseGaps{};   // interruptions (of `gaps`) with more than a block still queued: not a lack of data
+    std::atomic<U> falseGaps{};   // interruptions (of `gaps`) with a playable block still queued (Shortage::falseUnderrun)
     void reset() {
         for (auto* a : {&callbacks, &notReady, &framesPresent, &framesMissing, &framesPlayed, &framesHeld, &framesConcealed, &ramps,
                         &ticks, &playing, &late, &busy, &overflow, &aheadSum, &aheadMax, &aheadN, &arrivals, &aooRejected,
@@ -718,6 +721,14 @@ struct RxFault {
     bool (*release)(void* data, unsigned slot, U nowUs){};
 };
 
+// Why a tick had nothing to play: no data left, a playable block still queued
+// (AOO's false underrun, BL-027), or blocks queued behind a lost one that may
+// still be resent (packet loss with resend on).
+enum class Shortage : int { data = 0, falseUnderrun = 1, missingBlock = 2 };
+inline const char* shortageName(Shortage s) noexcept {
+    return s == Shortage::data ? "data_short" : s == Shortage::falseUnderrun ? "false_underrun" : "missing_block";
+}
+
 // BL-001 diagnostics (research, off unless set): one participant's stream
 // state changes and unplayable ticks in time order, with what the RX worker
 // saw. Pre-allocated by the owner; one writer (the RX worker), no locks.
@@ -730,7 +741,7 @@ struct StreamEvent {
     U sinceArrivalUs{};         // since the newest datagram (~0: none yet)
     U wakeLateUs{};             // this tick ran this long after it was due
     float fill{};               // AOO queue fill ratio after the tick (-1: unknown)
-    long queued{-1};            // the same in samples (-1: unknown)
+    Shortage why{};             // !playable: what AOO lacked
     double corrPpm{};           // occupancy correction now
     U resets{};                 // the slot's AOO queue resets so far
 };
@@ -1317,6 +1328,7 @@ private:
         sl.trimDue = false;
         if (trim) jamroom_aoo_discard(true);
         const bool playable = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
+        const auto why = playable ? Shortage::data : Shortage(jamroom_aoo_shortage());
         sl.stats.refills.fetch_add(jamroom_aoo_ratio_refill(false), std::memory_order_relaxed);
         if (trim && !jamroom_aoo_discard(false)) {
             sl.stats.startTrims.fetch_add(1, std::memory_order_relaxed);
@@ -1336,13 +1348,11 @@ private:
         // 4.5.5e: the stream state decides whether this block plays.
         const StreamState before = sl.st;
         const unsigned arrivedNow = unsigned(sl.arrived);
-        // A failed read consumes nothing, so this is what the tick had to play.
-        const long queued = fill < 0.f ? -1 : std::lround(double(fill) * double(aooCapacity_));
-        if (before == StreamState::playing && !playable && queued > long(cfg_.block)) sl.stats.falseGaps.fetch_add(1, std::memory_order_relaxed);
+        if (before == StreamState::playing && !playable && why == Shortage::falseUnderrun) sl.stats.falseGaps.fetch_add(1, std::memory_order_relaxed);
         const bool playing = advance(sl, playable, fill);
         if (streamLog_ && (before != sl.st || (!playable && sl.st != StreamState::absent)))
             streamLog_->add({now, sl.k, i, before, sl.st, playable, arrivedNow,
-                             sl.lastArrivalUs ? now - std::min(now, sl.lastArrivalUs) : ~U(0), wakeLate, fill, queued, sl.u,
+                             sl.lastArrivalUs ? now - std::min(now, sl.lastArrivalUs) : ~U(0), wakeLate, fill, why, sl.u,
                              sl.stats.resets.load(std::memory_order_relaxed)});
         occupancy(sl, playing && playable, fill);
         if (cfg_.trimStart) watchSurplus(sl, playing && playable, fill);

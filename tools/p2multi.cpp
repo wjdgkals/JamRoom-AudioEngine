@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
         else if (k == "hold_ms") cfg.recovery.supplyHoldMs = unsigned(std::atoi(v.c_str()));  // APR-002 research, 0: off
         else if (k == "refill") cfg.steadyRefill = v == "1";  // BL-027 (default 1, APR-004): no false underrun while playing
         else if (k == "trim") cfg.trimStart = v == "1";  // BL-012 B3 research: drop a start surplus block while the output is locked
-        else if (k == "legacy") {}  // 1: the defaults before APR-003 (applied above)
+        else if (k == "legacy") {}  // 1: the defaults before APR-003 and APR-004 (applied above)
         else if (k == "slack_peer") cfg.slackPerPeer = v == "1";  // BL-012 B2 research: only the late participant waits
         else if (k == "slack") cfg.leadSlack = v == "1";  // BL-001 research: wait for late data inside the lead
         else if (k == "txlate") cfg.txLateBlocks = unsigned(std::atoi(v.c_str()));  // BL-019 research: periods past the deadline that keep their PCM
@@ -769,7 +769,7 @@ int main(int argc, char** argv) {
                     (ull)st.txLateSent.load(), (ull)st.txLateMaxUs.load());
         // BL-001 / BL-003 (two participants: the one sender's stalls are shown too)
         silence::print(s.name.c_str(), s.ends, s.tr.output, U(9.5 * 48000), endF, *s.streamLog, s.tr,
-                       engines == 2 ? &S[std::size_t(1 - i)].tr : nullptr, t0, cfg.block);
+                       engines == 2 ? &S[std::size_t(1 - i)].tr : nullptr, t0);
         // 4.5.5f CP8: the virtual device's own wake (entry after its due time)
         // apart from the engine's time in render.
         const U cb = s.dev->callbacks.load();

@@ -190,7 +190,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               early-recover  # BL-026
               trim-start trim-open trim-race trim-late  # BL-012 B3
               trim-resync-256 trim-resync-128 trim-resync-64 trim-resync-phase trim-resync-repeat trim-resync-burst  # BL-012 B3b
-              refill-start refill-outage refill-late refill-mix-2 refill-mix-3 refill-mix-4 refill-short  # BL-027
+              refill-start refill-outage refill-late refill-mix-2 refill-mix-3 refill-mix-4 refill-short refill-loss  # BL-027
               slot-wait slot-two slot-same slot-limit  # BL-012 B2
               txlate-stall txlate-limit txlate-variable  # BL-019
               hold-return hold-old hold-timeout hold-repeat hold-stop hold-fault hold-leave hold-stale)  # APR-002

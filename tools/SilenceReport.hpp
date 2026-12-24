@@ -70,7 +70,7 @@ inline double maxInterval(const tr::Log& log, U t0, U t1) {
 }
 
 inline void print(const char* name, const Ends& x, const tr::Pcm& out, U from, U to, const StreamLog& log,
-                  const tr::Trace& self, const tr::Trace* sender, U startUs, unsigned block) {
+                  const tr::Trace& self, const tr::Trace* sender, U startUs) {
     const auto ms = [&](U us) { return us >= startUs ? double(us - startUs) / 1e3 : 0.0; };
     const auto r = zeroRuns(out, from, to, 32);
     std::printf("silence peer=%s runs=%llu longest_ms=%.1f total_ms=%.1f first_s=%.3f to_end=%d end_reason=%s end_ms=%.1f ends no_ready=%llu "
@@ -78,9 +78,9 @@ inline void print(const char* name, const Ends& x, const tr::Pcm& out, U from, U
                 name, (ull)r.n, double(r.longest) / 48.0, double(r.total) / 48.0, r.n ? double(r.first) / 48000.0 : -1.0, int(r.toEnd),
                 outputEndName(x.last), x.last == OutputEnd::none ? -1.0 : ms(x.us), (ull)x.noReady, (ull)x.deadline, (ull)x.stopped,
                 (ull)x.fault, (ull)x.other, log.n.load(), (ull)log.lost.load(), (ull)x.slackTicks, (ull)x.slackExpired, double(x.slackMaxUs) / 1e3, (ull)x.holds, double(x.heldFrames) / 48.0);
-    // Each entry into `gap` with the thread stalls just before it: which side
-    // had less than a block to play (data_short) or more (false_underrun, BL-027), and
-    // stopped (sender device, sender TX worker, this RX worker, this device).
+    // Each entry into `gap`: what AOO lacked (kind), and the thread stalls just
+    // before it: which side stopped (sender device, sender TX worker, this RX
+    // worker, this device).
     const std::size_t n = log.n.load();
     std::size_t shown = 0;
     for (std::size_t i = 0; i < n && shown < 8; ++i) {
@@ -91,10 +91,10 @@ inline void print(const char* name, const Ends& x, const tr::Pcm& out, U from, U
         while (j < n && !(log.v[j].slot == g.slot && log.v[j].to == StreamState::playing)) ++j;
         const U t1 = g.us * 1000 + 1000000, t0 = t1 > 41000000 ? t1 - 41000000 : 0;
         std::printf("silence_gap peer=%s slot=%u t_ms=%.1f tick=%llu since_arrival_ms=%.2f rx_wake_late_ms=%.2f fill=%.2f corr_ppm=%.1f "
-                    "queued=%ld kind=%s stall_ms self_dev=%.2f self_rx=%.2f sender_dev=%.2f sender_tx=%.2f stream_back_ms=%.1f output_ended_ms=%.1f\n",
+                    "kind=%s stall_ms self_dev=%.2f self_rx=%.2f sender_dev=%.2f sender_tx=%.2f stream_back_ms=%.1f output_ended_ms=%.1f\n",
                     name, g.slot, ms(g.us), (ull)g.tick, g.sinceArrivalUs == ~U(0) ? -1.0 : double(g.sinceArrivalUs) / 1e3,
-                    double(g.wakeLateUs) / 1e3, double(g.fill), g.corrPpm, g.queued,
-                    g.queued < 0 ? "unknown" : g.queued > long(block) ? "false_underrun" : "data_short", maxInterval(self.log[tr::capture], t0, t1),
+                    double(g.wakeLateUs) / 1e3, double(g.fill), g.corrPpm,
+                    shortageName(g.why), maxInterval(self.log[tr::capture], t0, t1),
                     maxInterval(self.log[tr::decoded], t0, t1), sender ? maxInterval(sender->log[tr::capture], t0, t1) : -1.0,
                     sender ? maxInterval(sender->log[tr::pull], t0, t1) : -1.0, j < n ? double(log.v[j].us - g.us) / 1e3 : -1.0,
                     x.last != OutputEnd::none && x.us + 1000 >= g.us ? (double(x.us) - double(g.us)) / 1e3 : -1.0);
