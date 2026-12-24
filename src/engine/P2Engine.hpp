@@ -486,7 +486,15 @@ struct P2Config {
     struct Occupancy {
         // 0 off; 1 guard (default); 2 proportional control on the tick-read
         // queue (research only: rejected, it follows the arrival phase).
+        // 3: guard with a measured dose (research, BL-001). AOO follows a tag
+        // rate change over ~20 s and the correction itself takes 12.5 s to
+        // slew back, so mode 1, which stops at the reference, goes on
+        // draining ~300 frames past it: harmless with 512 frames queued (256),
+        // the whole queue at 128. What AOO finally drains is the integral of
+        // the correction, so mode 3 applies exactly the excess found at the
+        // start, slewing back included, and then waits `doseWaitSec`.
         int mode{1};
+        double doseWaitSec{60};
         double maxPpm{250};        // bound of the correction (0.43 cent; drains 15 ms/min)
         double marginBlocks{0.0};  // beyond the one-block band
         // Shortage: mean queue under this many blocks is refilled (to +0.5).
@@ -1120,6 +1128,8 @@ private:
         TagAxis axis{};
         double occF{}, occRef{-1}, u{};
         U occN{};
+        double occDose{};  // mode 3: correction still to apply (ppm x s)
+        U occWait{};       // mode 3: ticks before the guard may act again
         int occDir{};  // guard: +1 draining a backlog, -1 refilling, 0 idle
         bool settledBefore{};  // 4.5.5f: the guard reference had settled before the current outage
         U burst{};       // 4.5.5f: most datagrams in one RX tick since the outage began
@@ -1220,6 +1230,7 @@ private:
             sl.occRef = -1;
             sl.occN = 0;
             sl.occDir = 0;
+            sl.occWait = 0;
             sl.u = 0;
             sl.settledBefore = false;
             publish(sl, PeerState(c & 3) == PeerState::removing ? StreamState::retired : StreamState::absent);
@@ -1485,6 +1496,7 @@ private:
             sl.occN = 0;
             sl.occRef = -1;
             sl.occDir = 0;
+            sl.occWait = 0;
             return;
         }
         const double tps = (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
@@ -1501,6 +1513,21 @@ private:
             want = O.fixedPpm;
         } else if (O.mode == 2) {
             want = std::clamp(O.gainPpm * (sl.occF - sl.occRef) / B, -O.maxPpm, O.maxPpm);
+        } else if (O.mode == 3) {
+            const double sum = sl.u / tps;  // ppm x s of the last tick
+            if (sl.occDir) sl.occDose -= sum;
+            if (sl.occWait) --sl.occWait;
+            if (sl.occDir == 0 && !sl.occWait && sl.occF > sl.occRef + (1 + O.marginBlocks) * B) {
+                sl.occDir = 1;
+                // Correction still slewing back from before is part of the dose.
+                sl.occDose = (sl.occF - sl.occRef) / ((rate_ > 0 ? rate_ : 48000.0) * 1e-6);
+                sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (sl.occDir && sl.occDose <= sl.u * std::fabs(sl.u) / (2 * O.slewPpmPerSec)) {
+                sl.occDir = 0;
+                sl.occWait = U(O.doseWaitSec * tps);
+            }
+            want = sl.occDir * O.maxPpm;
         } else {
             // Excess: beyond the reference by more than the sawtooth band.
             // Shortage (off by default): the mean queue under lowBlocks.

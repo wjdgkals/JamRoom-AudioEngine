@@ -287,6 +287,8 @@ struct Sim {
     unsigned lead{2};
     int aooMs{10};
     unsigned block{256};                       // BL-001: network block
+    int occ{-1};                               // BL-001: P2Config::Occupancy::mode (-1: default)
+    U openGapUs{667};                          // BL-001: device start phases
     bool slack{false};                         // BL-001: P2Config::leadSlack
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
     std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
@@ -320,6 +322,7 @@ static void make(Sim& s, unsigned slots) {
         P2Config c{};
         c.block = s.block;
         c.leadSlack = s.slack;
+        if (s.occ >= 0) c.occupancy.mode = s.occ;
         if (s.pace) {
             c.txQuantum = c.block;
             for (auto n : q.dev->sizes) c.txQuantum = std::gcd(c.txQuantum, n);
@@ -379,7 +382,7 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
     std::size_t opened = 0;
     while (vnow < end) {
         // Devices start at different phases (667 us apart), inside the loop.
-        while (opened < openNow.size() && vnow >= s.t0 + 667 * opened) {
+        while (opened < openNow.size() && vnow >= s.t0 + s.openGapUs * opened) {
             if (!s.open(openNow[opened])) { std::printf("open failed\n"); std::exit(2); }
             ++opened;
         }
@@ -2183,6 +2186,38 @@ int main(int argc, char** argv) {
         const auto r = slackRun("pair-hold", {128, 3, 5, 8, false, false, {}});
         expect(r.ends == 0 && r.why == OutputEnd::none && r.ticks == 0, "pair-hold: datagrams 8 ms late do not end the output");
         expect(clean(r.all.src[0]) && std::labs(r.after.src[0].lag - r.before.src[0].lag) <= 2, "pair-hold: every received block is heard, delay unchanged");
+    };
+    // BL-001: the occupancy guard at 128 frames without any fault or jitter.
+    // With this start phase listener 1's queue settles more than one block
+    // above the reference (2 blocks), so the guard drains it. Mode 1 (default)
+    // goes on draining past the reference until AOO underruns: the output ends
+    // though nothing was late (known defect, kept as evidence for the choice
+    // of a default). Mode 3 drains the measured excess and stops.
+    tests["guard-dose"] = [] {
+        for (const int mode : {1, 3}) {
+            auto s = build(2);
+            s->block = 128;
+            s->lead = 3;
+            s->aooMs = 5;
+            s->seconds = 130;
+            s->occ = mode;
+            s->openGapUs = 2000;
+            s->sizes = {{128}, {128}};
+            make(*s, 1);
+            mesh(*s, 2);
+            run(*s, {0, 1});
+            const auto& e = *s->p[1].eng;
+            const auto a = analyse(*s, 1, {0}, sec(9), sec(10));
+            const auto b = analyse(*s, 1, {0}, sec(120), sec(128));
+            const long fell = a.src[0].lag - b.src[0].lag;
+            const U ends = e.session().outputEndCount(OutputEnd::noReadySources), gaps = e.peerStats(0).gaps, acts = e.peerStats(0).guardActs;
+            std::printf("INFO guard-dose mode=%d: lag %ld at 9 s, %ld at 120 s, failed %llu, guard acts %llu, gaps %llu, output ends %llu\n", mode,
+                        a.src[0].lag, b.src[0].lag, (unsigned long long)b.src[0].failed, (unsigned long long)acts, (unsigned long long)gaps,
+                        (unsigned long long)ends);
+            if (mode == 1) expect(acts >= 1 && gaps >= 1 && ends == 1, "guard-dose: mode 1 drains the queue dry without any fault (known defect)");
+            else expect(acts >= 1 && gaps == 0 && ends == 0 && clean(b.src[0]) && fell > 0 && fell <= 384,
+                        "guard-dose: mode 3 removes the excess once and the stream plays on (delay down by at most 3 blocks)");
+        }
     };
     // Late data the lead can absorb: off, the output ends for good; on, every
     // block plays and the delay is the same as before the interruption.
