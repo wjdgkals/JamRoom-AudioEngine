@@ -286,6 +286,7 @@ struct Sim {
     bool nominal{false};
     unsigned lead{2};
     int aooMs{10};
+    unsigned block{256};                       // BL-001: network block
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
     std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
     bool noRef{false};                         // 4.5.5f: no whole-run references (long runs)
@@ -316,6 +317,7 @@ static void make(Sim& s, unsigned slots) {
         q.dev->amp = q.amp;
         if (i < s.sizes.size() && !s.sizes[i].empty()) q.dev->sizes = s.sizes[i];
         P2Config c{};
+        c.block = s.block;
         if (s.pace) {
             c.txQuantum = c.block;
             for (auto n : q.dev->sizes) c.txQuantum = std::gcd(c.txQuantum, n);
@@ -2042,6 +2044,78 @@ int main(int argc, char** argv) {
         expect(clean(a.src[0]) && clean(a.src[1]) && clean(a.src[2]) && s->p[0].own.applied,
                "allout: after the explicit Recover all three are heard again");
     };
+
+    // BL-001: two participants, 128 frames (lead 3, AOO 5 ms), one short
+    // interruption of the only sender at listener 0. The stream itself returns
+    // within milliseconds, but one callback without playable PCM ends the
+    // whole output (noReadySources, contract S7) until an explicit Recover:
+    // the "one direction silent to the end" of the 120 s benches. Two causes:
+    // datagrams dropped at the socket, and the sender's device stalling.
+    for (const bool stall : {false, true})
+        tests[stall ? "pair-stall" : "pair-gap"] = [stall] {
+            const std::string name = stall ? "pair-stall" : "pair-gap";
+            auto s = build(2);
+            s->block = 128;
+            s->lead = 3;
+            s->aooMs = 5;
+            s->seconds = 20;
+            s->sizes = {{128}, {128}};
+            if (!stall) {
+                s->p[0].fault = std::make_unique<FaultPlan>();
+                s->p[0].fault->rules.push_back({0, 11.0, 11.02, 1, 0});
+            }
+            make(*s, 1);
+            if (stall) s->p[1].dev->stalls.push_back({11.0, 20});
+            mesh(*s, 2);
+            StreamLog log(4096);
+            s->p[0].eng->setStreamLog(&log);
+            U handed12 = 0, handed14 = 0;
+            StreamState at14{};
+            bool rec = false;
+            OutputEnd why{};
+            double endS = 0;
+            U ends = 0, locks = 0, endsB = 0;
+            s->event = [&](double t, Sim& m) {
+                auto& e = *m.p[0].eng;
+                if (!handed12 && t >= 12) handed12 = e.session().handedOff();
+                if (!rec && t >= 14) {
+                    rec = true;
+                    handed14 = e.session().handedOff();
+                    at14 = e.peerStream(0);
+                    why = e.session().lastOutputEnd();
+                    endS = double(e.session().lastOutputEndUs() - m.t0) / 1e6;
+                    ends = e.session().outputEndCount(OutputEnd::noReadySources);
+                    locks = e.session().deadlineLocks();
+                    endsB = m.p[1].eng->session().outputEndCount(OutputEnd::noReadySources);
+                    m.p[0].own.recover();
+                }
+            };
+            run(*s, {0, 1});
+            U gapAt = 0, backAt = 0;
+            for (std::size_t i = 0; i < log.n.load(); ++i) {
+                const auto& v = log.v[i];
+                if (!gapAt && v.from == StreamState::playing && v.to == StreamState::gap) gapAt = v.us;
+                if (gapAt && !backAt && v.to == StreamState::playing) backAt = v.us;
+            }
+            U nz = 0;
+            for (U f = sec(12); f < sec(14); ++f) nz += s->p[0].dev->left[f] != 0.f;
+            std::printf("INFO %s: stream out %.1f ms, output ended %s at %.4f s, deadline locks %llu, state at 14 s %s, handed 12..14 s %llu\n",
+                        name.c_str(), double(backAt - gapAt) / 1e3, outputEndName(why), endS, (unsigned long long)locks,
+                        streamStateName(at14), (unsigned long long)(handed14 - handed12));
+            expect(gapAt && backAt && backAt - gapAt < 100000 && at14 == StreamState::playing,
+                   name + ": the participant's stream plays again within 100 ms by itself");
+            expect(why == OutputEnd::noReadySources && ends == 1 && locks == 0 && endS > 11 && endS < 11.05,
+                   name + ": the output ended once, for noReadySources, and not for a deadline");
+            expect(handed14 == handed12 && nz == 0, name + ": the output stays silent although the stream plays (no automatic reopen)");
+            const auto a = analyse(*s, 0, {1}, sec(14.5), sec(19.5));
+            print((name + "-back").c_str(), 0, {1}, a);
+            expect(clean(a.src[0]) && s->p[0].own.applied, name + ": heard again after the explicit Recover");
+            const auto b = analyse(*s, 1, {0}, sec(12), sec(19.5));
+            print((name + "-other").c_str(), 1, {0}, b);
+            // A receive gap touches nothing at the other listener. (A stalled
+            // device also stops its own sound card clock: not judged here.)
+            expect(stall || (clean(b.src[0]) && endsB == 0), name + ": the other direction is not affected by a receive gap");
+        };
 
     // Silence the sender sends is a stream, not a shortage.
     tests["silence"] = [] {

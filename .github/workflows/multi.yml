@@ -139,7 +139,7 @@ jobs:
             if [ $rc -ne 0 ]; then
               fail=$((fail + 1))
               # The artifact may not be reachable: the failed run's details go to the job log too.
-              grep -E '^(config|process|peer=|analysis|pair|verdict)' "$out" || true
+              grep -E '^(config|process|peer=|silence|analysis|pair|verdict)' "$out" || true
             fi
           }
           for r in $(seq 1 "$REPEATS4"); do run 4 "$r" "$SECONDS_SHORT"; done
@@ -156,7 +156,7 @@ jobs:
           "$bin" --allow-loopback-and-recover 4 "$SECONDS_LONG" growth_limit_ms=10.7 > logs/n4_long.txt 2>&1 || rc=$?
           echo "n=4 run=long seconds=$SECONDS_LONG rc=$rc $(grep '^summary' logs/n4_long.txt || true)" | tee -a runs.log
           grep -E '^(pairwin|vdev)' logs/n4_long.txt || true
-          if [ $rc -ne 0 ]; then grep -E '^(config|process|peer=|analysis|pair|verdict)' logs/n4_long.txt || true; fi
+          if [ $rc -ne 0 ]; then grep -E '^(config|process|peer=|silence|analysis|pair|verdict)' logs/n4_long.txt || true; fi
           exit $rc
       - name: Very long run (4 participants, 10 minutes, only after the long run passed; Stage 4.5.5f)
         if: ${{ !cancelled() && steps.long.outcome == 'success' && inputs.very_long_seconds != '0' }}

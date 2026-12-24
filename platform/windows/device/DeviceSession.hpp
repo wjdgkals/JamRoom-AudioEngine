@@ -9,6 +9,7 @@
 #include "../VirtualDevice.hpp"
 #include "DeviceTimeline.hpp"
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <string>
@@ -129,6 +130,19 @@ struct CaptureFeed {
     void (*reset)(void*) noexcept{};
 };
 
+// BL-001 diagnostics: why an output that was delivering stopped delivering.
+// Every one of them lasts until an explicit Recover (or a restart for a fault).
+//  noReadySources - no participant had playable PCM in one callback
+//  deadline       - a block was past its deadline (also in deadlineLocks())
+//  stopped        - owner Stop, revoke, lost lease or permission
+//  fault          - device fault; other: invalid block, timeline or context
+enum class OutputEnd : std::uint8_t { none, noReadySources, deadline, stopped, fault, other };
+inline constexpr std::size_t outputEnds = 6;
+inline const char* outputEndName(OutputEnd e) noexcept {
+    static const char* n[outputEnds]{"none", "no_ready_sources", "deadline", "stopped", "fault", "other"};
+    return std::size_t(e) < outputEnds ? n[std::size_t(e)] : "?";
+}
+
 // One serialized owner thread (the JUCE message thread in the real adapter)
 // calls everything except the DeviceSink methods. Output starts locked on
 // every open and only an explicit recover command through EngineControl can
@@ -171,6 +185,7 @@ public:
         request_ = request;
         negotiated_ = actual;
         number_ = position_ = 0;
+        delivering_ = false;
         starts_ = 0;
         if (feed_.reset) feed_.reset(feed_.data);
         if (capture_.reset) capture_.reset(capture_.data);
@@ -248,6 +263,15 @@ public:
     // explicit Recover): in the core's callback or at either delivery gate.
     std::uint64_t deadlineLocks() const noexcept { return deadlineLocks_.load(); }
     std::uint64_t lockAfterUsMax() const noexcept { return lockAfterUsMax_.load(); }
+    // BL-001 diagnostics (counted only; cumulative like silenced()): how often a
+    // delivering output ended for this reason, and the latest end: its reason,
+    // output frame and callback entry time (session clock, us).
+    std::uint64_t outputEndCount(OutputEnd why) const noexcept {
+        return std::size_t(why) < outputEnds ? ends_[std::size_t(why)].load(std::memory_order_relaxed) : 0;
+    }
+    OutputEnd lastOutputEnd() const noexcept { return lastEnd_.load(std::memory_order_acquire); }
+    std::uint64_t lastOutputEndFrame() const noexcept { return lastEndFrame_.load(std::memory_order_relaxed); }
+    std::uint64_t lastOutputEndUs() const noexcept { return lastEndUs_.load(std::memory_order_relaxed); }
     // Owner thread. Safety revision of the last block handed to the driver, 0
     // if the last callback ended silent, the device is not open or faulted, or
     // that delivery is older than the stall limit (statusFreshUs if unset).
@@ -380,6 +404,7 @@ private:
         if (const auto limit = stallUs_.load(std::memory_order_relaxed); limit && entry > last && entry - last > limit)
             record(DeviceFault::stalled);
         if (!running_.load() || fault_.load() != DeviceFault::none) {
+            noteEnd(OutputEnd::fault, position_, entry);
             delivered_.store(0);
             silence(outs, channels, frames);
             silenced_.fetch_add(1);
@@ -387,6 +412,7 @@ private:
         }
         if (!outs || channels != negotiated_.outputs || !outs[0] || !outs[1] || frames <= 0) {
             record(DeviceFault::view);
+            noteEnd(OutputEnd::fault, position_, entry);
             delivered_.store(0);
             silence(outs, channels, frames);
             silenced_.fetch_add(1);
@@ -423,6 +449,7 @@ private:
         // 4.5.5j.1 (counted only): the core missed this block's deadline and stopped its output.
         if (receipt.delivery == Delivery::missedDeadline) noteLock(start);
         if (receipt.delivery != Delivery::submitted || !deliverable()) {
+            noteEnd(receipt.delivery == Delivery::submitted ? refusal_ : endOf(receipt), packet_.stamp.firstFrame, entry);
             delivered_.store(0);
             silence(outs, 2, frames);
             silenced_.fetch_add(1);
@@ -437,6 +464,7 @@ private:
         if (afterCopy_) afterCopy_(copyData_);
         // Last point this adapter controls: the driver has not read the buffer yet.
         if (!deliverable()) {
+            noteEnd(refusal_, packet_.stamp.firstFrame, entry);
             delivered_.store(0);
             silence(outs, 2, frames);
             silenced_.fetch_add(1);
@@ -449,6 +477,25 @@ private:
         deliveredAt_.store(entry);
         delivered_.store(device_.checkedRevision());
         handedOff_.fetch_add(1);
+        delivering_ = true;
+    }
+
+    // BL-001 (diagnostics only, driver thread, atomics only): the first
+    // callback without output after a delivered one, and why.
+    static OutputEnd endOf(const Receipt& r) noexcept {
+        if (r.delivery == Delivery::missedDeadline) return OutputEnd::deadline;
+        if (r.delivery == Delivery::revoked) return OutputEnd::stopped;
+        if (r.delivery != Delivery::silent) return OutputEnd::other;
+        if (r.render == BlockStatus::noReadySources) return OutputEnd::noReadySources;
+        return r.render == BlockStatus::locked || r.render == BlockStatus::notPermitted ? OutputEnd::stopped : OutputEnd::other;
+    }
+    void noteEnd(OutputEnd why, std::uint64_t frame, std::uint64_t us) noexcept {
+        if (!delivering_) return;
+        delivering_ = false;
+        ends_[std::size_t(why)].fetch_add(1, std::memory_order_relaxed);
+        lastEndFrame_.store(frame, std::memory_order_relaxed);
+        lastEndUs_.store(us, std::memory_order_relaxed);
+        lastEnd_.store(why, std::memory_order_release);
     }
 
     // Stop, revoke, owner lease and revision via canDeliver; device fault; and
@@ -462,12 +509,15 @@ private:
         if (late > lockAfterUsMax_.load(std::memory_order_relaxed)) lockAfterUsMax_.store(late, std::memory_order_relaxed);
     }
     bool deliverable() noexcept {
+        refusal_ = OutputEnd::fault;
         if (fault_.load() != DeviceFault::none) return false;
+        refusal_ = OutputEnd::deadline;
         if (clock_.now(clock_.data) >= packet_.deadlineUs) {
             device_.lockOutput();
             noteLock(packet_.deadlineUs - packet_.stamp.frames * 1000000ULL / static_cast<std::uint64_t>(negotiated_.rate));
             return false;
         }
+        refusal_ = OutputEnd::stopped;  // meaningful only when this returns false
         return device_.stillDeliverable();
     }
 
@@ -480,6 +530,12 @@ private:
     std::uint64_t suppliedUs_{0}, lastAxisUs_{0};  // driver thread only (4.5.5j.1)
     bool suppliedSet_{false};
     std::atomic<std::uint64_t> axisSupplied_{}, axisRejected_{}, deadlineLocks_{}, lockAfterUsMax_{};
+    // BL-001 diagnostics
+    bool delivering_{false};                 // driver thread: the previous callback was delivered
+    OutputEnd refusal_{OutputEnd::none};     // driver thread: why deliverable() last refused
+    std::array<std::atomic<std::uint64_t>, outputEnds> ends_{};
+    std::atomic<std::uint64_t> lastEndFrame_{}, lastEndUs_{};
+    std::atomic<OutputEnd> lastEnd_{OutputEnd::none};
     VirtualDevice device_;
     DeviceRequest request_{};
     Negotiated negotiated_{};

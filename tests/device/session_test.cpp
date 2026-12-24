@@ -289,6 +289,7 @@ void handoff() {
     REQUIRE(f.silent(128));
     // 4.5.5j.1: the core's deadline lock is counted, with how late it was found.
     REQUIRE(f.session.deadlineLocks() == locks + 1 && f.session.lockAfterUsMax() >= 1000000);
+    REQUIRE(f.session.lastOutputEnd() == OutputEnd::deadline);  // BL-001
     f.session.setBoundary(nullptr, nullptr);
     f.pump(128);
     REQUIRE(f.silent(128));  // The miss locked output; no automatic resume.
@@ -343,6 +344,9 @@ void finalGate() {
             REQUIRE(f.silent(128) && f.session.handedOff() == handed);
             REQUIRE(f.session.zeroedAfterCopy() == zeroed + (after ? 1 : 0));
             REQUIRE(f.session.deadlineLocks() == (what == deadline ? 1u : 0u));  // 4.5.5j.1: gate deadline locks counted
+            // BL-001: the end of the output is counted once, with its reason.
+            const auto why = what == deadline ? OutputEnd::deadline : what == fault ? OutputEnd::fault : OutputEnd::stopped;
+            REQUIRE(f.session.lastOutputEnd() == why && f.session.outputEndCount(why) == 1);
             f.session.setCopySeams(nullptr, nullptr, nullptr);
             REQUIRE(f.session.state() == DeviceState::open);
             if (what != fault && what != revoke && what != lease) REQUIRE(f.session.heartbeat(f.session.authority()));

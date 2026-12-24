@@ -589,6 +589,34 @@ struct RxFault {
     bool (*release)(void* data, unsigned slot, U nowUs){};
 };
 
+// BL-001 diagnostics (research, off unless set): one participant's stream
+// state changes and unplayable ticks in time order, with what the RX worker
+// saw. Pre-allocated by the owner; one writer (the RX worker), no locks.
+struct StreamEvent {
+    U us{}, tick{};             // engine clock, RX tick
+    unsigned slot{};
+    StreamState from{}, to{};   // equal: an unplayable tick without a change
+    bool playable{};
+    unsigned arrived{};         // datagrams since the previous tick
+    U sinceArrivalUs{};         // since the newest datagram (~0: none yet)
+    U wakeLateUs{};             // this tick ran this long after it was due
+    float fill{};               // AOO queue fill ratio after the tick (-1: unknown)
+    double corrPpm{};           // occupancy correction now
+    U resets{};                 // the slot's AOO queue resets so far
+};
+struct StreamLog {
+    explicit StreamLog(std::size_t capacity) : v(capacity) {}
+    void add(const StreamEvent& e) noexcept {
+        const auto i = n.load(std::memory_order_relaxed);
+        if (i >= v.size()) { lost.fetch_add(1, std::memory_order_relaxed); return; }
+        v[i] = e;
+        n.store(i + 1, std::memory_order_release);
+    }
+    std::vector<StreamEvent> v;
+    std::atomic<std::size_t> n{0};
+    std::atomic<U> lost{0};
+};
+
 // Worker wait: until `us` on the engine clock. Injectable for virtual time.
 struct Sleeper {
     void* data{};
@@ -853,6 +881,9 @@ public:
         session_.setTraceCore(t ? &t->log[trace::core] : nullptr);
     }
 
+    // BL-001 research log of stream events (before start; null: off).
+    void setStreamLog(StreamLog* l) noexcept { streamLog_ = l; }
+
     // ---- step API (workers call these; the deterministic test calls them
     // directly on one thread). Each step does no waiting.
     // TX: send every complete captured block. Returns blocks sent.
@@ -979,7 +1010,13 @@ public:
                 }
             }
             // 4.5.5e: the stream state decides whether this block plays.
+            const StreamState before = sl.st;
+            const unsigned arrivedNow = unsigned(sl.arrived);
             const bool playing = advance(sl, playable, fill);
+            if (streamLog_ && (before != sl.st || (!playable && sl.st != StreamState::absent)))
+                streamLog_->add({now, rxK_, i, before, sl.st, playable, arrivedNow,
+                                 sl.lastArrivalUs ? now - std::min(now, sl.lastArrivalUs) : ~U(0), wakeLate, fill, sl.u,
+                                 sl.stats.resets.load(std::memory_order_relaxed)});
             occupancy(sl, playing && playable, fill);
             if (!playing) std::fill(pcm, pcm + cfg_.block, 0.f);
             anyPlaying |= playing;
@@ -1042,6 +1079,7 @@ private:
         // 4.5.5e RX worker: stream state machine of the current participant
         StreamState st{StreamState::absent};
         U arrived{};       // datagrams since the last tick
+        U lastArrivalUs{}; // BL-001 log only: newest datagram (engine clock)
         U downSince{};     // first unplayable tick of the current outage
         bool down{};       // an outage of a stream that has played is open
         bool resetDone{};  // the source queue was reset in this outage (at most once: a reset
@@ -1110,6 +1148,7 @@ private:
             sl.rxSeen = e;
             // 4.5.5e: a new participant (or a new sink after open) starts absent.
             sl.arrived = 0;
+            sl.lastArrivalUs = 0;
             sl.down = false;
             sl.resetDone = false;
             sl.okRun = 0;
@@ -1169,6 +1208,7 @@ private:
         if (!aoo_sink_handle_message(sl.sink, x, l, &sl.rxEp, Port::reply))
             sl.stats.aooRejected.fetch_add(1, std::memory_order_relaxed);
         ++sl.arrived;
+        if (streamLog_) sl.lastArrivalUs = clock_.now(clock_.data);
         sl.stats.arrivals.fetch_add(1, std::memory_order_relaxed);
     }
     void hold(unsigned i, Slot& sl, const char* x, int l) noexcept {
@@ -1623,6 +1663,7 @@ private:
     U nextWho_{};
     double rate_{48000};
     trace::Trace* trace_{};
+    StreamLog* streamLog_{};
     P2Stats stats_;
     // device thread
     std::atomic<U> captured_{0}, lastCallback_{256};

@@ -74,6 +74,7 @@
 #include "P2Engine.hpp"
 #include "Measure.hpp"
 #include "MultiMeasure.hpp"
+#include "SilenceReport.hpp"
 #include "legacy/MultiMeasure455f.hpp"
 #include "device/SimDevice.hpp"
 
@@ -152,6 +153,8 @@ struct Side {
     bool requested{}, applied{}, stopAck{};
     double recoverAt{8}, retryUntil{8};
     Snap atOpen, atStop;
+    std::unique_ptr<StreamLog> streamLog;  // BL-001
+    silence::Ends ends;
     std::vector<int> slotOf;              // sender index -> slot (-1: none)
     std::vector<SlotSnap> slotOpen, slotStop;
     U nonZeroAfterStop{};
@@ -311,6 +314,8 @@ int main(int argc, char** argv) {
         s.eng = std::make_unique<P2Engine>(*s.dev, c);
 #endif
         s.eng->setTrace(&s.tr);
+        s.streamLog = std::make_unique<StreamLog>(4096);
+        s.eng->setStreamLog(s.streamLog.get());
 #ifdef _WIN32
         if (mmcss) s.eng->setThreadInit(joinMmcss);
 #endif
@@ -422,6 +427,7 @@ int main(int argc, char** argv) {
             stopped = true;
             for (auto& s : S) {
                 s.atStop = snap(s);
+                s.ends = silence::ends(*s.eng);
                 for (int j = 0; j < engines; ++j)
                     if (s.slotOf[std::size_t(j)] >= 0) s.slotStop[std::size_t(j)] = snapSlot(s, s.slotOf[std::size_t(j)]);
                 s.stopAck = s.eng->emergencyStop();
@@ -750,6 +756,9 @@ int main(int argc, char** argv) {
                     (ull)st.rxTickMaxUs.load(), (s.eng->rxClock().rate() / 48000 - 1) * 1e6, (ull)st.clockSteps.load(),
                     (ull)s.dev->overCeiling.load(), (ull)s.nonZeroAfterStop, double(s.dev->peak.load()), (ull)s.dev->late.load(),
                     txKbps, rxKbps, s.eng->txPort().sent, s.eng->rxPort().received, (ull)ioErr, (ull)s.tr.lost());
+        // BL-001 / BL-003 (two participants: the one sender's stalls are shown too)
+        silence::print(s.name.c_str(), s.ends, s.tr.output, U(9.5 * 48000), endF, *s.streamLog, s.tr,
+                       engines == 2 ? &S[std::size_t(1 - i)].tr : nullptr, t0);
         // 4.5.5f CP8: the virtual device's own wake (entry after its due time)
         // apart from the engine's time in render.
         const U cb = s.dev->callbacks.load();

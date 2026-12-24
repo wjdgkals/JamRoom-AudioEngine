@@ -41,6 +41,7 @@
 // Nothing is resumed without a Recover pressed in the plugin.
 #include "P2Engine.hpp"
 #include "Measure.hpp"
+#include "SilenceReport.hpp"
 #include "bridge/HostBackend.hpp"
 #include "device/SimDevice.hpp"
 
@@ -204,6 +205,8 @@ struct Side {
     std::unique_ptr<P2Engine> eng;
     trace::Trace tr;
     bool requested{}, applied{}, stopAck{};
+    std::unique_ptr<StreamLog> streamLog;  // BL-001
+    silence::Ends ends;
     U silencedAtOpen{}, silencedAtStop{}, notReadyAtOpen{}, notReadyAtStop{}, missingAtOpen{}, missingAtStop{};
 };
 
@@ -504,6 +507,8 @@ int main(int argc, char** argv) {
         s.eng = std::make_unique<P2Engine>(*backend, c);
 #endif
         s.eng->setTrace(&s.tr);
+        s.streamLog = std::make_unique<StreamLog>(4096);
+        s.eng->setStreamLog(s.streamLog.get());
     }
     if (!A.eng->connect(*B.eng) || !B.eng->connect(*A.eng)) { std::fprintf(stderr, "loopback setup failed\n"); return 2; }
     const U t0 = steadyUs(nullptr);
@@ -546,6 +551,7 @@ int main(int argc, char** argv) {
         if (!stopped && t >= seconds - 1) {
             stopped = true;
             for (auto* s : S) {
+                s->ends = silence::ends(*s->eng);
                 s->silencedAtStop = s->eng->session().silenced();
                 s->notReadyAtStop = s->eng->stats().notReady;
                 s->missingAtStop = s->eng->stats().framesMissing;
@@ -651,6 +657,8 @@ int main(int argc, char** argv) {
         std::printf("growth a->b first_p50=%.3f last_p50=%.3f delta_ms=%.3f lag=%ld..%ld b->a first_p50=%.3f last_p50=%.3f delta_ms=%.3f lag=%ld..%ld\n",
                     ab1.p50, ab3.p50, ab3.p50 - ab1.p50, ab.lagMin, ab.lagMax, ba1.p50, ba3.p50, ba3.p50 - ba1.p50, ba.lagMin, ba.lagMax);
     }
+    silence::print("a", A.ends, outA, from, to, *A.streamLog, A.tr, &B.tr, t0);
+    silence::print("b", B.ends, B.tr.output, from, to, *B.streamLog, B.tr, &A.tr, t0);
     if (bridge) {
         // The same two directions at the body's device (HostBackend callbacks):
         // the engine's own result; the difference to the lines above is the bridge.
