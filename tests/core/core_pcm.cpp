@@ -319,6 +319,60 @@ void bounds() {
     CHECK(std::isfinite(result.meters[0].rms));
 }
 
+// APR-002: 16 frames of hold, given back 1 frame per 4 played.
+void supplyHold() {
+    Rig rig;
+    const float pcm[4]{0.25f, 0.25f, 0.25f, 0.25f};
+    const SourceBlock on{rig.core.registerMono(1.0f), pcm, 4, true};
+    const SourceBlock off{on.source, pcm, 4, false};
+    const OutputControl out{true, 0, true}, plain{true, 0, false};
+    const auto play = [&] { return rig.push({&on, 1}, 4).status; };
+    const auto lose = [&](OutputControl c) {
+        const auto s = rig.push({&off, 1}, 4, c);
+        rig.silent(4);
+        return s.status;
+    };
+    // Off by default: locks at once.
+    CHECK(rig.push({&on, 1}, 4, rig.recover()).status == BlockStatus::rendered);
+    CHECK(lose(out) == BlockStatus::noReadySources && play() == BlockStatus::locked);
+    rig.core.setSupplyHold({16, 4});
+    // Never opens or holds a locked output.
+    CHECK(lose(out) == BlockStatus::noReadySources);
+    CHECK(play() == BlockStatus::locked);
+    CHECK(rig.push({&on, 1}, 4, rig.recover()).status == BlockStatus::rendered);
+    // Held without a new revision; back at once, ramping from silence.
+    const auto revision = rig.core.safetyRevision();
+    CHECK(lose(out) == BlockStatus::held && lose(out) == BlockStatus::held);
+    CHECK(rig.core.safetyRevision() == revision && play() == BlockStatus::rendered);
+    CHECK(rig.left[0] == 0.0625f && rig.left[3] == 0.25f);
+    // 8 used, 1 given back: only two more blocks fit (4 + 4 + 7 = 15), then it locks for good.
+    CHECK(lose(out) == BlockStatus::held && lose(out) == BlockStatus::held);
+    CHECK(lose(out) == BlockStatus::noReadySources && play() == BlockStatus::locked);
+    // An explicit recovery starts with the whole budget: 4 blocks, not 5.
+    CHECK(rig.push({&on, 1}, 4, rig.recover()).status == BlockStatus::rendered);
+    for (int i = 0; i < 4; ++i) CHECK(lose(out) == BlockStatus::held);
+    CHECK(lose(out) == BlockStatus::noReadySources && play() == BlockStatus::locked);
+    // Steady playing gives it all back: 16 frames x 4.
+    CHECK(rig.push({&on, 1}, 4, rig.recover()).status == BlockStatus::rendered);
+    for (int i = 0; i < 4; ++i) CHECK(lose(out) == BlockStatus::held);
+    for (int i = 0; i < 16; ++i) CHECK(play() == BlockStatus::rendered);
+    for (int i = 0; i < 4; ++i) CHECK(lose(out) == BlockStatus::held);
+    CHECK(play() == BlockStatus::rendered);
+    // Not a supply outage (participant gone), permission lost, Stop while held.
+    CHECK(lose(plain) == BlockStatus::noReadySources && play() == BlockStatus::locked);
+    CHECK(rig.push({&on, 1}, 4, rig.recover()).status == BlockStatus::rendered);
+    CHECK(lose({false, 0, true}) == BlockStatus::notPermitted && play() == BlockStatus::locked);
+    CHECK(rig.push({&on, 1}, 4, rig.recover()).status == BlockStatus::rendered);
+    CHECK(lose(out) == BlockStatus::held);
+    rig.core.stopOutput();
+    CHECK(play() == BlockStatus::locked);
+    rig.silent(4);
+    // Stop first, then the outage.
+    CHECK(rig.push({&on, 1}, 4, rig.recover()).status == BlockStatus::rendered);
+    rig.core.stopOutput();
+    CHECK(lose(out) == BlockStatus::noReadySources && play() == BlockStatus::locked);
+}
+
 void noAllocation() {
     Rig rig;
     float pcm[256]{0.25f};
@@ -349,6 +403,7 @@ int main(int argc, char** argv) {
     else if (name == "aliases") aliases();
     else if (name == "missing_pcm") missingPcm();
     else if (name == "bounds") bounds();
+    else if (name == "supply_hold") supplyHold();
     else if (name == "no_allocation") noAllocation();
     else return 2;
 }

@@ -113,7 +113,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     endforeach()
     add_test(NAME control_client_lifecycle COMMAND control_client)
     add_test(NAME control_v1_wire_contract COMMAND v1_compat)
-    foreach(s mono_golden stop isolated_tones formats aliases missing_pcm bounds no_allocation)
+    foreach(s mono_golden stop isolated_tones formats aliases missing_pcm bounds supply_hold no_allocation)
         add_test(NAME core_${s} COMMAND core_pcm ${s})
     endforeach()
 
@@ -125,7 +125,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         target_include_directories(${t} PRIVATE tests/support)
         target_link_libraries(${t} PRIVATE jae_device)
     endforeach()
-    foreach(s 128 256 variable timeline lifecycle timing safety)
+    foreach(s 128 256 variable timeline lifecycle timing safety hold)
         add_test(NAME virtual_${s} COMMAND device_virtual ${s})
     endforeach()
     foreach(s selection negotiation locked faults handoff final_gate 128 256 status)
@@ -186,7 +186,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     foreach(s gap1 gap2 gap5 gap10 gap50ms gap100ms gap500ms gap3s conceal1 conceal10 conceal500ms conceal-shape loss5
               backlog multi lastone variable-gap allout silence silence-all reuse-gap stop-resync restart-gap
               lastone-plain pair-gap pair-stall pair-hold slack-hold slack-stall slack-limit slack-other guard-dose  # BL-001
-              txlate-stall txlate-limit)  # BL-019
+              txlate-stall txlate-limit  # BL-019
+              hold-return hold-old hold-timeout hold-repeat hold-stop hold-fault hold-leave hold-stale)  # APR-002
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT 900 LABELS engine)
     endforeach()

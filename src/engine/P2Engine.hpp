@@ -57,6 +57,9 @@
 #include <unistd.h>
 #endif
 
+// cmake/AooPatch.cmake (APR-002): for aoo_sink_process() on this thread.
+void jamroom_aoo_ratio_refill(bool on) noexcept;
+
 namespace jamroom::audio::p2 {
 
 using namespace jamroom::audio::windows_lab;
@@ -454,6 +457,14 @@ struct P2Config {
         // (same clock generation, no axis step); otherwise the 4.5.5e
         // rule (reset at the first playable tick) applies.
         bool resetOnArrival{true};
+        // APR-002 research option (docs/SUPPLY_HOLD.md), 0 = off (default):
+        // an open output whose only ready participant drops out stays open and
+        // silent for at most this long (<= 500 ms) and goes on when the stream
+        // is back, instead of locking until Recover. The time is a budget over
+        // all outages, given back 1 ms per `supplyHoldRefill` ms played.
+        // Every other lock (deadline, fault, Stop, lease, close) is unchanged.
+        unsigned supplyHoldMs{0};
+        unsigned supplyHoldRefill{10};  // at least 5
     } recovery{};
     // Stage 4.5.5f: AOO sink resend limit. -1 (auto): 0 when a resend cannot
     // arrive before the sink buffer runs out (AOO requests a resend only once
@@ -699,6 +710,7 @@ public:
             resyncNeed_ = (frames + cfg_.block - 1) / cfg_.block + 2;
         }
         session_.setSources(cfg_.peers);
+        session_.setSupplyHold(cfg_.recovery.supplyHoldMs, cfg_.recovery.supplyHoldRefill);
         for (auto& sl : *slots_) sl.queue.reset(cfg_.block);
         input_.setInputOpen(true);
         session_.setTimeline(&timeline_);
@@ -1054,6 +1066,9 @@ public:
             const U tag = oscAt(U(std::llround(tagUs * 1000.0)));
             float pcm[maxFrames];
             float* out[]{pcm};
+            // APR-002, option on, a stream that has been out: the settling
+            // resampling ratio must not end it again (cmake/AooPatch.cmake).
+            jamroom_aoo_ratio_refill(cfg_.recovery.supplyHoldMs && sl.wasOut);
             const bool playable = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
             aoo_sink_handle_events(sl.sink, &P2Engine::sinkEvents, &sl);
             float fill = -1.f;
@@ -1137,6 +1152,7 @@ private:
         U arrived{};       // datagrams since the last tick
         U lastArrivalUs{}; // BL-001 log only: newest datagram (engine clock)
         U downSince{};     // first unplayable tick of the current outage
+        bool wasOut{};     // APR-002: an outage since the participant (or its sink) began
         bool down{};       // an outage of a stream that has played is open
         bool resetDone{};  // the source queue was reset in this outage (at most once: a reset
                            // itself makes the next tick unplayable)
@@ -1160,6 +1176,7 @@ private:
         std::atomic<U> stream{0};
         // 4.5.5e device thread: fade-in / concealment across callbacks
         FrameQueue::Tail tail{};
+        U unplayed{};  // APR-002 device thread: frames since the slot last played
     };
     struct Held {
         unsigned slot{};
@@ -1246,6 +1263,7 @@ private:
             sl.arrived = 0;
             sl.lastArrivalUs = 0;
             sl.down = false;
+            sl.wasOut = false;
             sl.resetDone = false;
             sl.okRun = 0;
             sl.srcId = -1;
@@ -1441,6 +1459,7 @@ private:
                 sl.burst = 0;
                 sl.settledBefore = sl.occRef >= 0;
                 sl.down = true;
+                sl.wasOut = true;
                 sl.resetDone = false;
                 sl.downSince = rxK_;
                 sl.downGen = rxClock_.generation();
@@ -1679,7 +1698,7 @@ private:
         if (const U g = callbackGcd_.load(std::memory_order_relaxed); !g || n % g) callbackGcd_.store(std::gcd(g, U(n)), std::memory_order_relaxed);
         if (cfg_.input != InputSource::device) synth(n);
         const U pos = packet.stamp.firstFrame;
-        bool anyReady = false;
+        bool anyReady = false, supplyOut = false;
         bool concealOnly[maxPeers]{};
         U mask = 0;  // bit i: slot i played the whole callback; 8+i: some frame unplayed; 16+i: concealed
         U present = 0, missing = 0;
@@ -1699,6 +1718,7 @@ private:
             if (sl.tail.epoch != (c >> 2)) {  // 4.5.5e: a new participant starts with a fresh tail
                 sl.tail = FrameQueue::Tail{};
                 sl.tail.epoch = c >> 2;
+                sl.unplayed = 0;
             }
             const auto r = sl.queue.read(pos, n, plane, c >> 2, &sl.tail, shape_);
             // The slot changed while it was read (removed and reused within
@@ -1710,6 +1730,10 @@ private:
             packet.ready[i] = r.played > 0;  // stream PCM only (held, missing and concealed frames are not)
             packet.who[i] = who;  // a new participant gets a fresh core source (VirtualDevice::renew)
             anyReady |= packet.ready[i];
+            // APR-002: out for no longer than a hold may last. A stream that
+            // ended long ago does not make another one's absence a brief outage.
+            sl.unplayed = packet.ready[i] ? 0 : sl.unplayed + n;
+            supplyOut |= !packet.ready[i] && sl.tail.has && double(sl.unplayed) <= double(cfg_.recovery.supplyHoldMs) * rate_ / 1000;
             concealOnly[i] = !packet.ready[i] && r.concealed > 0;
             if (packet.ready[i]) mask |= (r.played == n ? 1u : 0u) << i;
             if (r.played < n) mask |= 1u << (8 + i);
@@ -1726,6 +1750,9 @@ private:
             sl.stats.framesConcealed.fetch_add(r.concealed, std::memory_order_relaxed);
             sl.stats.ramps.fetch_add(r.ramps, std::memory_order_relaxed);
         }
+        // APR-002: a participant that has played and is still in its slot is
+        // out; a removed or never heard one is not a brief outage.
+        packet.supplyOut = !anyReady && supplyOut;
         // 4.5.5e: concealed frames enter the mix only beside genuine stream
         // PCM of another participant. With none, the output-wide lock
         // (noReadySources) happens exactly as without concealment.
@@ -1761,6 +1788,7 @@ private:
         for (auto& sl : *slots_) {
             sl.queue.reset(cfg_.block);
             sl.tail = FrameQueue::Tail{};
+            sl.unplayed = 0;
         }
         input_.reset();
         captured_.store(0, std::memory_order_release);

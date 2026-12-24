@@ -186,6 +186,7 @@ public:
         negotiated_ = actual;
         number_ = position_ = 0;
         delivering_ = false;
+        held_.store(false, std::memory_order_relaxed);
         starts_ = 0;
         if (feed_.reset) feed_.reset(feed_.data);
         if (capture_.reset) capture_.reset(capture_.data);
@@ -222,6 +223,7 @@ public:
         running_.store(false);
         device_.close();          // Revokes the owner, shuts the core down.
         backend_.close();
+        held_.store(false, std::memory_order_relaxed);
         state_ = DeviceState::closed;
     }
 
@@ -303,6 +305,17 @@ public:
         sources_ = n;
         return true;
     }
+    // APR-002 (docs/SUPPLY_HOLD.md): owner thread, before open. 0 ms: off (default).
+    bool setSupplyHold(unsigned ms, unsigned refill = 10) noexcept {
+        if (state_ != DeviceState::closed) return false;
+        device_.setSupplyHold(ms, refill);
+        return true;
+    }
+    // The output is open but silent, waiting for the remote supply / how often
+    // that began / frames spent so. Counted only.
+    bool supplyHeld() const noexcept { return held_.load(std::memory_order_relaxed); }
+    std::uint64_t supplyHolds() const noexcept { return holds_.load(std::memory_order_relaxed); }
+    std::uint64_t supplyHeldFrames() const noexcept { return heldFrames_.load(std::memory_order_relaxed); }
     std::size_t sources() const noexcept { return sources_; }
     SourceHandle source(std::size_t slot) const noexcept { return device_.source(slot); }
     std::uint64_t whoOf(std::size_t slot) const noexcept { return device_.whoOf(slot); }
@@ -441,6 +454,7 @@ private:
         if (timeline_) timeline_->publish(position_, axisAt);
         position_ += n;
         for (std::size_t s = 0; s < sources_; ++s) packet_.ready[s] = false;
+        packet_.supplyOut = false;
         packet_.deadlineUs = start + n * 1000000ULL / static_cast<std::uint64_t>(negotiated_.rate);
         if (feed_.fill && n <= maxFrames) feed_.fill(feed_.data, packet_, n);
         const auto receipt = device_.callback(packet_, scratch_, boundary_, boundaryData_);
@@ -479,6 +493,12 @@ private:
         delivered_.store(device_.checkedRevision());
         handedOff_.fetch_add(1);
         delivering_ = true;
+        const bool held = receipt.render == BlockStatus::held;
+        if (held) {
+            holds_.fetch_add(!held_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            heldFrames_.fetch_add(n, std::memory_order_relaxed);
+        }
+        held_.store(held, std::memory_order_relaxed);
     }
 
     // BL-001 (diagnostics only, driver thread, atomics only): the first
@@ -493,6 +513,7 @@ private:
     void noteEnd(OutputEnd why, std::uint64_t frame, std::uint64_t us) noexcept {
         if (!delivering_) return;
         delivering_ = false;
+        held_.store(false, std::memory_order_relaxed);
         ends_[std::size_t(why)].fetch_add(1, std::memory_order_relaxed);
         lastEndFrame_.store(frame, std::memory_order_relaxed);
         lastEndUs_.store(us, std::memory_order_relaxed);
@@ -531,6 +552,8 @@ private:
     std::uint64_t suppliedUs_{0}, lastAxisUs_{0};  // driver thread only (4.5.5j.1)
     bool suppliedSet_{false};
     std::atomic<std::uint64_t> axisSupplied_{}, axisRejected_{}, deadlineLocks_{}, lockAfterUsMax_{};
+    std::atomic<bool> held_{false};                      // APR-002
+    std::atomic<std::uint64_t> holds_{}, heldFrames_{};
     // BL-001 diagnostics
     bool delivering_{false};                 // driver thread: the previous callback was delivered
     OutputEnd refusal_{OutputEnd::none};     // driver thread: why deliverable() last refused

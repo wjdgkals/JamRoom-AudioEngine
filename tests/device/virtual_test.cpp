@@ -198,6 +198,83 @@ void safety() {
     REQUIRE(!f.device.heartbeat(f.device.authority()));
     f.render(f.next(), Delivery::silent);
 }
+
+// APR-002: every other reason to lock wins over a hold, and stays locked.
+void hold() {
+    Fixture f;
+    f.device.setSupplyHold(1000, 10);  // clamped to 500 ms
+    REQUIRE(f.device.open(48000, 256));
+    f.number = f.pos = f.id = 0;
+    const auto out = [&]() -> Packet& {
+        auto& p = f.next();
+        p.ready[0] = p.ready[1] = false;
+        p.supplyOut = true;
+        return p;
+    };
+    const auto held = [&] {
+        REQUIRE(f.render(out(), Delivery::submitted).render == BlockStatus::held);
+        for (std::size_t i = 0; i < 128; ++i) REQUIRE(f.output.left[i] == 0 && f.output.right[i] == 0);
+    };
+    const auto locked = [&] {  // the supply is back, the output is not
+        f.input.supplyOut = false;
+        REQUIRE(f.render(f.next(), Delivery::silent).render == BlockStatus::locked);
+    };
+    const auto again = [&] { f.input.supplyOut = false; REQUIRE(f.device.heartbeat(f.device.authority())); f.recover(); };
+    again();
+    held();
+    f.input.supplyOut = false;
+    REQUIRE(f.render(f.next(), Delivery::submitted).render == BlockStatus::rendered);
+    // Late block, and a deadline that passes during the held block.
+    held();
+    auto& late = out();
+    late.deadlineUs = f.us;
+    f.render(late, Delivery::missedDeadline);
+    locked();
+    again();
+    held();
+    f.render(out(), Delivery::missedDeadline, [](void* p) noexcept { static_cast<Fixture*>(p)->us += 1000000 * 128 / 48000 + 1; });
+    locked();
+    // Stop during a held block, and between held blocks.
+    again();
+    held();
+    f.render(out(), Delivery::revoked, [](void* p) noexcept {
+        auto& x = *static_cast<Fixture*>(p);
+        x.device.stop(x.device.authority());
+    });
+    locked();
+    again();
+    held();
+    REQUIRE(f.device.stop(f.device.authority()));
+    REQUIRE(f.render(out(), Delivery::silent).render == BlockStatus::noReadySources);
+    locked();
+    // 500 ms at 48 kHz: 187 blocks of 128 fit (23936 of 24000 frames), then it locks.
+    again();
+    for (int i = 0; i < 187; ++i) held();
+    REQUIRE(f.render(out(), Delivery::silent).render == BlockStatus::noReadySources);
+    locked();
+    // Recover while held (no stream) is refused and the hold goes on; Recover
+    // while playing does not give the budget back.
+    again();
+    for (int i = 0; i < 100; ++i) held();
+    f.request(CommandKind::recover);
+    held();
+    REQUIRE(f.read(Outcome::rejected).reason == Reason::streamNotReady);
+    f.input.supplyOut = false;
+    f.request(CommandKind::recover);
+    f.render(f.next(), Delivery::submitted);
+    f.read();
+    for (int i = 0; i < 86; ++i) held();
+    REQUIRE(f.render(out(), Delivery::silent).render == BlockStatus::noReadySources);
+    locked();
+    // Owner lease runs out while held.
+    again();
+    held();
+    f.us += ownerWatchdogUs;
+    f.render(out(), Delivery::silent);
+    REQUIRE(!f.device.heartbeat(f.device.authority()));
+    f.input.supplyOut = false;
+    f.render(f.next(), Delivery::silent);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -210,5 +287,6 @@ int main(int argc, char** argv) {
     else if (name == "lifecycle") lifecycle();
     else if (name == "timing") timing();
     else if (name == "safety") safety();
+    else if (name == "hold") hold();
     else return 2;
 }

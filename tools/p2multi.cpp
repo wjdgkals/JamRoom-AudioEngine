@@ -262,6 +262,7 @@ int main(int argc, char** argv) {
         else if (k == "amp") amp = float(std::atof(v.c_str()));
         else if (k == "mmcss") mmcss = v == "1";
         else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());
+        else if (k == "hold_ms") cfg.recovery.supplyHoldMs = unsigned(std::atoi(v.c_str()));  // APR-002 research, 0: off
         else if (k == "slack") cfg.leadSlack = v == "1";  // BL-001 research: wait for late data inside the lead
         else if (k == "txlate") cfg.txLateBlocks = unsigned(std::atoi(v.c_str()));  // BL-019 research: periods past the deadline that keep their PCM
         else if (k == "vdev_spin_us") spinUs = U(std::atoll(v.c_str()));
@@ -768,7 +769,8 @@ int main(int argc, char** argv) {
         std::printf("vdev peer=%s callbacks=%llu reanchors=%llu entry_late_max_us=%llu entry_late_over_2ms=%llu render_mean_us=%.1f render_max_us=%llu\n",
                     s.name.c_str(), (ull)cb, (ull)s.dev->late.load(), (ull)s.dev->entryLateMaxUs.load(), (ull)s.dev->entryLate2ms.load(),
                     cb ? double(s.dev->renderSumUs.load()) / double(cb) : 0.0, (ull)s.dev->renderMaxUs.load());
-        bool peerOk = s.applied && s.stopAck && locked == 0 && s.dev->overCeiling == 0 && s.nonZeroAfterStop == 0 &&
+        // APR-002: a held outage is an outage: it fails as the lock it replaces did.
+        bool peerOk = s.applied && s.stopAck && locked == 0 && s.ends.holds == 0 && s.dev->overCeiling == 0 && s.nonZeroAfterStop == 0 &&
                       s.tr.lost() == 0 && ioErr == 0 && st.txEnqueueFail == 0;
         bool peerStrict = !faultMode && !churn ? nrAfter == 0 && missAfter == 0 && txLateAfter == 0 && rxLateAfter == 0 : true;
         if (!churn) {

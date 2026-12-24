@@ -47,7 +47,17 @@ struct StereoOutputView { float* left{}; float* right{}; std::size_t frames{}; }
 
 // Only a current, explicit caller-side recovery action may supply a revision.
 // Authorization, heartbeat, asynchronous commands and driver commits belong to later stages.
-struct OutputControl { bool permitted{}; std::uint64_t recoverRevision{}; };
+// supplyOut (APR-002): the caller knows that no source is ready only because a
+// participant's running stream is briefly out (not removed, not faulty).
+struct OutputControl { bool permitted{}; std::uint64_t recoverRevision{}; bool supplyOut{}; };
+
+// APR-002, off by default (maxFrames 0). An output that is already open and
+// loses every source to a brief supply outage stays open and silent (`held`)
+// instead of locking, for at most maxFrames. That budget is shared by all
+// outages: it comes back only while PCM plays, one frame per `refill` played,
+// so an unstable supply cannot extend it without end. Beyond it the output
+// locks (noReadySources) until an explicit recovery, as without the option.
+struct SupplyHold { std::uint32_t maxFrames{}, refill{10}; };
 
 enum class BlockStatus {
     rendered,
@@ -59,7 +69,8 @@ enum class BlockStatus {
     timelineDiscontinuity,
     duplicateSource,
     notPermitted,
-    noReadySources
+    noReadySources,
+    held  // APR-002: open, silent, waiting for the supply (outputWritten, all zeros)
 };
 
 struct SourceMeter {
@@ -113,6 +124,9 @@ public:
     // Single consumer, between process calls. Applies the target to the next valid source block.
     bool setMix(SourceHandle source, Mix target) noexcept;
 
+    // Consumer quiescent. Applies from the next explicit recovery on.
+    void setSupplyHold(SupplyHold hold) noexcept { hold_ = hold; holdUsed_ = std::uint64_t(hold.maxFrames) * hold.refill; }
+
     // The only operations allowed concurrently with the single consumer.
     void stopOutput() noexcept;
     std::uint64_t safetyRevision() const noexcept;
@@ -150,6 +164,8 @@ private:
     std::uint64_t lastIncarnation_{}, lastBlock_{}, nextFrame_{};
     std::atomic<std::uint64_t> stopRevision_{1};
     std::uint64_t openRevision_{};
+    SupplyHold hold_{};
+    std::uint64_t holdUsed_{};  // budget used, frames x refill
     bool hasBlock_{};
 };
 

@@ -94,6 +94,7 @@ public:
     }
     void stop() override {}
     void close() override { sink_ = nullptr; }
+    void fail() { if (sink_) sink_->fault(DeviceFault::error); }  // APR-002: a driver error
     double ppmAt(double us) const {
         const double t = (us - double(g_t0)) / 1e6;
         double v = ppm + ppmSlope * t;
@@ -2361,14 +2362,160 @@ int main(int argc, char** argv) {
         const auto off = txLateRun(128, 3, 0, 0), on = txLateRun(128, 3, 0, 3);
         expect(clean(on.heard) && on.sent == 0 && on.zeroed == 0 && on.left == off.left, "txlate-limit: no stall, bit-identical output");
         // Beyond the bound: zeros as before; a value over `lead` is held to it.
-        const auto far = txLateRun(128, 3, 40, 3), over = txLateRun(128, 3, 40, 1000);
-        expect(far.zeroed > 0 && far.sent == 6 * 3 && far.maxUs > 8000, "txlate-limit: 40 ms, only the 3 newest blocks of each stall are within the lead");
-        expect(over.zeroed == far.zeroed && over.sent == far.sent, "txlate-limit: the bound is never more than the lead");
+        const auto beyond = txLateRun(128, 3, 40, 3), over = txLateRun(128, 3, 40, 1000);
+        expect(beyond.zeroed > 0 && beyond.sent == 6 * 3 && beyond.maxUs > 8000, "txlate-limit: 40 ms, only the 3 newest blocks of each stall are within the lead");
+        expect(over.zeroed == beyond.zeroed && over.sent == beyond.sent, "txlate-limit: the bound is never more than the lead");
         const auto one = txLateRun(128, 3, 7, 1), all = txLateRun(128, 3, 7, 3);
         expect(one.sent > 0 && one.zeroed > 0 && one.sent + one.zeroed == all.sent, "txlate-limit: a bound of one block sends only the blocks within it");
         const auto stop = txLateRun(128, 3, 7, 3, true);
         expect(all.sent > 0 && stop.maxUs > 0 && stop.sent == 0 && stop.after.checked > 100 && stop.after.failed == stop.after.checked,
                "txlate-limit: Stop between pull and send, no late block carries PCM and nothing is heard");
+    };
+
+    // APR-002: supplyHoldMs, two participants at 128 frames. Listener 0's only
+    // sender drops out (dropped datagrams, or `held`: delivered later at once).
+    struct HoldRun {
+        std::unique_ptr<Sim> s;
+        StreamLog log{65536};
+        P2Engine& e() { return *s->p[0].eng; }
+        U ends(OutputEnd w) { return e().session().outputEndCount(w); }
+        U zeros(double a, double b) { U n = 0; for (U f = sec(a); f < sec(b); ++f) n += s->p[0].dev->left[f] == 0.f; return n; }
+    };
+    const auto holdRun = [](unsigned holdMs, std::vector<Rule> rules, double seconds, Event ev = {}) {
+        auto r = std::make_unique<HoldRun>();
+        r->s = build(2);
+        auto& s = *r->s;
+        s.block = 128;
+        s.lead = 3;
+        s.aooMs = 5;
+        s.seconds = seconds;
+        s.sizes = {{128}, {128}};
+        s.p[0].rec.supplyHoldMs = holdMs;
+        s.p[0].fault = std::make_unique<FaultPlan>();
+        s.p[0].fault->rules = std::move(rules);
+        make(s, 1);
+        mesh(s, 2);
+        s.p[0].eng->setStreamLog(&r->log);
+        s.event = std::move(ev);
+        run(s, {0, 1});
+        const auto& x = r->e().session();
+        std::printf("INFO hold=%u: holds %llu, held %.1f ms, ends no_ready %llu stopped %llu fault %llu, last end %s at %.4f s\n", holdMs,
+                    (unsigned long long)x.supplyHolds(), double(x.supplyHeldFrames()) / 48, (unsigned long long)r->ends(OutputEnd::noReadySources),
+                    (unsigned long long)r->ends(OutputEnd::stopped), (unsigned long long)r->ends(OutputEnd::fault), outputEndName(x.lastOutputEnd()),
+                    double(x.lastOutputEndUs() - s.t0) / 1e6);
+        return r;
+    };
+    tests["hold-return"] = [holdRun] {
+        // No fault: the option changes no sample, so no latency either.
+        const auto a = holdRun(0, {}, 16), b = holdRun(500, {}, 16);
+        expect(a->s->p[0].dev->left == b->s->p[0].dev->left && b->e().session().supplyHolds() == 0, "hold-return: no outage, bit-identical output");
+        for (const double ms : {20.0, 300.0}) {
+            const std::string n = "hold-return " + std::to_string(int(ms)) + " ms";
+            const auto r = holdRun(500, {{0, 11.0, 11.0 + ms / 1000, 1, 0}}, 16);
+            const auto& x = r->e().session();
+            expect(r->ends(OutputEnd::noReadySources) == 0 && x.supplyHolds() == 1 && !x.supplyHeld(), n + ": one hold, the output never locked");
+            expect(double(x.supplyHeldFrames()) / 48 <= ms + 20, n + ": plays again within 20 ms of the supply");
+            const auto before = analyse(*r->s, 0, {1}, sec(9), sec(10.9)), after = analyse(*r->s, 0, {1}, sec(11.0 + ms / 1000 + 0.1), sec(15.5));
+            print("hold-before", 0, {1}, before);
+            print("hold-after", 0, {1}, after);
+            expect(clean(before.src[0]) && clean(after.src[0]) && after.src[0].lag <= before.src[0].lag + 2 && after.src[0].lag >= before.src[0].lag - 256,
+                   n + ": heard again without Recover, delay not grown (at most two blocks less: AOO's queue restarts at its nominal depth)");
+            // The return: a fade-in from silence, never above ramp x level.
+            const auto& o = r->s->p[0].dev->left;
+            U z = 0, last = 0;
+            for (U f = sec(11.0); f < sec(11.5); ++f) { z = o[f] == 0.f ? z + 1 : 0; if (z >= 128) last = f; }
+            bool smooth = last > 0;
+            for (U i = 0; i < 64; ++i) smooth &= std::fabs(o[last + 1 + i]) <= 0.05f * float(i + 1) / 64.f + 1e-4f;
+            expect(smooth && r->s->p[0].dev->overCeiling == 0, n + ": returns with a fade-in, output within the ceiling");
+        }
+    };
+    tests["hold-old"] = [holdRun] {  // 300 ms of datagrams delivered at once: none of it is played late
+        const auto r = holdRun(500, {{0, 11.0, 11.3, 2, 0}}, 16);
+        const auto before = analyse(*r->s, 0, {1}, sec(9), sec(10.9)), after = analyse(*r->s, 0, {1}, sec(11.4), sec(15.5));
+        expect(r->ends(OutputEnd::noReadySources) == 0 && clean(after.src[0]) && after.src[0].lag - before.src[0].lag <= 2,
+               "hold-old: the backlog of the outage is not played, the delay has not grown");
+        // The first PCM heard on the return is already at a delay not above the old one.
+        const auto& o = r->s->p[0].dev->left;
+        U back = sec(11.05);
+        while (back < sec(11.5) && o[back] == 0.f) ++back;
+        const auto mid = analyse(*r->s, 0, {1}, back + 256, back + 256 + 4096);
+        expect(back > sec(11.29) && mid.src[0].lag >= 0 && mid.src[0].failed == 0 && mid.src[0].lag - before.src[0].lag <= 2,
+               "hold-old: silent until the stream is back, and the first PCM heard is current");
+    };
+    tests["hold-timeout"] = [holdRun] {
+        U handed = 0;
+        const auto r = holdRun(500, {{0, 11.0, 11.8, 1, 0}}, 18, [&](double t, Sim& m) {
+            if (!handed && t >= 13.5) { handed = m.p[0].eng->session().handedOff(); m.p[0].own.recover(); }
+        });
+        const auto& x = r->e().session();
+        const double heldMs = double(x.supplyHeldFrames()) / 48;
+        expect(r->ends(OutputEnd::noReadySources) == 1 && x.supplyHolds() == 1 && heldMs <= 500 && heldMs > 497, "hold-timeout: locks after 500 ms, never more");
+        expect(r->zeros(11.6, 13.5) == sec(13.5) - sec(11.6), "hold-timeout: the stream is back at 11.8 s, the output stays locked");
+        const auto after = analyse(*r->s, 0, {1}, sec(14), sec(17.5));
+        expect(handed && r->s->p[0].own.applied && clean(after.src[0]), "hold-timeout: heard again after the explicit Recover");
+    };
+    tests["hold-repeat"] = [holdRun] {
+        std::vector<Rule> bad, rare;
+        for (double t = 11; t < 17; t += 0.25) bad.push_back({0, t, t + 0.08, 1, 0});
+        for (double t = 11; t < 17; t += 1.0) rare.push_back({0, t, t + 0.02, 1, 0});
+        const auto r = holdRun(500, bad, 18);
+        const auto& x = r->e().session();
+        const double endS = double(x.lastOutputEndUs() - r->s->t0) / 1e6, heldMs = double(x.supplyHeldFrames()) / 48;
+        expect(r->ends(OutputEnd::noReadySources) == 1 && x.supplyHolds() > 2 && heldMs <= 500 + (endS - 11) * 100 && endS < 14.5,
+               "hold-repeat: 80 ms outages every 250 ms use the shared budget up, the output locks");
+        expect(r->zeros(endS + 0.01, 17.9) == sec(17.9) - sec(endS + 0.01), "hold-repeat: and stays locked although the stream keeps returning");
+        const auto q = holdRun(500, rare, 18);
+        const auto after = analyse(*q->s, 0, {1}, sec(16.2), sec(17.5));
+        print("hold-rare", 0, {1}, after);
+        expect(q->ends(OutputEnd::noReadySources) == 0 && q->e().session().supplyHolds() == 6 && clean(after.src[0]),
+               "hold-repeat: a short outage once a second never uses it up");
+    };
+    tests["hold-stop"] = [holdRun] {
+        bool wasHeld = false, done = false;
+        const auto r = holdRun(500, {{0, 11.0, 11.3, 1, 0}}, 16, [&](double t, Sim& m) {
+            if (!done && t >= 11.15) { done = true; wasHeld = m.p[0].eng->session().supplyHeld(); m.p[0].eng->emergencyStop(); }
+        });
+        expect(wasHeld && r->e().peerStream(0) == StreamState::playing && !r->e().session().supplyHeld(), "hold-stop: Stop while held, the stream returns later");
+        expect(r->zeros(11.15, 15.9) == sec(15.9) - sec(11.15) && r->ends(OutputEnd::noReadySources) + r->ends(OutputEnd::stopped) == 1,
+               "hold-stop: the output stays silent, nothing resumes by itself");
+    };
+    tests["hold-fault"] = [holdRun] {
+        bool wasHeld = false, done = false;
+        const auto r = holdRun(500, {{0, 11.0, 11.3, 1, 0}}, 16, [&](double t, Sim& m) {
+            if (!done && t >= 11.15) { done = true; wasHeld = m.p[0].eng->session().supplyHeld(); m.p[0].dev->fail(); }
+        });
+        expect(wasHeld && r->e().session().state() == DeviceState::faulted && r->ends(OutputEnd::fault) == 1 && !r->e().session().supplyHeld(),
+               "hold-fault: a device fault while held closes the device");
+        const auto& o = r->s->p[0].dev->left;
+        U nz = 0;
+        for (U f = sec(11.15); f < o.size(); ++f) nz += o[f] != 0.f;
+        expect(nz == 0, "hold-fault: nothing is heard after it");
+    };
+    tests["hold-leave"] = [holdRun] {  // removed on purpose: not a brief outage
+        bool done = false;
+        const auto r = holdRun(500, {}, 13, [&](double t, Sim& m) {
+            if (!done && t >= 11) { done = true; m.p[0].eng->removePeer(0); }
+        });
+        expect(r->ends(OutputEnd::noReadySources) == 1 && r->e().session().supplyHolds() == 0, "hold-leave: a removed participant locks at once, as before");
+    };
+
+    // Three participants: 1's stream ended a second ago but it is still in its
+    // slot; 2, the only one heard, is removed. That is not a brief outage.
+    tests["hold-stale"] = [] {
+        auto s = build(3);
+        s->seconds = 14;
+        s->p[0].rec.supplyHoldMs = 500;
+        s->p[0].fault = std::make_unique<FaultPlan>();
+        s->p[0].fault->rules.push_back({0, 10.5, 14.0, 1, 0});
+        make(*s, 2);
+        mesh(*s, 3);
+        bool done = false;
+        s->event = [&](double t, Sim& m) { if (!done && t >= 11.5) { done = true; m.p[0].eng->removePeer(1); } };
+        run(*s, {0, 1, 2});
+        const auto& x = s->p[0].eng->session();
+        const double endS = double(x.lastOutputEndUs() - s->t0) / 1e6;
+        std::printf("INFO hold-stale: holds %llu, output ended %s at %.4f s\n", (unsigned long long)x.supplyHolds(), outputEndName(x.lastOutputEnd()), endS);
+        expect(x.supplyHolds() == 0 && x.lastOutputEnd() == OutputEnd::noReadySources && endS < 11.52, "hold-stale: locks at once");
     };
 
     // Silence the sender sends is a stream, not a shortage.

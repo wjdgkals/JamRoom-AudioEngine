@@ -277,6 +277,20 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         slot.previousRight = targetRight;
     }
 
+    if (control.permitted && ready == 0 && control.supplyOut && hold_.maxFrames && hold_.refill && !control.recoverRevision) {
+        // Only an output that was open at this very revision: any Stop, lock,
+        // deadline or fault since moved the revision on and is never undone.
+        const auto revision = safetyRevision();
+        const auto used = holdUsed_ + std::uint64_t(stamp.frames) * hold_.refill;
+        if (openRevision_ == revision && revision == initialRevision && revision != 0
+            && used <= std::uint64_t(hold_.maxFrames) * hold_.refill
+            && (!hooks.gate || hooks.gate(hooks.data, false)) && safetyRevision() == revision) {
+            holdUsed_ = used;
+            resetRamps();  // sources return from silence
+            report.status = BlockStatus::held;
+            return report;
+        }
+    }
     if (!control.permitted || ready == 0) {
         fail(control.permitted ? BlockStatus::noReadySources : BlockStatus::notPermitted);
         return report;
@@ -335,6 +349,7 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         return report;
     }
     openRevision_ = revision;
+    holdUsed_ = recovery ? 0 : holdUsed_ - std::min<std::uint64_t>(holdUsed_, stamp.frames);
     report.status = BlockStatus::rendered;
     return report;
 }

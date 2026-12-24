@@ -445,6 +445,7 @@ int main(int argc, char** argv) {
             wake = v == "poll" ? br::WakeMode::poll : v == "event" ? br::WakeMode::event : br::WakeMode::hybrid;
         else if (k == "guard_us") guardUs = U(std::atoll(v.c_str()));
         else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());  // research: 0 off, 1 guard (default)
+        else if (k == "hold_ms") cfg.recovery.supplyHoldMs = unsigned(std::atoi(v.c_str()));  // APR-002 research, 0: off
         else if (k == "slack") cfg.leadSlack = v == "1";  // BL-001 research: wait for late data inside the lead
         else if (k == "txlate") cfg.txLateBlocks = unsigned(std::atoi(v.c_str()));  // BL-019 research: periods past the deadline that keep their PCM
         else if (k == "daw_ppm") dawPpm = std::atof(v.c_str());

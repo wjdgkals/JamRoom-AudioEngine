@@ -32,6 +32,15 @@
 # process() and handle_message() on one thread (the RX worker); AOO used with a
 # separate network thread would need a lock around the block queue.
 #
+# APR-002 work, sink.cpp: process() decided with the old resampling ratio that
+# the resampler held enough samples, then applied the new ratio; when that made
+# them one short, it reported an underrun with whole blocks still queued (seen
+# every ~0.36 s for a second after an outage, while the ratio settles). It
+# takes the next block in that case if the caller switched this on for its
+# thread (jamroom_aoo_ratio_refill, off by default). Not for every stream: the
+# false underrun at a stream's start also discards one surplus block, and
+# without it the steady delay at 256 frames is 5.3 ms longer.
+#
 # The fetched tree stays as verified by its manifest; the patched copy of
 # source.cpp is written to the build tree and compiled instead. The
 # configure fails if the original text is not found exactly once.
@@ -72,6 +81,26 @@ function(jae_aoo_patched_sink aoo_dir out_var)
         message(FATAL_ERROR "AOO patch: expected text (process loop) not found exactly once in ${src}")
     endif()
     string(REPLACE "${old2}" "${new2}" text "${text}")
+    set(old3 "    resampler_.update(samplerate_, s.real_samplerate());\n")
+    set(new3 "${old3}    // JamRoom APR-002: the new ratio can make the samples counted above one short
+    if (jamroomRatioRefill && resampler_.read_available() < readsamples && resampler_.write_available() >= nsamples
+        && (audioqueue_.read_available() || (process_blocks(), audioqueue_.read_available())) && infoqueue_.read_available()){
+        block_info info;
+        infoqueue_.read(info);
+        channel_ = info.channel;
+        samplerate_ = info.sr;
+        resampler_.write(audioqueue_.read_data(), nsamples);
+        audioqueue_.read_commit();
+    }
+")
+    string(FIND "${text}" "${old3}" first)
+    string(FIND "${text}" "${old3}" last REVERSE)
+    if(first EQUAL -1 OR NOT first EQUAL last)
+        message(FATAL_ERROR "AOO patch: expected text (resampler update) not found exactly once in ${src}")
+    endif()
+    string(REPLACE "${old3}" "${new3}" text "${text}")
+    # The switch: before the function that uses it, outside any namespace.
+    string(PREPEND text "static thread_local bool jamroomRatioRefill = false; // JamRoom APR-002\nvoid jamroom_aoo_ratio_refill(bool on) noexcept { jamroomRatioRefill = on; }\n")
     set(dir "${CMAKE_BINARY_DIR}/aoo_patched")
     file(MAKE_DIRECTORY "${dir}")
     file(WRITE "${dir}/sink.cpp.new" "${text}")

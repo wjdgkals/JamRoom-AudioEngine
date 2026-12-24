@@ -24,6 +24,9 @@ struct Packet {
     std::uint64_t deadlineUs{};
     std::array<Plane, packetSources> planes{};
     std::array<bool, packetSources> ready = filled<bool, true>();
+    // APR-002: no slot is ready, and one that has played is only briefly out
+    // (its participant is still there). False: no ready slot locks at once.
+    bool supplyOut{};
     // Stage 4.5.4c: the participant whose PCM is in a slot (0: unknown, no change).
     std::array<std::uint64_t, packetSources> who{};
 };
@@ -44,6 +47,12 @@ class VirtualDevice {
 public:
     explicit VirtualDevice(MonotonicClock clock) noexcept : clock_(clock), control_(core_, clock) {}
 
+    // APR-002: owner, before open(). 0 = off (default); at most maxSupplyHoldMs.
+    static constexpr unsigned maxSupplyHoldMs = 500;
+    void setSupplyHold(unsigned ms, unsigned refill) noexcept {
+        holdMs_ = ms < maxSupplyHoldMs ? ms : maxSupplyHoldMs;
+        holdRefill_ = refill > 5 ? refill : 5;  // held at most about 1/6 of the time in the long run
+    }
     // Stage 4.5.5d: `sources` mono sources (1..packetSources; was always 2).
     // The core gets one spare slot, so a sole source can be replaced without
     // emptying the core (which would lock output).
@@ -54,6 +63,7 @@ public:
             return false;
         const Context context{1, 1, ++generation_};
         if (!core_.prepare({rate}, {sources + 1, capacity}, workspace_, context)) return false;
+        core_.setSupplyHold({std::uint32_t(std::uint64_t(rate) * holdMs_ / 1000), holdRefill_});
         bool ok = true;
         for (std::size_t i = 0; i < sources; ++i) {
             h_[i] = core_.registerMono(1.0f);
@@ -158,7 +168,7 @@ public:
         // a fresh deadline may never resubmit its PCM.
         const bool onTime = clock_.now(clock_.data) < packet.deadlineUs;
         const auto block = control_.process(stamp, {sources, sources_},
-            {out.left.data(), out.right.data(), n}, onTime, anyReady);
+            {out.left.data(), out.right.data(), n}, onTime, anyReady, {}, {}, packet.supplyOut && !anyReady);
         last_ = block;
         const auto status = block.audio.status;
         if (beforeSubmit) beforeSubmit(data);
@@ -170,7 +180,7 @@ public:
         // No PCM copy, hook or queue between this check and mock handoff.
         if (!control_.canDeliver(block)) {
             out = {};
-            return {status == BlockStatus::rendered ? Delivery::revoked : Delivery::silent, status};
+            return {status == BlockStatus::rendered || status == BlockStatus::held ? Delivery::revoked : Delivery::silent, status};
         }
         return {Delivery::submitted, status};
     }
@@ -228,5 +238,6 @@ private:
     std::uint64_t generation_{};
     std::size_t capacity_{};
     bool first_{true};
+    unsigned holdMs_{0}, holdRefill_{10};
 };
 } // namespace jamroom::audio::windows_lab

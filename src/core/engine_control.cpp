@@ -219,13 +219,14 @@ bool EngineControl::outputGate(void* data, bool recovering) noexcept {
 
 ControlledBlock EngineControl::process(BlockStamp stamp, SourceBlockView sources,
                                        StereoOutputView out, bool outputPermission,
-                                       bool recoveryReady, PostMixTap tap, CompletionTap completionTap) noexcept {
+                                       bool recoveryReady, PostMixTap tap, CompletionTap completionTap,
+                                       bool supplyOut) noexcept {
     const auto end = published_.load(std::memory_order_acquire);
     auto authority = active();
     // Keep a stale block from applying commands even if its views are valid.
     if (!same(authority, {stamp.context, authority.owner})) authority = {};
     Work work{*this, stamp, authority, outputPermission, recoveryReady, consumed_.load(std::memory_order_relaxed), end};
-    auto report = core_.processWithHooks(stamp, sources, out, {},
+    auto report = core_.processWithHooks(stamp, sources, out, {false, 0, supplyOut},
                                         {&work, beginBlock, outputGate, tap});
     if (work.recovery) {
         if (report.status == BlockStatus::rendered)
@@ -259,7 +260,7 @@ ControlledBlock EngineControl::process(BlockStamp stamp, SourceBlockView sources
 }
 
 bool EngineControl::canDeliver(const ControlledBlock& block) const noexcept {
-    return block.audio.outputWritten && block.audio.status == BlockStatus::rendered
+    return block.audio.outputWritten && (block.audio.status == BlockStatus::rendered || block.audio.status == BlockStatus::held)
         && live(block.authority, now()) && block.audio.safetyRevision == core_.safetyRevision();
 }
 
