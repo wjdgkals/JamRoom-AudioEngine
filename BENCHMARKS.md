@@ -90,3 +90,7 @@ P = 통과, F = 실패. 블록 순서는 256/128/64. 세부와 실패 원인은 
 | 2026-12-24 | run-20261224-1257 | `dd8ba15` | LOC | 40 s direct 64, `slack=1 occ=3 txlate=4` | P(식별 100 %, 무음 0). 늦은 송신 블록 9개(최대 2.08 ms)를 PCM으로 전송, 0 전송 0개. 1회 |
 | 2026-12-24 | run-20261224-1257 | `39d0438` | LOC | 결정적 `-LE "realtime\|long"` | 148/148 통과. 리뷰 반영 뒤(`dd8ba15`)에는 `txlate-*`와 실시간 7/7만 로컬 재실행 |
 | 2026-12-24 | run-20261224-1257 | `dd8ba15` | LOC | ASan/UBSan, TSan | `txlate-stall`, `txlate-limit` 통과, 보고 0(`slack-hold`, `slack-limit`, `pair-gap`은 `39d0438`에서 통과) |
+| 2026-12-24 | run-20261224-1313 | `dd8ba15` | LCI 51591020201 | 120 s, direct/bridge | 256 기본값 F(1–2블록)/P. `slack=1,occ=3,txlate=lead`: 256 P/P, 128 P/F(브릿지 언더런 1), 64 P/F(언더런 15). 지속 무음 0 |
+| 2026-12-24 | run-20261224-1313 | `dd8ba15` | WCI 51591023884 | 120 s, direct/bridge | 256 기본값 P/P. `slack=1,occ=3,txlate=lead`: 256 P/P, 128 P/P, 64 P/F(언더런 111). 지속 무음 0 |
+| 2026-12-24 | run-20261224-1313 | `eea40bc` | LOC(TSan) | 22 s 2인 256, 100 ms 공백 5회, `hold_ms=500` | 5회 모두 106–112 ms 무음 뒤 자동 재개, 잠금 0, 데이터 경합 0. 판정은 의도대로 FAIL |
+| 2026-12-24 | run-20261224-1313 | `eea40bc` | LOC | 결정적 `-LE "realtime\|long"` | 158/158 통과 |

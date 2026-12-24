@@ -38,13 +38,15 @@ open_questions: 256에서도 같은 옵션을 쓸지(이번 CI에 포함). lead�
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 51591020201 | `dd8ba15` | bridge, sanitizers, bench 120 s: 256 기본값 direct·bridge, 256·128·64 direct·bridge `slack=1,occ=3,txlate=2/3/4` | BL-019 확인, 256 기준선 | 2026-12-24 13:05 |
-| Windows | 51591023884 | `dd8ba15` | 같음(sanitizers 없음) | 같음 | 2026-12-24 13:05 |
+| Linux | 51594989593 | `eea40bc` | bridge, sanitizers, bench 120 s: 256 기본값, 128 `slack=1,occ=3,txlate=3`, 128 기본값 + `hold_ms=500`(각 direct·bridge) | APR-002, APR-003 근거 | 2026-12-24 13:30 |
+| Windows | 51594992628 | `eea40bc` | 같음(sanitizers 없음) | 같음 + MSVC 수정 확인 | 2026-12-24 13:30 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-24 | Windows | 51591023884 | `dd8ba15` | bridge, 120 s 256 기본값, 256·128·64 `slack=1,occ=3,txlate=2/3/4` | **msvc 실패**(시험 변수 `far`가 Windows 매크로와 충돌, `eea40bc`에서 수정). 벤치: 256 기본값 P/P, 옵션 256 P/P, 128 **P/P**, 64 direct P·bridge F(언더런 111) |
+| 2026-12-24 | Linux | 51591020201 | `dd8ba15` | 같음 + sanitizers | build-test 성공. 벤치: 256 기본값 direct F(1–2블록, 송신 지각)·bridge P, 옵션 256 P/P, 128 direct P·bridge F(언더런 1), 64 direct P·bridge F(언더런 15). 새니타이저는 새 CI 시작으로 취소(새 실행이 다시 수행) |
 | 2026-12-24 | Windows | 51584750224 | `f8c76fa` | bridge, 120 s 기본값 256·128 direct·bridge, `slack=1,occ=3` 128·64 | msvc 성공, 벤치 일부 실패(측정): 256 P/P, 기본값 128 F/F(지속 무음), 옵션 128 F/F(2.6 ms 무음 3개, 1개), 옵션 64 direct P |
 | 2026-12-24 | Linux | 51584746934 | `f8c76fa` | 같음 + sanitizers | build-test, 새니타이저 2종 성공, 벤치 일부 실패(측정): 256 P/P, 기본값 128 direct F(지속 무음)·bridge F(2.6 ms), 옵션 128 **P/P**, 옵션 64 direct F(1–4 ms 무음 49개) |
 | 2026-12-24 | Windows | 51581451043 | `5953b91` | bridge, bench `120\|256 128\|direct bridge` | msvc 성공, 벤치 실패(측정): direct 256 1블록, direct·bridge 128 무음(`no_ready_sources`) |
