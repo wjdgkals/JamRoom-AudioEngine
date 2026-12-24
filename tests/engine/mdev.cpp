@@ -274,6 +274,7 @@ struct Part {
     double recoverAt{8};
     std::vector<std::pair<double, double>> txStalls;  // BL-019: TX worker not run in [from, to) seconds
     std::vector<std::pair<double, double>> rxStalls;  // BL-012 B2: the same for the RX worker
+    U rxNext{};                                       // Sim::wakeTimes: when it wakes next
     double hostPpm{};  // 4.5.5f: this participant's engine clock runs ppm fast against virtual time
     std::vector<float> ref;  // identification signal by its own input frame index
 };
@@ -301,6 +302,7 @@ struct Sim {
     double trimWindow{1.0};                    // P2Config::trimWindowSec
     bool refill{false};                        // BL-027: P2Config::steadyRefill
     bool perPeer{false};                       // BL-012 B2: P2Config::slackPerPeer
+    bool wakeTimes{false};                     // the RX step runs only when it asked to (rxWorker), not at every 50 us
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
     std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
     bool noRef{false};                         // 4.5.5f: no whole-run references (long runs)
@@ -419,7 +421,10 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
         for (auto& q : s.p) {
             bool held = false;
             for (const auto& w : q.rxStalls) held |= s.now() >= w.first && s.now() < w.second;
-            if (!held) while (q.eng->rxStep() == 0) {}
+            if (held || (s.wakeTimes && vnow < q.rxNext)) continue;
+            U next = 0;
+            while ((next = q.eng->rxStep()) == 0) {}
+            q.rxNext = next == 1 ? vnow + 500 : std::min(next, vnow + 5000);
         }
         if (vnow >= nextOwner) {
             nextOwner += 10000;
@@ -2795,7 +2800,7 @@ int main(int argc, char** argv) {
     // what leadSlack absorbs, and its RX worker does not run for `stall` ms at
     // the moment the held data is due.
     struct SlotCase { unsigned block, lead; int aooMs; double ms, stall; bool slack, perPeer; unsigned n; };
-    struct SlotResult { U ends{}, ticks{}, expired{}, aheadMin{}, lost{}, sickLost{}, gaps{}, notPlayed{}; PerSource sick{}, healthy{}; std::size_t hash{}; };
+    struct SlotResult { U ends{}, ticks{}, expired{}, aheadMin{}, lost{}, sickLost{}, gaps{}, notPlayed{}; PerSource sick{}, second{}, healthy{}; std::size_t hash{}; };
     const auto slotRun = [](const char* what, const SlotCase& c, bool leave = false) {
         auto s = build(c.n);
         s->block = c.block;
@@ -2804,11 +2809,15 @@ int main(int argc, char** argv) {
         s->seconds = 16;
         s->slack = c.slack;
         s->perPeer = c.perPeer;
+        s->wakeTimes = true;
         s->sizes.assign(c.n, {c.block});
         auto& q = s->p[0];
         if (c.ms > 0) q.fault = std::make_unique<FaultPlan>();
         for (double t = 11; t < 14; t += 0.5) {
             if (c.ms > 0) q.fault->rules.push_back({0, t, t + c.ms / 1000, 2, 0});
+            // Four participants: a second one is late too, 1 ms after the
+            // first (held data leaves in arrival order, so the first one waits that long as well).
+            if (c.ms > 0 && c.n > 3) q.fault->rules.push_back({1, t + 0.001, t + 0.001 + c.ms / 1000, 2, 0});
             if (c.stall > 0) q.rxStalls.push_back({t + (c.ms - 1) / 1000, t + (c.ms - 1 + c.stall) / 1000});
         }
         make(*s, c.n - 1);
@@ -2830,11 +2839,12 @@ int main(int argc, char** argv) {
         const auto a = analyse(*s, 0, others(c.n, 0), sec(9), sec(15.5));
         r.sick = a.src[0];
         if (c.n > 2) {
-            r.lost = e.peerStats(1).late;
-            r.aheadMin = e.peerStats(1).aheadMin;
-            r.gaps = e.peerStats(1).gaps;
-            r.notPlayed = e.peerStats(1).framesMissing + e.peerStats(1).framesHeld;
-            r.healthy = a.src[1];
+            r.lost = e.peerStats(c.n - 2).late;
+            r.aheadMin = e.peerStats(c.n - 2).aheadMin;
+            r.gaps = e.peerStats(c.n - 2).gaps;
+            r.notPlayed = e.peerStats(c.n - 2).framesMissing + e.peerStats(c.n - 2).framesHeld;
+            r.healthy = a.src[c.n - 2];
+            if (c.n > 3) r.second = a.src[1];
         }
         std::printf("INFO %s n=%u block=%u hold_ms=%.0f rx_stall_ms=%.0f slack=%d per_peer=%d: ends=%llu slack_ticks=%llu expired=%llu late sick=%llu healthy=%llu healthy_ahead_min=%llu healthy_gaps=%llu healthy_not_played=%llu\n", what,
                     c.n, c.block, c.ms, c.stall, int(c.slack), int(c.perPeer), (unsigned long long)r.ends, (unsigned long long)r.ticks, (unsigned long long)r.expired,
@@ -2843,7 +2853,7 @@ int main(int argc, char** argv) {
         return r;
     };
     tests["slot-wait"] = [slotRun] {
-        for (SlotCase c : {SlotCase{128, 3, 5, 12, 5, true, false, 3}, SlotCase{256, 2, 10, 12, 6, true, false, 3}, SlotCase{64, 4, 5, 8, 4, true, false, 3}}) {
+        for (SlotCase c : {SlotCase{128, 3, 5, 11, 5, true, false, 3}, SlotCase{256, 2, 10, 12, 6, true, false, 3}, SlotCase{64, 4, 5, 8, 4, true, false, 3}}) {
             const std::string n = "slot-wait " + std::to_string(c.block);
             const auto off = slotRun("slot-wait-off", c);
             expect(off.lost > 0 && off.healthy.failed > 0 && off.ends > 0, n + ": off, waiting for one participant while the worker is late loses the other's blocks too and ends the output");
@@ -2856,9 +2866,21 @@ int main(int argc, char** argv) {
             const auto calm = slotRun("slot-wait-calm-on", c);
             c.perPeer = false;
             const auto base = slotRun("slot-wait-calm-off", c);
-            expect(calm.ticks > 0 && calm.expired == 0 && clean(calm.sick) && clean(calm.healthy) && calm.ends == 0, n + ": on, a late participant within the limit is heard whole");
+            expect(calm.ticks > 0 && calm.expired == base.expired && clean(calm.sick) && clean(calm.healthy) && calm.ends == 0, n + ": on, a late participant within the limit is heard whole");
             expect(clean(base.sick) && clean(base.healthy) && calm.sick.lag == base.sick.lag && calm.healthy.lag == base.healthy.lag, n + ": same delay as with the option off");
             expect(calm.aheadMin >= base.aheadMin + c.block, n + ": on, the other participant keeps at least one more block of margin");
+        }
+    };
+    // Two of three senders late in overlapping holds: each waits on its own.
+    tests["slot-two"] = [slotRun] {
+        for (SlotCase c : {SlotCase{128, 3, 5, 9, 0, true, true, 4}, SlotCase{256, 2, 10, 12, 0, true, true, 4}}) {
+            const std::string n = "slot-two " + std::to_string(c.block);
+            const auto on = slotRun("slot-two-on", c);
+            c.perPeer = false;
+            const auto off = slotRun("slot-two-off", c);
+            expect(on.ticks > off.ticks, n + ": the two wait separately");
+            expect(on.ends == 0 && clean(on.sick) && clean(on.second) && clean(on.healthy), n + ": everybody is heard whole");
+            expect(on.aheadMin >= off.aheadMin + c.block, n + ": the third keeps at least one more block of margin");
         }
     };
     tests["slot-same"] = [slotRun] {

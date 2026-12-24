@@ -613,7 +613,8 @@ struct P2Config {
 inline std::string optionsText(const P2Config& c) {
     return "slack=" + std::to_string(int(c.leadSlack)) + " occ=" + std::to_string(c.occupancy.mode) + " txlate=" +
            std::to_string(std::min(c.txLateBlocks, c.lead)) + " hold_ms=" + std::to_string(c.recovery.supplyHoldMs) +
-           " trim=" + std::to_string(int(c.trimStart)) + " refill=" + std::to_string(int(c.steadyRefill));
+           " trim=" + std::to_string(int(c.trimStart)) + " refill=" + std::to_string(int(c.steadyRefill)) +
+           " slack_peer=" + std::to_string(int(c.slackPerPeer));
 }
 
 // Lock-free counters: one writer each, read by the owner.
@@ -1141,7 +1142,11 @@ public:
             auto& sl = (*slots_)[i];
             if (perPeer) {
                 // Behind, or its data is late: it runs this tick in catchUp().
-                if (sl.k < rxK_ || waitUntil(dry(sl), slackLimit(rxK_), now, sl.slackSince)) continue;
+                if (sl.k < rxK_) continue;
+                if (const U look = waitUntil(dry(sl), slackLimit(rxK_), now, sl.slackSince)) {
+                    sl.lookAt = look;
+                    continue;
+                }
                 sl.slackSince = 0;
             }
             sl.k = rxK_;
@@ -1151,9 +1156,7 @@ public:
         stats_.rxTicks.fetch_add(1, std::memory_order_relaxed);
         stats_.clockSteps.store(rxClock_.steps(), std::memory_order_relaxed);
         stats_.clockSkipped.store(rxClock_.skipped(), std::memory_order_relaxed);
-        const U cost = clock_.now(clock_.data) - now;  // this tick's work, all slots
-        stats_.rxTickSumUs.fetch_add(cost, std::memory_order_relaxed);
-        if (cost > stats_.rxTickMaxUs.load(std::memory_order_relaxed)) stats_.rxTickMaxUs.store(cost, std::memory_order_relaxed);
+        countCost(now);  // this tick's work, all slots
         return 0;
     }
     // Device-clock estimate seen by the RX worker (owner reads after join).
@@ -1182,6 +1185,7 @@ private:
         // RX worker
         U k{};           // its next tick (rxK_; behind it only while it waits, slackPerPeer)
         U slackSince{};  // slackPerPeer: tick k has waited for data since (0: not)
+        U lookAt{};      // slackPerPeer: when the waiting tick asked to be looked at again
         Port::Endpoint rxEp{};
         U rxSeen{};
         bool rxOn{};
@@ -1287,7 +1291,7 @@ private:
     // Runs tick sl.k of one participant (RX worker) and moves it to the next.
     void slotTick(unsigned i, Slot& sl, double due, double rate, U now, U wakeLate) {
         if (slotBlock(i, sl, due, rate, now, wakeLate) && sl.k >= playedTo_) {
-            stats_.rxPlaying.fetch_add(1, std::memory_order_relaxed);  // once per tick, whoever plays first
+            stats_.rxPlaying.fetch_add(1, std::memory_order_relaxed);  // once per tick (a tick only a late participant plays, after a later one played, is not counted)
             playedTo_ = sl.k + 1;
         }
         ++sl.k;
@@ -1356,6 +1360,11 @@ private:
         aoo_sink_send(sl.sink);
         return playing;
     }
+    void countCost(U since) noexcept {
+        const U cost = clock_.now(clock_.data) - since;
+        stats_.rxTickSumUs.fetch_add(cost, std::memory_order_relaxed);
+        if (cost > stats_.rxTickMaxUs.load(std::memory_order_relaxed)) stats_.rxTickMaxUs.store(cost, std::memory_order_relaxed);
+    }
     // BL-012 B2, slackPerPeer: the ticks up to rxK_ of participants that wait
     // for late data, each as soon as its data is there or its limit is
     // reached. `again`: the earliest time to look again. Returns whether a
@@ -1366,14 +1375,17 @@ private:
             auto& sl = (*slots_)[i];
             while (sl.k < rxK_) {
                 if (const U look = waitUntil(dry(sl), slackLimit(sl.k), now, sl.slackSince)) {
+                    sl.lookAt = look;
                     again = again ? std::min(again, look) : look;
                     break;
                 }
                 sl.slackSince = 0;
-                slotTick(i, sl, tickDue(sl.k), tagRate(rxClock_), now, 0);
+                // The worker's own delay: past the look it asked for.
+                slotTick(i, sl, tickDue(sl.k), tagRate(rxClock_), now, now - std::min(now, sl.lookAt));
                 ran = true;
             }
         }
+        if (ran) countCost(now);
         return ran;
     }
     // TX worker: apply slot changes to the source's sink list.
@@ -1784,7 +1796,7 @@ private:
         for (unsigned i = 0; i < cfg_.peers; ++i) {
             auto& sl = (*slots_)[i];
             sl.axis = TagAxis{};
-            sl.k = sl.slackSince = 0;
+            sl.k = sl.slackSince = sl.lookAt = 0;
         }
         txAxis_ = TagAxis{};
         txSent_ = 0;

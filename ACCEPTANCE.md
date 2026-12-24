@@ -58,7 +58,7 @@
 |---|---|---|
 | 정상 네트워크 | 전체 | `engine_vdev`, `engine_multi_*`, 실시간 벤치 |
 | 송신 작업자 순간 지연 | A, B | `txlate-stall`, `txlate-limit` |
-| 수신 작업자 순간 지연 | A, B | `slack-hold`, `slack-stall`, `slack-limit`, `slack-other` |
+| 수신 작업자 순간 지연 | A, B | `slack-hold`, `slack-stall`, `slack-limit`, `slack-other`, `slot-wait` |
 | 패킷 손실 | D | `engine_recovery_*`(5 % 손실) |
 | 패킷 순서 변경 | C, D | 없음(추가 대상) |
 | 네트워크 지터 | B, C | p2lat WAN 조건(4.5.5i), 결정적 추가 대상 |
@@ -72,7 +72,7 @@
 | 복구 중 추가 장애 | A, D | `hold-repeat` |
 | 복구 중 사용자 Stop | A, D | `hold-stop`, `engine_recovery_*`(재동기 중 정지) |
 | 참가자 입장·퇴장 | 전체 | `engine_multi_*`, `hold-leave` |
-| 다른 참가자 장애가 정상 참가자에 미치는 영향 | A, D | `engine_recovery_*`, `slack-other` |
+| 다른 참가자 장애가 정상 참가자에 미치는 영향 | A, D | `engine_recovery_*`, `slack-other`, `slot-wait`, `slot-limit` |
 | 가변 DAW 콜백 | F | `bridge_*`(가변 블록), `engine_clock_clock-variable*` |
 | 모노·스테레오 혼합 | E | 없음(구현과 함께) |
 | 장시간 지연 누적 | C | `engine_clock_hour`(long), 120 s·600 s 벤치 |
