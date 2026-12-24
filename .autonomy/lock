@@ -1,5 +1,5 @@
-state=held
-holder=run-20261224-2157
-started=2026-12-24T21:57:54Z
-heartbeat=2026-12-24T22:10:54Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261224-2157 2026-12-24T22:10:58Z BL-002 underrun cause instrumentation done, CI 51675861569/51675864682 in progress, APR-004 pending
