@@ -30,21 +30,22 @@ goal: 단계별 지연표(측정 종류 표시)와 재사용할 수 있는 이�
 done_when: 64·128·256의 방향별 분해표, 시작 위상에 따른 여분 블록의 크기와 원인, 줄일 후보 1개 이상
 last_commit: 71552d0(APR-003), 검증 CI 진행 중
 candidate_commit: 71552d0
-next_command: 1) 51609950146, 51609953428 결과 확인 2) p2lat으로 B1 측정
-open_questions: 새 기본값의 실시간 결과
+next_command: 1) Windows 51618678867의 ABSUM 줄로 APR-003 회귀 판정(사전 기준은 진행 중 CI 표) 2) 회귀가 없으면 71552d0 승격, 있으면 previousDefaults()로 되돌림 3) BL-012 B3 시작 여분 블록 정리 옵션
+open_questions: Windows 4인 장애 묶음 잠금이 새 기본값 때문인지. B1은 끝남(docs/LATENCY_B1.md)
 ```
 
 ## 진행 중 CI
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 51609950146 | `71552d0`(헤드 `44a45a3`) | bridge, sanitizers, multi, bench `120\|256 128\|direct bridge`(새 기본값) | APR-003 조건 4 검증 | 2026-12-24 14:59 |
-| Windows | 51609953428 | 같음 | bridge, multi, 같은 bench | 같음 | 2026-12-24 14:59 |
+| Windows | 51618678867 | `23931aa`(엔진은 `71552d0`과 같음) | defaults_ab | 새·이전 기본값을 같은 실행기에서 번갈아 각 10회(4인 `loss5_conceal`, `churn`). **사전 기준:** 새 기본값에서 `no_ready_sources` 잠금이 이전보다 많거나, 실패 횟수가 한 시나리오에서 4회 이상 더 많으면 회귀로 본다. 추가 반복은 하지 않는다 | 2026-12-24 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-24 | Linux | 51609950146 | `71552d0` | 새 기본값: bridge, sanitizers, multi, 120 s 256·128 | build-test(162, 실시간 7), ASan/UBSan·TSan(162), **multi 전부**(4명 600 s, 장애·교체 포함) 성공. 벤치: 256 P/P, 128 direct P, bridge **F**(언더런 2, BL-002 미해결) |
+| 2026-12-24 | Windows | 51609953428 | `71552d0` | 새 기본값: bridge, multi, 120 s 256·128 | msvc(161, JUCE 3, 실시간 7), bridge 전부 성공: **256·128 direct·bridge P/P**. multi: 2·3·4명 정상 전부 P(4명 120·600 s 포함), 6명 0/3 F(이전 기본값에서도 실패), 장애 묶음 F 4건(`gap100_n6`, `churn_n6`, `churn_n4_r1`은 과거에도 실패한 종류. **`loss5_conceal_n4`는 처음 실패**, 잠금 이유 미기록) |
 | 2026-12-24 | Linux·Windows | 51603944256·51603947478 | `623e91d` | bridge, bench `30\|256\|direct bridge` | 둘 다 전체 성공(이전 기본값의 마지막 기준) |
 | 2026-12-24 | Windows | 51600595891 | `80d471f` | bridge, bench `30\|256\|direct bridge` | **전체 성공**. 결정적 158, JUCE 3, 실시간 7, `host_recover_after_pluginval` 통과, 256 P/P |
 | 2026-12-24 | Linux | 51600592252 | `80d471f` | bridge, 120 s 256 기본값, 128 `slack=1,occ=3,txlate=3`, 128 `hold_ms=500` | build-test 성공(159, 실시간 7), 브릿지 2 프로세스 단계 모두 통과(BL-026 재발 없음). 벤치: 256 P/P. 옵션 128 direct P, bridge **F**(언더런 3, 2.7 ms 무음 3개. 도구는 PASS로 표시했으나 기준에 따라 F로 기록, `623e91d`에서 도구 수정). `hold_ms=500` F/F(예상된 판정: 공백 각 1건이 10.7 ms 무음 뒤 재개, 잠금 0) |
