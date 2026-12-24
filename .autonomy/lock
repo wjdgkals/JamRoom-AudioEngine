@@ -1,5 +1,5 @@
-state=held
-holder=run-20261224-1158
-started=2026-12-24T11:58:45Z
-heartbeat=2026-12-24T12:32:54Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261224-1158 2026-12-24T12:34:20Z BL-001 cause found, AOO queue fix, CI 51584746934 51584750224 pending
