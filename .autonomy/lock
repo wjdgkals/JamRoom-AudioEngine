@@ -1,5 +1,5 @@
-state=held
-holder=run-20261224-1407
-started=2026-12-24T14:07:40Z
-heartbeat=2026-12-24T14:23:26Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261224-1407 2026-12-24T14:24:18Z Phase A wrap-up: BL-020 fixed, CI reviewed, bench verdict fixed, 128 bridge underruns moved to BL-002; CI running
