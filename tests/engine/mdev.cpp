@@ -2227,6 +2227,47 @@ int main(int argc, char** argv) {
                         "guard-dose: mode 3 removes the excess once and the stream plays on (delay down by at most 3 blocks)");
         }
     };
+    // BL-026: every other scenario presses Recover at 8 s. A user (and the
+    // bridge test host) presses it within the first seconds, while the clock
+    // fit is not valid yet (2 s) and AOO's resampling ratio still settles.
+    // The sender has been running for 4 s when the listener opens (its socket
+    // then holds a backlog), the listener recovers 1 s later. Clock offsets,
+    // callback jitter and a 3 ms sender stall just after the fit becomes valid
+    // must not interrupt the stream or end the output.
+    tests["early-recover"] = [] {
+        for (const unsigned block : {256u, 128u})
+            for (const double ppm : {-100.0, 0.0, 100.0}) {
+                auto s = build(2);
+                s->block = block;
+                s->lead = block == 256 ? 2 : 3;
+                s->aooMs = block == 256 ? 10 : 5;
+                s->sizes = {{block}, {block}};
+                s->seconds = 12;
+                s->p[0].recoverAt = 5.0;
+                s->p[1].recoverAt = 4.5;
+                make(*s, 1);
+                mesh(*s, 2);
+                s->p[1].dev->ppm = ppm;
+                s->p[0].dev->jitterUs = s->p[1].dev->jitterUs = 200;
+                s->p[1].dev->stalls.push_back({6.1, 3});
+                bool opened = true;
+                U played5 = 0;
+                s->event = [&](double t, Sim& m) {
+                    if (!m.p[0].opened && t >= 4) opened = m.open(0);
+                    if (!played5 && t >= 5.1) played5 = m.p[0].eng->session().handedOff();
+                };
+                run(*s, {1});
+                const auto& e = *s->p[0].eng;
+                const auto a = analyse(*s, 0, {1}, sec(5.2), sec(11.5));
+                const std::string name = "early-recover " + std::to_string(block) + " ppm " + std::to_string(int(ppm));
+                std::printf("INFO %s: handed at 5.1 s %llu, gaps %llu, output ended %s, identified %llu of %llu\n", name.c_str(), (unsigned long long)played5,
+                            (unsigned long long)e.peerStats(0).gaps.load(), outputEndName(e.session().lastOutputEnd()),
+                            (unsigned long long)(a.src[0].checked - a.src[0].failed), (unsigned long long)a.src[0].checked);
+                expect(opened && s->p[0].own.applied && played5 > 0, name + ": the output opens on the Recover 1 s after the device");
+                expect(e.peerStats(0).gaps == 0 && e.session().lastOutputEnd() == OutputEnd::none && clean(a.src[0]),
+                       name + ": the stream plays on through the first valid clock fit");
+            }
+    };
     // Late data the lead can absorb: off, the output ends for good; on, every
     // block plays and the delay is the same as before the interruption.
     tests["slack-hold"] = [slackRun] {

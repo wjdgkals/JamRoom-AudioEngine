@@ -57,6 +57,10 @@ note "body log (events)"
 grep -v -e '^status' -e '^event' body.log | sort | uniq -c | sort -rn | head -40
 note "body recover sequence (4.5.5j.1: abs_us is the clock of the hosts' recover lines)"
 grep '^event' body.log | head -200
+# BL-026: why A's output ended (fault = the plugin was released, expected
+# between phases), and every interruption of the stream A plays.
+note "body output ends and stream interruptions"
+grep -E '^event .* (a_output_ended|a_stream from=playing)' body.log | tail -60
 grep '^status' body.log | tail -3
 echo "bridge_ci_failed_steps=$fails"
 [ $fails -eq 0 ]

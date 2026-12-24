@@ -84,6 +84,8 @@ jobs:
       - name: Plugin binary and two processes (pluginval, test host against the body)
         run: bash tools/bridge_ci.sh build "$PLUGINVAL" Release 2>&1 | tee -a pluginval.log; exit ${PIPESTATUS[0]}
       - name: p2bridge bench (engine over the bridge vs the device directly; 48 kHz, 2 participants)
+        # BL-026: also after a failed step above (the job still fails): the measurements are kept.
+        if: ${{ !cancelled() }}
         run: |
           set +e +o pipefail  # every run is executed and recorded, failures included
           rc=0

@@ -96,3 +96,9 @@ P = 통과, F = 실패. 블록 순서는 256/128/64. 세부와 실패 원인은 
 | 2026-12-24 | run-20261224-1313 | `dd8ba15` | WCI 51591023884 | 120 s, direct/bridge | 256 기본값 P/P. `slack=1,occ=3,txlate=lead`: 256 P/P, 128 P/P, 64 P/F(언더런 111). 지속 무음 0 |
 | 2026-12-24 | run-20261224-1313 | `eea40bc` | LOC(TSan) | 22 s 2인 256, 100 ms 공백 5회, `hold_ms=500` | 5회 모두 106–112 ms 무음 뒤 자동 재개, 잠금 0, 데이터 경합 0. 판정은 의도대로 FAIL |
 | 2026-12-24 | run-20261224-1313 | `eea40bc` | LOC | 결정적 `-LE "realtime\|long"` | 158/158 통과 |
+| 2026-12-24 | run-20261224-1344 | `eea40bc` | WCI 51594992628 | 120 s, direct/bridge | 256 기본값 P/P. 128 `slack=1,occ=3,txlate=3` **P/P**(식별 100 %, 무음 0, 지연 변화 a→b −3.2/−3.0 ms). 128 기본값+`hold_ms=500` F/F(99.961 %): 공백 각 1건이 10.7 ms 무음 뒤 자동 재개, 잠금 0. direct는 a쪽 2.6 ms 1개 추가 |
+| 2026-12-24 | run-20261224-1344 | `eea40bc` | LCI 51594989593 | bridge 작업 | F(`host_recover_after_pluginval`, 256, 768프레임 재생 뒤 무음). 벤치 미실행. build-test, ASan/UBSan, TSan 성공 |
+| 2026-12-24 | run-20261224-1344 | `76248c2`/`eea40bc`+진단 | LOC(인위적 CPU 부하) | 본체+시험 호스트 256, 4 s Recover 반복, 두 버전 동시 | 중간 영구 무음: 1차 2/13 대 0/13, 2차 4/11 대 0/11. 부하 없음(현재만) 0/12 |
+| 2026-12-24 | run-20261224-1344 | `eea40bc`+진단 | LOC | `tools/bridge_ci.sh`(pluginval 포함) | 2개 동시 실행: 1개 통과, 1개는 64 단계 F(`reason=deadline`). 단독 실행: 통과(언더런 누계 42, TSan 빌드와 겹쳤을 수 있음) |
+| 2026-12-24 | run-20261224-1344 | `eea40bc`+진단 | LOC | 결정적 `-LE "realtime\|long"` | 159/159 통과(`early-recover` 추가). TSan: `early-recover`와 본체 `mode=body` 보고 0 |
+| 2026-12-24 | run-20261224-1344 | `eea40bc`+진단 | LOC | 실시간 7개 | 1차 6/7: `engine_loopback_realtime` F(B 장치 스레드 20 ms 이상 정지, `clock_steps=1`, 유일 송신자 공백으로 잠금. TSan 빌드와 겹쳤을 수 있음). 그 시험만 재시험 1회 P |

@@ -263,6 +263,11 @@ static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp
         s.eng = std::make_unique<P2Engine>(backend, c);
 #endif
     }
+    // BL-026: A's stream interruptions and the reason its output ended (report only).
+    StreamLog aLog(4096);
+    std::size_t aLogSeen = 0;
+    U aEndSeen = 0;
+    A.eng->setStreamLog(&aLog);
     if (!A.eng->connect(*B.eng) || !B.eng->connect(*A.eng)) { std::fprintf(stderr, "loopback setup failed\n"); return 2; }
     if (B.eng->open(DeviceRequest{"virtual", 48000, 0, 0, 1, 0, ""}) != OpenError::none) { std::fprintf(stderr, "peer b\n"); return 2; }
     B.eng->start();
@@ -300,6 +305,21 @@ static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp
                 seen.aOut = true;
                 event(t0Abs, "a_first_remote_frames_to_daw");
             }
+        }
+        for (const std::size_t n = aLog.n.load(std::memory_order_acquire); aLogSeen < n; ++aLogSeen) {
+            const auto& g = aLog.v[aLogSeen];
+            if (g.from == g.to) continue;
+            char d[192];
+            std::snprintf(d, sizeof d, "from=%s to=%s tick=%llu at_ms=%.1f arrived=%u since_arrival_ms=%.2f wake_late_ms=%.2f fill=%.3f corr_ppm=%.1f",
+                          streamStateName(g.from), streamStateName(g.to), (unsigned long long)g.tick, (double(g.us) - double(t0)) / 1e3, g.arrived,
+                          g.sinceArrivalUs == ~U(0) ? -1.0 : double(g.sinceArrivalUs) / 1e3, double(g.wakeLateUs) / 1e3, double(g.fill), g.corrPpm);
+            event(t0Abs, "a_stream", d);
+        }
+        if (const auto x = silence::ends(*A.eng); x.last != wl::OutputEnd::none && x.us != aEndSeen) {
+            aEndSeen = x.us;
+            char d[96];
+            std::snprintf(d, sizeof d, "reason=%s at_ms=%.1f frame=%llu", wl::outputEndName(x.last), (double(x.us) - double(t0)) / 1e3, (unsigned long long)x.frame);
+            event(t0Abs, "a_output_ended", d);
         }
         if (!aOpen) {
             if (!A.host->outputs().empty()) {
