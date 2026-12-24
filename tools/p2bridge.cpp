@@ -4,7 +4,13 @@
 // only, no audio device, nothing played.
 //
 //   p2bridge --allow-loopback-and-recover SECONDS mode=bridge|direct [key=value ...]
-//     block=256 lead=2 aoo_ms=10 daw=256 sizes_b=256 margin=0 amp=0.1 monitor=0
+//     block=256 lead=2 aoo_ms=10 daw=256 sizes_b=256 margin=0 amp=0.1 monitor=0 axis=body
+//   axis=body|daw (4.5.5j.1): the engine's device time axis is the body's
+//   processing time of each record (4.5.5j) or the DAW's callback entry time.
+//   wake=poll|event|hybrid (4.5.5j.1 CP3): the body thread's wait (HostBackend WakeMode).
+//   daw_sizes=a,b,.. daw_ppm=X body_jitter_us=U body_jitter_every=N: variable DAW
+//   callbacks, DAW clock offset, injected late body wake-ups (time-axis tests).
+//   b_retry_ms=500 (mode=body): the virtual peer's Recover retry period.
 //
 // Peer A is the JamRoom body. mode=bridge: A's device is HostBackend; a mock
 // DAW thread (its own shared memory mapping, as a separate process would)
@@ -74,6 +80,15 @@ static void napUs(U us) {
 #endif
 }
 static void napThunk(void*, U us) { napUs(us); }
+// 4.5.5j.1 fault injection for the time-axis comparison: every `every`-th
+// body poll sleep also waits `us` more (a late body wake-up; the records of
+// that time are then handled back to back). Deterministic.
+struct Jitter { U us{}, every{}, n{}; };
+static void jitterThunk(void* d, U us) {
+    auto* j = static_cast<Jitter*>(d);
+    napUs(us);
+    if (j->every && ++j->n % j->every == 0) napUs(j->us);
+}
 // The body's bridge thread (and the mock DAW's audio thread) in the Windows
 // "Pro Audio" scheduling class, as a DAW's audio thread would be.
 static void proAudio(void*) {
@@ -99,6 +114,8 @@ struct MockDaw {
     std::atomic<bool> run{false};
     std::thread th;
     unsigned block{};
+    std::vector<unsigned> sizes;  // call sizes, cycled (4.5.5j.1: variable callbacks); default {block}
+    double ppm{};                 // the DAW's clock vs the steady clock (+: fast)
     U seed{};
     float amp{};
     U lateCalls{}, calls{};
@@ -115,7 +132,10 @@ struct MockDaw {
     bool start(const std::string& name, unsigned b, U sd, float a, bool monitor, double seconds) {
         if (!map.open(name)) return false;
         plugin = std::make_unique<br::BridgeClient>(map.get(), 0xDA0001);
+        plugin->setWakeHandle(map.wakeHandle());
         plugin->setMonitorInput(monitor);
+        if (sizes.empty()) sizes = {b};
+        for (unsigned v : sizes) b = std::max(b, v);  // the plugin's maximum block
         block = b;
         seed = sd;
         amp = a;
@@ -130,26 +150,29 @@ struct MockDaw {
         std::vector<float> inL(block), inR(block), outL(block), outR(block);
         // Exactly 48 kHz on the steady clock (an integer period would run the
         // DAW tens of ppm fast; the engine corrects drift, but this bench
-        // compares the bridge, not drift correction).
-        const double periodUs = double(block) * 1e6 / 48000.0;
+        // compares the bridge, not drift correction), or off by `ppm`.
+        const double usPerFrame = 1e6 / 48000.0 * (1.0 - ppm * 1e-6);
         const U start = br::nowUs() + 2000;
         U next = start, f = 0, f0 = 0;
         bool marked = false;
+        std::size_t si = 0;
         while (run.load(std::memory_order_relaxed)) {
+            const unsigned n = sizes[si++ % sizes.size()];
+            const double periodUs = double(n) * usPerFrame;
             while (br::nowUs() + 1200 < next) napUs(500);
             while (br::nowUs() < next) {}
             const U entry = br::nowUs();
             if (double(entry) > double(next) + periodUs / 2) ++lateCalls;
             if (!marked && mark.load(std::memory_order_acquire)) { marked = true; f0 = f; markFrame = f; }
             const U g = f - f0;  // traced frame
-            for (unsigned i = 0; i < block; ++i) inL[i] = inR[i] = marked ? trace::ident(seed, g + i, amp) : 0.f;
-            if (marked) tr.log[trace::ring].add(trace::nowNs(), g, block);  // the DAW input at the plugin call
+            for (unsigned i = 0; i < n; ++i) inL[i] = inR[i] = marked ? trace::ident(seed, g + i, amp) : 0.f;
+            if (marked) tr.log[trace::ring].add(trace::nowNs(), g, n);  // the DAW input at the plugin call
             const float* ins[2]{inL.data(), inR.data()};
             float* outs[2]{outL.data(), outR.data()};
-            plugin->process(ins, 2, outs, 2, int(block));
+            plugin->process(ins, 2, outs, 2, int(n));
             float pk = 0;
             U nz = 0, over = 0;
-            for (unsigned i = 0; i < block; ++i) {
+            for (unsigned i = 0; i < n; ++i) {
                 const float a = std::max(std::fabs(outL[i]), std::fabs(outR[i]));
                 pk = std::max(pk, a);
                 nz += a != 0.f;
@@ -159,12 +182,12 @@ struct MockDaw {
             if (over) overCeiling.fetch_add(over, std::memory_order_relaxed);
             if (afterStop.load(std::memory_order_relaxed)) nonZeroAfterStop.fetch_add(nz, std::memory_order_relaxed);
             if (marked) {
-                const auto at = tr.output.add(outL.data(), block, 0.5f, outR.data());
+                const auto at = tr.output.add(outL.data(), n, 0.5f, outR.data());
                 tr.log[trace::handoff].add(trace::nowNs(), g, at);
             }
-            f += block;
+            f += n;
             ++calls;
-            next = start + U(double(calls) * periodUs);
+            next = start + U(double(f) * usPerFrame);
         }
     }
     void stop() {
@@ -184,7 +207,32 @@ struct Side {
     U silencedAtOpen{}, silencedAtStop{}, notReadyAtOpen{}, notReadyAtStop{}, missingAtOpen{}, missingAtStop{};
 };
 
-static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp) {
+// 4.5.5j.1 CP2: the Recover sequence as timed events. abs_us is the
+// system-wide monotonic clock shared with the plugin's process
+// (PcmBridge nowUs), so a host's own log lines can be placed on it.
+static const char* reasonName(Reason r) {
+    switch (r) {
+        case Reason::none: return "none";
+        case Reason::staleAuthority: return "stale_authority";
+        case Reason::duplicate: return "duplicate";
+        case Reason::badValue: return "bad_value";
+        case Reason::queueFull: return "queue_full";
+        case Reason::resultsFull: return "results_full";
+        case Reason::expired: return "expired";
+        case Reason::staleSource: return "stale_source";
+        case Reason::unsafeRevision: return "unsafe_revision";
+        case Reason::outputUnavailable: return "output_unavailable";
+        case Reason::streamNotReady: return "stream_not_ready";
+    }
+    return "?";
+}
+static void event(U t0, const char* what, const char* detail = "") {
+    const U now = br::nowUs();
+    std::printf("event t_ms=%.3f abs_us=%llu %s %s\n", double(now - t0) / 1e3, (unsigned long long)now, what, detail);
+    std::fflush(stdout);
+}
+
+static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp, bool dawAxis, U bRetryUs, br::WakeMode wake) {
     const U seeds[2]{1001, 2002};
     br::SharedRegion map;
     if (!map.open(br::defaultName())) { std::fprintf(stderr, "shared memory\n"); return 2; }
@@ -192,6 +240,9 @@ static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp
     A.name = "a";
     B.name = "b";
     br::HostOptions o;
+    o.dawTime = dawAxis;
+    o.wake = wake;
+    o.wakeHandle = map.wakeHandle();
     o.sleepUs = napThunk;
     o.threadInit = proAudio;
     A.host = std::make_unique<br::HostBackend>(map.get(), o);
@@ -214,8 +265,10 @@ static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp
     B.eng->start();
     std::printf("body waiting for the JamRoom Bridge plugin (48 kHz, blocks up to 1024)\n");
     std::fflush(stdout);
-    const U t0 = steadyUs(nullptr);
-    bool aOpen = false, bApplied = false, bPending = false;
+    const U t0 = steadyUs(nullptr), t0Abs = br::nowUs();
+    bool aOpen = false, bApplied = false, bPending = false, aAppliedSeen = false;
+    U aPlayedAtApply = 0;
+    struct { bool bArr, bPlay, aArr, aPlay, aOut; } seen{};
     U bRecoverId = 0, bNextTry = 0;
     U nextLine = t0, cmd = 10, recoverId = 0;
     br::Refusal lastRefusal = br::Refusal::none;
@@ -227,7 +280,24 @@ static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp
             if (r.command.id == bRecoverId && r.outcome != Outcome::accepted) {
                 if (r.outcome == Outcome::applied) bApplied = B.eng->enableSend();
                 bPending = false;
+                char d[96];
+                std::snprintf(d, sizeof d, "id=%llu outcome=%s reason=%s send=%d", (unsigned long long)r.command.id,
+                              r.outcome == Outcome::applied ? "applied" : "rejected", reasonName(r.reason), int(bApplied));
+                event(t0Abs, "peer_b_recover_result", d);
             }
+        // First signs of each stream (A: B's PCM to the DAW; B: A's PCM from the DAW).
+        if (aOpen) {
+            const auto& pa = A.eng->peerStats(0);
+            const auto& pb = B.eng->peerStats(0);
+                        if (!seen.bArr && pb.arrivals.load()) { seen.bArr = true; event(t0Abs, "peer_b_first_arrival_from_a"); }
+            if (!seen.bPlay && pb.playing.load()) { seen.bPlay = true; event(t0Abs, "peer_b_stream_playing"); }
+            if (!seen.aArr && pa.arrivals.load()) { seen.aArr = true; event(t0Abs, "a_first_arrival_from_b"); }
+            if (!seen.aPlay && pa.playing.load()) { seen.aPlay = true; event(t0Abs, "a_stream_playing"); }
+            if (recoverId && !seen.aOut && pa.framesPlayed.load() > aPlayedAtApply && aAppliedSeen) {
+                seen.aOut = true;
+                event(t0Abs, "a_first_remote_frames_to_daw");
+            }
+        }
         if (!aOpen) {
             if (!A.host->outputs().empty()) {
                 const auto e = A.eng->open(DeviceRequest{br::HostBackend::kName, 48000, 0, 0, 1, 0, ""});
@@ -238,6 +308,7 @@ static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp
                     A.host->takeRequests(st, rc);  // baseline: earlier presses do nothing
                     std::printf("bridge_open rate=48000 daw_max_block=%u bridge_latency_frames=%u output=locked (press Recover in the plugin)\n",
                                 map.get()->pluginMaxBlock.load(), A.host->latencyFrames());
+                    event(t0Abs, "a_open");
                     lastRefusal = br::Refusal::none;
                 } else if (A.host->refusal() != lastRefusal) {
                     lastRefusal = A.host->refusal();
@@ -254,6 +325,9 @@ static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp
                 A.eng->close();
                 aOpen = false;
                 bApplied = false;  // B lost A's stream: recovered again when A is back
+                seen = {};
+                aAppliedSeen = false;
+                recoverId = 0;
             } else {
                 unsigned stops = 0, recovers = 0;
                 A.host->takeRequests(stops, recovers);
@@ -261,16 +335,32 @@ static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp
                     std::printf("plugin_stop -> emergency_stop=%d\n", int(A.eng->emergencyStop()));
                     A.host->publishOutputOn(false);
                 }
-                if (recovers) {
+                                if (recovers) {
+                    event(t0Abs, "plugin_recover_seen");
                     recoverId = ++cmd;
                     const auto res = A.eng->submitRecover(recoverId);
+                    char d[64];
+                    std::snprintf(d, sizeof d, "outcome=%s reason=%s", res.outcome == Outcome::accepted ? "accepted" : "rejected", reasonName(res.reason));
+                    event(t0Abs, "a_recover_submitted", d);
                     std::printf("plugin_recover -> %s\n", res.outcome == Outcome::accepted ? "accepted" : "rejected");
                 }
                 Result ra{};
                 while (A.eng->poll(ra))
-                    if (ra.command.id == recoverId && ra.outcome == Outcome::applied) {
-                        std::printf("recover_applied send=%d\n", int(A.eng->enableSend()));
-                        A.host->publishOutputOn(true);
+                    if (ra.command.id == recoverId && ra.outcome != Outcome::accepted) {
+                        if (ra.outcome == Outcome::applied) {
+                            aPlayedAtApply = A.eng->peerStats(0).framesPlayed.load();
+                            aAppliedSeen = true;
+                            const int send = int(A.eng->enableSend());
+                            char d[64];
+                            std::snprintf(d, sizeof d, "send=%d", send);
+                            event(t0Abs, "a_recover_applied", d);
+                            std::printf("recover_applied send=%d\n", send);
+                            A.host->publishOutputOn(true);
+                        } else {
+                            char d[64];
+                            std::snprintf(d, sizeof d, "reason=%s", reasonName(ra.reason));
+                            event(t0Abs, "a_recover_rejected", d);
+                        }
                     }
             }
         }
@@ -279,8 +369,13 @@ static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp
         // id every 500 ms until applied, and again after A reopens.
         if (aOpen && !bApplied && !bPending && steadyUs(nullptr) >= bNextTry) {
             bRecoverId = ++cmd;
-            bPending = B.eng->submitRecover(bRecoverId).outcome == Outcome::accepted;
-            bNextTry = steadyUs(nullptr) + 500000;
+            const auto res = B.eng->submitRecover(bRecoverId);
+            bPending = res.outcome == Outcome::accepted;
+            bNextTry = steadyUs(nullptr) + bRetryUs;
+            char d[96];
+            std::snprintf(d, sizeof d, "id=%llu outcome=%s reason=%s", (unsigned long long)bRecoverId,
+                          bPending ? "accepted" : "rejected", reasonName(res.reason));
+            event(t0Abs, "peer_b_recover_submitted", d);
         }
         const U now = steadyUs(nullptr);
         if (now >= nextLine) {
@@ -318,7 +413,13 @@ int main(int argc, char** argv) {
     unsigned daw = 256, margin = 0;
     float amp = 0.1f;
     double toneHz = 440;
-    bool monitor = false;
+    bool monitor = false, dawAxis = false;
+    std::vector<unsigned> dawSizes;
+    double dawPpm = 0;
+    U bRetryMs = 500;  // body mode: the virtual peer's Recover retry (test harness policy)
+    br::WakeMode wake = br::WakeMode::poll;
+    U guardUs = 300;
+    Jitter jitter;
     for (int i = 3; i < argc; ++i) {
         std::string kv = argv[i];
         const auto eq = kv.find('=');
@@ -334,6 +435,15 @@ int main(int argc, char** argv) {
         else if (k == "amp") amp = float(std::atof(v.c_str()));
         else if (k == "monitor") monitor = v == "1";
         else if (k == "tone_hz") toneHz = std::atof(v.c_str());
+        else if (k == "axis" && (v == "body" || v == "daw")) dawAxis = v == "daw";
+        else if (k == "daw_sizes") dawSizes = sizesOf(v);
+        else if (k == "b_retry_ms") bRetryMs = U(std::atoll(v.c_str()));
+        else if (k == "wake" && (v == "poll" || v == "event" || v == "hybrid"))
+            wake = v == "poll" ? br::WakeMode::poll : v == "event" ? br::WakeMode::event : br::WakeMode::hybrid;
+        else if (k == "guard_us") guardUs = U(std::atoll(v.c_str()));
+        else if (k == "daw_ppm") dawPpm = std::atof(v.c_str());
+        else if (k == "body_jitter_us") jitter.us = U(std::atoll(v.c_str()));
+        else if (k == "body_jitter_every") jitter.every = U(std::atoll(v.c_str()));
         else { std::fprintf(stderr, "unknown key %s\n", k.c_str()); return 2; }
     }
     if (mode != "bridge" && mode != "direct" && mode != "body") { std::fprintf(stderr, "mode=bridge|direct|body\n"); return 2; }
@@ -341,7 +451,7 @@ int main(int argc, char** argv) {
     if (!(amp > 0 && amp <= 0.25f) || daw < 16 || daw > 1024) { std::fprintf(stderr, "amp 0..0.25, daw 16..1024\n"); return 2; }
     const bool bridge = mode == "bridge";
     aoo_initialize();
-    if (mode == "body") return runBody(cfg, seconds, toneHz, amp);
+    if (mode == "body") return runBody(cfg, seconds, toneHz, amp, dawAxis, bRetryMs * 1000, wake);
     const U seeds[2]{1001, 2002};
     // Destroyed last: the engines' sessions (HostBackend) and the DAW use the mappings.
     br::SharedRegion bodyMap;
@@ -357,6 +467,8 @@ int main(int argc, char** argv) {
 #endif
     if (bridge) {
         if (!bodyMap.open(shm)) { std::fprintf(stderr, "shared memory\n"); return 2; }
+        dawSide.sizes = dawSizes;
+        dawSide.ppm = dawPpm;
         if (!dawSide.start(shm, daw, seeds[0], amp, monitor, seconds)) { std::fprintf(stderr, "plugin activate\n"); return 2; }
     }
     for (int i = 0; i < 2; ++i) {
@@ -369,7 +481,12 @@ int main(int argc, char** argv) {
         if (i == 0 && bridge) {
             br::HostOptions o;
             o.marginFrames = margin;
-            o.sleepUs = napThunk;
+            o.dawTime = dawAxis;
+            o.wake = wake;
+            o.wakeHandle = bodyMap.wakeHandle();
+            o.guardUs = guardUs;
+            o.sleepUs = jitter.every ? jitterThunk : napThunk;
+            o.sleepData = &jitter;
             o.threadInit = proAudio;
             s.host = std::make_unique<br::HostBackend>(bodyMap.get(), o);
             s.host->setTrace(&s.tr);  // the body's device axis: capture, handoff, output
@@ -458,11 +575,50 @@ int main(int argc, char** argv) {
     const auto stall = bridge ? A.host->stallCause() : br::StallCause::none;
     const unsigned Lframes = bridge ? A.host->latencyFrames() : 0;
     const U firstPos = bridge ? bodyMap.get()->hostFirstPos.load() : 0;
+    const U lateRecords = bridge ? A.host->lateRecords() : 0;
+    const double wakeP999 = bridge ? A.host->wake().q(0.999) : 0;
+    const U bodyCpu = bridge ? A.host->cpuUs() : 0, bodyWaits = bridge ? A.host->waits() : 0;
+    const U sigN = bridge ? bodyMap.get()->wakeSignals.load() : 0, sigSum = bridge ? bodyMap.get()->wakeSignalNsSum.load() : 0,
+            sigMax = bridge ? bodyMap.get()->wakeSignalNsMax.load() : 0;
+    const double slackP01 = bridge ? A.host->slack().q(0.01) : 0, slackP50 = bridge ? A.host->slack().q(0.5) : 0;
+    // 4.5.5j.1: each engine's device clock (RX fit) and A's time axis source.
+    for (int i = 0; i < 2; ++i) {  // 4.5.5j.1: each peer's receive stream state and its sender's TX state
+        const auto& e = *S[i]->eng;
+        const auto& p = e.peerStats(0);
+        std::printf("stream peer=%s rx_from_other arrivals=%llu aoo_lost=%llu aoo_gap=%llu gaps=%llu starves=%llu resyncs=%llu resets=%llu "
+                    "recover_ticks_max=%llu outage_ticks_max=%llu concealed=%llu | tx_zero=%llu tx_late=%llu tx_no_clock=%llu capture_dropped=%llu\n",
+                    S[i]->name, (unsigned long long)p.arrivals.load(), (unsigned long long)p.aooLost.load(), (unsigned long long)p.aooGap.load(),
+                    (unsigned long long)p.gaps.load(), (unsigned long long)p.starves.load(), (unsigned long long)p.resyncs.load(),
+                    (unsigned long long)p.resets.load(), (unsigned long long)p.recoverTicksMax.load(), (unsigned long long)p.outageTicksMax.load(),
+                    (unsigned long long)p.framesConcealed.load(), (unsigned long long)e.stats().txZero.load(), (unsigned long long)e.stats().txLate.load(),
+                    (unsigned long long)e.stats().txNoClock.load(), (unsigned long long)e.stats().captureDropped.load());
+    }
+    struct ClockInfo { double ppm; U steps, skipped, supplied, rejected, wakeLateMax, wakeLateTicks; };
+    ClockInfo clk[2];
+    for (int i = 0; i < 2; ++i) {
+        const auto& e = *S[i]->eng;
+        clk[i] = {(e.rxClock().rate() / 48000.0 - 1) * 1e6, e.rxClock().steps(), e.rxClock().skipped(), e.session().axisSupplied(),
+                  e.session().axisRejected(), e.stats().rxWakeLateMaxUs.load(), e.stats().rxWakeLateTicks.load()};
+    }
     for (auto* s : S) s->eng->close();
     if (bridge) dawSide.stop();
 
-    std::printf("config mode=%s seconds=%.0f lead=%u block=%u aoo_ms=%d daw=%u sizes_b=%s margin=%u amp=%g monitor=%d\n", mode.c_str(), seconds,
-                cfg.lead, cfg.block, cfg.aooBufferMs, daw, sb.c_str(), margin, double(amp), int(monitor));
+    std::printf("config mode=%s seconds=%.0f lead=%u block=%u aoo_ms=%d daw=%u sizes_b=%s margin=%u amp=%g monitor=%d axis=%s daw_sizes=%zu daw_ppm=%g "
+                "body_jitter_us=%llu every=%llu wake=%s\n", mode.c_str(), seconds, cfg.lead, cfg.block, cfg.aooBufferMs, daw, sb.c_str(), margin, double(amp),
+                int(monitor), dawAxis ? "daw" : "body", dawSizes.size(), dawPpm, (unsigned long long)jitter.us, (unsigned long long)jitter.every,
+                br::wakeName(wake));
+    for (int i = 0; i < 2; ++i)
+        std::printf("clock peer=%s ppm=%.2f steps=%llu skipped=%llu axis_supplied=%llu axis_rejected=%llu rx_wake_late_max_us=%llu rx_wake_late_ticks=%llu\n",
+                    S[i]->name, clk[i].ppm, (unsigned long long)clk[i].steps, (unsigned long long)clk[i].skipped,
+                    (unsigned long long)clk[i].supplied, (unsigned long long)clk[i].rejected, (unsigned long long)clk[i].wakeLateMax,
+                    (unsigned long long)clk[i].wakeLateTicks);
+    if (bridge) {
+        std::printf("deadline late_records=%llu slack_us p01=%.0f p50=%.0f\n", (unsigned long long)lateRecords, slackP01, slackP50);
+        std::printf("wake mode=%s p50=%.0f p95=%.0f p99=%.0f p999=%.0f max=%llu body_cpu_ms=%.1f body_cpu_pct=%.2f body_waits=%llu "
+                    "daw_signals=%llu daw_signal_ns_mean=%.0f max=%llu\n", br::wakeName(wake), wakeP50, wakeP95, wakeP99, wakeP999,
+                    (unsigned long long)wakeMax, double(bodyCpu) / 1e3, double(bodyCpu) / 1e4 / seconds, (unsigned long long)bodyWaits,
+                    (unsigned long long)sigN, sigN ? double(sigSum) / double(sigN) : 0.0, (unsigned long long)sigMax);
+    }
     if (bridge)
         std::printf("bridge latency_frames=%u latency_ms=%.3f up_wake_us p50=%.0f p95=%.0f p99=%.0f max=%llu underruns=%llu overflows=%llu "
                     "daw_calls=%llu daw_late_calls=%llu fault=%d stall=%s peak=%g over_ceiling=%llu\n",
@@ -480,6 +636,15 @@ int main(int argc, char** argv) {
     const auto ba = measure::analyse(outA, handA, B.tr.log[trace::ring], seeds[1], amp, from, to, 48000, 19200, kSearchCap);
     measure::print("e2e a->b", ab);
     measure::print("e2e b->a", ba);
+    {   // 4.5.5j.1 latency growth: p50 of the first and last third of the window.
+        const U third = (to - from) / 3;
+        const auto ab1 = measure::analyse(B.tr.output, B.tr.log[trace::handoff], ringA, seeds[0], amp, from, from + third, 48000, 19200, kSearchCap);
+        const auto ab3 = measure::analyse(B.tr.output, B.tr.log[trace::handoff], ringA, seeds[0], amp, to - third, to, 48000, 19200, kSearchCap);
+        const auto ba1 = measure::analyse(outA, handA, B.tr.log[trace::ring], seeds[1], amp, from, from + third, 48000, 19200, kSearchCap);
+        const auto ba3 = measure::analyse(outA, handA, B.tr.log[trace::ring], seeds[1], amp, to - third, to, 48000, 19200, kSearchCap);
+        std::printf("growth a->b first_p50=%.3f last_p50=%.3f delta_ms=%.3f lag=%ld..%ld b->a first_p50=%.3f last_p50=%.3f delta_ms=%.3f lag=%ld..%ld\n",
+                    ab1.p50, ab3.p50, ab3.p50 - ab1.p50, ab.lagMin, ab.lagMax, ba1.p50, ba3.p50, ba3.p50 - ba1.p50, ba.lagMin, ba.lagMax);
+    }
     if (bridge) {
         // The same two directions at the body's device (HostBackend callbacks):
         // the engine's own result; the difference to the lines above is the bridge.

@@ -29,6 +29,9 @@
 #include <atomic>
 #include <thread>
 #include <vector>
+#if defined(__linux__)
+#include <ctime>
+#endif
 
 namespace jamroom::bridge {
 
@@ -54,6 +57,24 @@ inline void preciseSleepUs(U us) noexcept {
 #endif
 }
 
+// 4.5.5j.1 CP3: how the body thread waits for the next record.
+//   poll    (4.5.5j default) a short timed sleep (pollUs) between ring checks
+//   event   wait for the plugin's wake signal (the DAW thread signals only
+//           while the body waits); eventTimeoutUs bounds a missed signal
+//   hybrid  predictive: sleep until shortly before the next record is due
+//           (previous record's DAW entry time + its duration - guardUs),
+//           then check every spinUs; no signal from the DAW thread
+enum class WakeMode { poll, event, hybrid };
+
+inline const char* wakeName(WakeMode w) noexcept {
+    switch (w) {
+        case WakeMode::poll: return "poll";
+        case WakeMode::event: return "event";
+        case WakeMode::hybrid: return "hybrid";
+    }
+    return "?";
+}
+
 struct HostOptions {
     // Sample rates at which the P2 engine has been verified. 44.1 kHz is
     // refused: the engine's AOO buffer arithmetic assumes 48 frames per ms
@@ -70,6 +91,16 @@ struct HostOptions {
     // Extra frames on the return path beyond one DAW block (0: the minimum,
     // L = max block). Trades latency for tolerance of late body wake-ups.
     unsigned marginFrames{0};        // a 1-channel capture gets (L+R)/2 (the engine is mono)
+    // 4.5.5j.1 time axis: true = the engine's device timeline uses the DAW's
+    // callback entry time of each record (rec.tUs), false = the time this
+    // body processes the record (4.5.5j). Deadlines and gates are the same in
+    // both: they use the body's own processing time.
+    bool dawTime{false};
+    WakeMode wake{WakeMode::poll};
+    void* wakeHandle{};          // event: SharedRegion::wakeHandle() (Windows)
+    U eventTimeoutUs{5000};      // event: longest wait for a signal
+    U guardUs{300};              // hybrid: wake this long before the predicted record
+    U spinUs{25};                // hybrid: ring check period after that
 };
 
 enum class StallCause { none, overflow, gap, underruns, noRecords };
@@ -129,6 +160,7 @@ public:
         actual.inputs = req.inputs;
         actual.exactInputs = true;
         first_ = true;
+        nextDueUs_ = 0;
         faulted_.store(false);
         stallCause_.store(StallCause::none);
         lastFault_.store(wl::DeviceFault::none);
@@ -163,8 +195,9 @@ public:
             thread_ = std::thread([this] {
                 if (o_.threadInit) o_.threadInit(o_.sleepData);
                 while (run_.load(std::memory_order_acquire)) {
-                    if (!pump()) sleep(o_.pollUs);
+                    if (!pump()) idle();
                 }
+                cpuUs_.store(threadCpuUs());
             });
         }
         return true;
@@ -209,7 +242,7 @@ public:
             const U w = r_->upWrite.load(std::memory_order_acquire);
             if (rd == w) break;
             const UpRecord& rec = r_->up[rd % kUpSlots];
-            const U epoch = rec.epoch, pos = rec.pos;
+            const U epoch = rec.epoch, pos = rec.pos, tUs = rec.tUs;  // copied: the slot is reused once upRead moves
             const std::uint32_t n = rec.n, flags = rec.flags;
             if (epoch != served_) {
                 r_->hostStale.fetch_add(1, std::memory_order_relaxed);
@@ -254,6 +287,7 @@ public:
             const float* ins[2]{inputs_ == 1 && o_.downmixMono ? mono_ : in_[0], in_[1]};
             const U devFrame = expected_ - r_->hostFirstPos.load(std::memory_order_relaxed);
             if (trace_ && inputs_ > 0) trace_->log[wl::trace::capture].add(wl::trace::nowNs(), devFrame, n);
+            if (o_.dawTime) sink_->entryTime(tUs);  // before capture/render of this callback
             if (inputs_ > 0) sink_->capture(ins, inputs_, int(n));
             float* outs[2]{out_[0], out_[1]};
             sink_->render(outs, 2, int(n));
@@ -269,7 +303,16 @@ public:
             r_->hostRecords.fetch_add(1, std::memory_order_relaxed);
             // Up-path wake latency: the plugin's callback entry to now.
             const U t = nowUs();
-            wake_.add(t >= rec.tUs ? t - rec.tUs : 0);
+            wake_.add(t >= tUs ? t - tUs : 0);
+            // 4.5.5j.1: the return-path deadline. The plugin reads position
+            // pos + L about L frames after this record's callback began (exact
+            // for fixed blocks; variable blocks read it at the call covering
+            // pos + L). A record whose output was written after that played
+            // as an underrun: counted here as a miss, never as on time.
+            nextDueUs_ = tUs + U(double(n) * 1e6 / double(rate_));  // hybrid wake: the next record's expected entry
+            const U due = tUs + U(double(L_) * 1e6 / double(rate_));
+            if (t > due) { lateRecords_.fetch_add(1, std::memory_order_relaxed); slack_.add(0); }
+            else slack_.add(due - t);
             lastRecordUs_ = t;
             ++handled;
         }
@@ -333,7 +376,14 @@ public:
         void clear() noexcept { std::fill(h.begin(), h.end(), 0); n = maxUs = 0; }
     };
     const Hist& wake() const noexcept { return wake_; }
-    void clearWake() noexcept { wake_.clear(); }
+    void clearWake() noexcept { wake_.clear(); wakeClearSlack(); }
+    // 4.5.5j.1: time left before the return-path deadline when each record's
+    // output was written (0 = missed), and the records that missed it.
+    const Hist& slack() const noexcept { return slack_; }
+    // 4.5.5j.1 CP3: the backend thread's CPU time (us, after stop) and waits made.
+    U cpuUs() const noexcept { return cpuUs_.load(); }
+    U waits() const noexcept { return waits_.load(); }
+    U lateRecords() const noexcept { return lateRecords_.load(); }
 
 private:
     bool refuse(Refusal r) noexcept {
@@ -356,8 +406,51 @@ private:
         return 0;
     }
     void sleep(U us) noexcept {
+        waits_.fetch_add(1, std::memory_order_relaxed);
         if (o_.sleepUs) o_.sleepUs(o_.sleepData, us);
         else preciseSleepUs(us);
+    }
+    // 4.5.5j.1 CP3: wait for the next record (backend thread; nothing handled in the last pass).
+    void idle() noexcept {
+        switch (o_.wake) {
+            case WakeMode::poll: sleep(o_.pollUs); return;
+            case WakeMode::event: {
+                if (!wakeSupported(o_.wakeHandle)) { sleep(o_.pollUs); return; }
+                const std::uint32_t seen = r_->upSignal.load(std::memory_order_seq_cst);
+                r_->hostWaiting.store(1, std::memory_order_seq_cst);
+                // Re-check after announcing the wait: a record written before
+                // the store above is handled now, one after it signals.
+                if (r_->upRead.load(std::memory_order_relaxed) == r_->upWrite.load(std::memory_order_seq_cst)) {
+                    waits_.fetch_add(1, std::memory_order_relaxed);
+                    waitSignal(*r_, o_.wakeHandle, seen, o_.eventTimeoutUs);
+                }
+                r_->hostWaiting.store(0, std::memory_order_relaxed);
+                return;
+            }
+            case WakeMode::hybrid: {
+                const U now = nowUs();
+                const U due = nextDueUs_ > o_.guardUs ? nextDueUs_ - o_.guardUs : 0;
+                // Far from the predicted record: one timed sleep to just before it
+                // (at most recordStaleUs / 4, so a stalled DAW is still detected).
+                if (nextDueUs_ && due > now + o_.spinUs) sleep(std::min<U>(due - now, o_.recordStaleUs / 4));
+                else sleep(o_.spinUs);
+                return;
+            }
+        }
+    }
+    static U threadCpuUs() noexcept {
+#ifdef _WIN32
+        FILETIME c, e, k, u;
+        if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return 0;
+        const auto v = [](FILETIME f) { return (U(f.dwHighDateTime) << 32 | f.dwLowDateTime) / 10; };
+        return v(k) + v(u);
+#elif defined(__linux__)
+        timespec ts{};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0;
+        return U(ts.tv_sec) * 1000000 + U(ts.tv_nsec) / 1000;
+#else
+        return 0;
+#endif
     }
 
     Region* r_{};
@@ -382,7 +475,10 @@ private:
     float in_[kChannels][kMaxBlock]{};
     float mono_[kMaxBlock]{};
     float out_[kChannels][kMaxBlock]{};
-    Hist wake_;
+    Hist wake_, slack_;
+    std::atomic<U> lateRecords_{}, cpuUs_{}, waits_{};
+    U nextDueUs_{};
+    void wakeClearSlack() noexcept { slack_.clear(); lateRecords_.store(0); }
 };
 
 }  // namespace jamroom::bridge

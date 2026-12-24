@@ -10,6 +10,7 @@
 // against the body thread on the wall clock.
 #include "bridge/HostBackend.hpp"
 #include "device/DeviceSession.hpp"
+#include "device/DeviceTimeline.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -809,14 +810,17 @@ static void crash() {
 // Real time: a DAW-like thread calls the plugin every block period; the body
 // runs its own thread (polling). Measures the up-path wake latency (plugin
 // callback entry -> body processing), underruns, overflows and integrity.
-static int realtime(int B, double seconds, unsigned margin) {
+static int realtime(int B, double seconds, unsigned margin, WakeMode wake) {
     Pair pr("rt");
     BridgeClient c(pr.plugin.get(), 100);
     c.setMonitorInput(false);
+    c.setWakeHandle(pr.plugin.wakeHandle());
     CHECK(c.activate(48000, B, 2, true));
     HostOptions o;
     o.underrunFault = 0;  // count, do not fault: this measures the bridge alone
     o.marginFrames = margin;
+    o.wake = wake;
+    o.wakeHandle = pr.body.wakeHandle();
     const U L = U(B) + margin;
     HostBackend h(pr.body.get(), o);
     EchoSink sink;
@@ -859,6 +863,13 @@ static int realtime(int B, double seconds, unsigned margin) {
     daw.join();
     h.stop();
     const auto& w = h.wake();
+    const auto* rg = pr.body.get();
+    std::printf("realtime wake=%s p999=%.0f body_cpu_pct=%.2f body_waits=%llu daw_signals=%llu daw_signal_ns_mean=%.0f max=%llu late_records=%llu\n",
+                wakeName(wake), w.q(0.999), double(h.cpuUs()) / 1e4 / seconds, (unsigned long long)h.waits(),
+                (unsigned long long)rg->wakeSignals.load(), rg->wakeSignals.load() ? double(rg->wakeSignalNsSum.load()) / double(rg->wakeSignals.load()) : 0.0,
+                (unsigned long long)rg->wakeSignalNsMax.load(), (unsigned long long)h.lateRecords());
+    // Poll and hybrid make no system call on the DAW thread.
+    if (wake != WakeMode::event) CHECK(rg->wakeSignals.load() == 0);
     std::printf("realtime margin=%u ", margin);
     std::printf("realtime B=%d seconds=%.0f calls=%llu records=%llu bridge_latency_frames=%u (%.3f ms) up_wake_us p50=%.0f p95=%.0f p99=%.0f max=%llu "
                 "underruns=%llu overflows=%llu daw_late_calls=%llu checked=%llu wrong_pcm=%llu fault=%d stall=%s\n",
@@ -875,6 +886,67 @@ static int realtime(int B, double seconds, unsigned margin) {
     CHECK(lateCalls * 100 <= calls);
     CHECK(!h.faulted());
     return 0;
+}
+
+// 4.5.5j.1 CP1: the DAW's callback entry time on the engine's device time
+// axis. A supplied time is used on the axis only, and only if it is not in
+// the future and not older than the previous point; the deadline of the
+// callback stays the body's own processing time, and a record handled after
+// its return-path deadline (DAW entry + L) counts as late, never on time.
+static void timeAxis() {
+    for (int daw = 0; daw < 2; ++daw) {
+        Pair pr(daw ? "axisd" : "axisb");
+        BridgeClient c(pr.plugin.get(), 80);
+        CHECK(c.activate(48000, 128, 2, true));
+        HostOptions o;
+        o.manual = true;
+        o.dawTime = daw == 1;
+        HostBackend h(pr.body.get(), o);
+        wl::DeviceSession s(h, jamroom::audio::MonotonicClock{nullptr, [](void*) noexcept { return nowUs(); }});
+        wl::DeviceTimeline tl;
+        s.setTimeline(&tl);
+        CHECK(s.open(req()) == wl::OpenError::none);
+        Daw d(128);
+        Region& r = *pr.body.get();
+        const auto lastRecord = [&]() -> UpRecord& { return r.up[(r.upWrite.load() - 1) % kUpSlots]; };
+        // 1. Normal records: the axis point is the DAW entry (daw) or the processing time (body).
+        d.call(c, 128);
+        const U t1 = lastRecord().tUs;
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        const U before = nowUs();
+        h.pump();
+        wl::DeviceTimeline::Point p{};
+        CHECK(tl.read(p) && p.frames == 0);
+        if (daw) CHECK(p.us == t1);
+        else CHECK(p.us >= before);
+        // 2. A record whose DAW entry lies far in the past (but after the
+        // previous point): late against its deadline, and never "on time".
+        d.call(c, 128);
+        const U lateBefore = h.lateRecords();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));  // > L (2.667 ms) after the entry
+        h.pump();
+        CHECK(h.lateRecords() == lateBefore + 1);
+        // 3. A supplied time in the future (untrusted value) is rejected: the axis keeps the processing time.
+        d.call(c, 128);
+        lastRecord().tUs = nowUs() + 1000000;
+        const U before3 = nowUs();
+        h.pump();
+        CHECK(tl.read(p) && p.frames == 256);
+        CHECK(p.us >= before3 && p.us < before3 + 500000);
+        // 4. A supplied time older than the previous point is rejected (the axis never runs backwards).
+        d.call(c, 128);
+        lastRecord().tUs = 1;
+        h.pump();
+        wl::DeviceTimeline::Point q{};
+        CHECK(tl.read(q) && q.frames == 384 && q.us >= p.us);
+        if (daw) CHECK(s.axisSupplied() == 2 && s.axisRejected() == 2);
+        else CHECK(s.axisSupplied() == 0 && s.axisRejected() == 0);
+        // The output stays locked (no Recover): the axis changes nothing of the gates.
+        CHECK(s.handedOff() == 0);
+        std::printf("time_axis axis=%s supplied=%llu rejected=%llu late_records=%llu\n", daw ? "daw" : "body",
+                    (unsigned long long)s.axisSupplied(), (unsigned long long)s.axisRejected(), (unsigned long long)h.lateRecords());
+        s.close();
+    }
 }
 
 int main(int argc, char** argv) {
@@ -898,7 +970,12 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
     else if (k == "crash") crash();
 #endif
-    else if (k.rfind("realtime_", 0) == 0) realtime(std::atoi(k.c_str() + 9), argc > 2 ? std::atof(argv[2]) : 5, argc > 3 ? unsigned(std::atoi(argv[3])) : 0u);
+    else if (k == "time_axis") timeAxis();
+    else if (k.rfind("realtime_", 0) == 0) {
+        const std::string w = argc > 4 ? argv[4] : "poll";
+        realtime(std::atoi(k.c_str() + 9), argc > 2 ? std::atof(argv[2]) : 5, argc > 3 ? unsigned(std::atoi(argv[3])) : 0u,
+                 w == "event" ? WakeMode::event : w == "hybrid" ? WakeMode::hybrid : WakeMode::poll);
+    }
     else { std::fprintf(stderr, "unknown case %s\n", k.c_str()); return 2; }
     std::printf("%s %s\n", k.c_str(), failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

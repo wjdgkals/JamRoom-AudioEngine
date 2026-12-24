@@ -20,8 +20,11 @@
 // plugin instance owns the bridge at a time (claim token).
 //
 // Real-time side (BridgeClient::process, the DAW audio thread): no
-// allocation, lock, wait, system call, file/console output or socket. The
-// body side runs on its own (non-DAW) thread (HostBackend).
+// allocation, lock, wait, file/console output or socket, and no system call
+// unless the body asks for a wake signal (4.5.5j.1 research, event wake): then
+// one non-blocking kernel signal per record (Linux FUTEX_WAKE, Windows
+// SetEvent), only while the body is waiting. The body side runs on its own
+// (non-DAW) thread (HostBackend).
 //
 // Trust: the region is shared by processes of the same user. Both sides
 // treat what they read as untrusted: frame counts are clamped, non-finite
@@ -47,6 +50,11 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <ctime>
+#endif
 #endif
 
 namespace jamroom::bridge {
@@ -54,7 +62,7 @@ namespace jamroom::bridge {
 using U = std::uint64_t;
 
 inline constexpr std::uint32_t kMagic = 0x4A524231;  // "JRB1"
-inline constexpr std::uint32_t kVersion = 1;
+inline constexpr std::uint32_t kVersion = 2;  // 2: 4.5.5j.1 wake signal fields
 inline constexpr int kChannels = 2;                  // the bridge is stereo end to end
 inline constexpr std::uint32_t kMaxBlock = 1024;     // = the engine's maxFrames
 inline constexpr std::uint32_t kUpSlots = 32;
@@ -105,6 +113,10 @@ struct alignas(64) Region {
     std::atomic<U> pluginPos;         // next position the plugin reads (its epoch's axis)
     std::atomic<U> upOverflow, downUnderrun, downCopied, callbacks, zeroCalls, busyInstances;
     std::atomic<U> recoverRequests, stopRequests;  // user actions in the plugin UI (counters)
+    // 4.5.5j.1 wake signal: bumped after every record (a futex word on Linux);
+    // signals sent while the body waited, and their cost on the DAW thread.
+    std::atomic<std::uint32_t> upSignal;
+    std::atomic<U> wakeSignals, wakeSignalNsSum, wakeSignalNsMax;
     // body side
     alignas(64) std::atomic<U> hostEpoch;
     std::atomic<U> hostBeatUs;
@@ -112,6 +124,7 @@ struct alignas(64) Region {
     std::atomic<std::uint32_t> hostRefusal, hostRefusedRate;  // why the body did not open (HostBackend Refusal), for the plugin UI
     std::atomic<std::uint32_t> hostOutputOn;  // the body's output gate (1 after an applied Recover), for the plugin UI only
     std::atomic<U> hostFirstPos, hostRecords, hostStale, hostGaps;
+    std::atomic<std::uint32_t> hostWaiting;  // 4.5.5j.1: 1 while the body waits for a wake signal
     // up ring (SPSC: plugin writes upWrite, body writes upRead)
     alignas(64) std::atomic<U> upWrite;
     alignas(64) std::atomic<U> upRead;
@@ -162,6 +175,8 @@ public:
         }
         void* p = MapViewOfFile(map_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Region));
         if (!p) { close(); return false; }
+        // 4.5.5j.1 wake signal (auto-reset; either side may create it).
+        wake_ = CreateEventA(nullptr, FALSE, FALSE, (full + "-up").c_str());
 #else
         const std::string full = "/" + name;
         int fd = create ? shm_open(full.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600) : -1;
@@ -200,7 +215,9 @@ public:
 #ifdef _WIN32
         if (region_) UnmapViewOfFile(region_);
         if (map_) CloseHandle(map_);
+        if (wake_) CloseHandle(wake_);
         map_ = nullptr;
+        wake_ = nullptr;
 #else
         if (region_) munmap(region_, sizeof(Region));
 #endif
@@ -218,6 +235,15 @@ public:
 
     Region* get() const noexcept { return region_; }
     bool created() const noexcept { return created_; }
+    // 4.5.5j.1: the wake signal object (Windows event handle; null on POSIX,
+    // where the futex word in the region is the signal).
+    void* wakeHandle() const noexcept {
+#ifdef _WIN32
+        return wake_;
+#else
+        return nullptr;
+#endif
+    }
 
 private:
     static void sleepMs(int ms) {
@@ -232,8 +258,51 @@ private:
     std::string name_;
 #ifdef _WIN32
     HANDLE map_{};
+    HANDLE wake_{};
 #endif
 };
+
+// 4.5.5j.1 wake signal. signalBody: the DAW thread, non-blocking. waitSignal:
+// the body thread, until `seen` != upSignal or the timeout.
+inline bool wakeSupported(void* handle) noexcept {
+#ifdef _WIN32
+    return handle != nullptr;
+#elif defined(__linux__)
+    (void)handle;
+    return true;
+#else
+    (void)handle;
+    return false;
+#endif
+}
+inline void signalBody(Region& r, void* handle) noexcept {
+#ifdef _WIN32
+    (void)r;
+    if (handle) SetEvent(HANDLE(handle));
+#elif defined(__linux__)
+    (void)handle;
+    syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&r.upSignal), FUTEX_WAKE, 1, nullptr, nullptr, 0);
+#else
+    (void)r;
+    (void)handle;
+#endif
+}
+inline void waitSignal(Region& r, void* handle, std::uint32_t seen, U timeoutUs) noexcept {
+#ifdef _WIN32
+    (void)r;
+    (void)seen;
+    if (handle) WaitForSingleObject(HANDLE(handle), DWORD((timeoutUs + 999) / 1000));
+#elif defined(__linux__)
+    (void)handle;
+    timespec ts{time_t(timeoutUs / 1000000), long(timeoutUs % 1000000) * 1000};
+    syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&r.upSignal), FUTEX_WAIT, seen, &ts, nullptr, 0);
+#else
+    (void)r;
+    (void)handle;
+    (void)seen;
+    (void)timeoutUs;
+#endif
+}
 
 inline const char* defaultName() noexcept { return "jamroom-bridge-v1"; }
 
@@ -363,6 +432,8 @@ public:
         }
         return s;
     }
+    // Non-RT, before activate: the wake signal object (SharedRegion::wakeHandle).
+    void setWakeHandle(void* h) noexcept { wake_ = h; }
     U epoch() const noexcept { return epoch_; }
     U position() const noexcept { return pos_; }
     bool owner() const noexcept { return owner_; }
@@ -417,6 +488,18 @@ public:
                 }
                 rec.flags = flags;
                 r_->upWrite.store(w + 1, std::memory_order_release);
+                // 4.5.5j.1: wake the body only if it waits for a signal
+                // (event wake). Sequentially consistent with the body's
+                // hostWaiting store and ring re-check: no lost wake-up.
+                r_->upSignal.fetch_add(1, std::memory_order_seq_cst);
+                if (r_->hostWaiting.load(std::memory_order_seq_cst)) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    signalBody(*r_, wake_);
+                    const U ns = U(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                    r_->wakeSignals.fetch_add(1, std::memory_order_relaxed);
+                    r_->wakeSignalNsSum.fetch_add(ns, std::memory_order_relaxed);
+                    if (ns > r_->wakeSignalNsMax.load(std::memory_order_relaxed)) r_->wakeSignalNsMax.store(ns, std::memory_order_relaxed);
+                }
             } else {
                 r_->upOverflow.fetch_add(1, std::memory_order_relaxed);
             }
@@ -509,6 +592,7 @@ private:
 
     Region* r_{};
     U token_{};
+    void* wake_{};  // 4.5.5j.1 wake signal object (Windows event; unused on POSIX)
     bool owner_{}, oversize_{};
     std::atomic<bool> offline_{false};  // setNonRealtime may come from another host thread
     std::uint32_t rate_{}, maxBlock_{};

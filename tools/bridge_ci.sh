@@ -54,7 +54,9 @@ fi
 kill $bp 2>/dev/null; sleep 1; kill -9 $bp 2>/dev/null; wait $bp 2>/dev/null
 step host_body_gone "$HOST" "$VST" nobody 3
 note "body log (events)"
-grep -v '^status' body.log | sort | uniq -c | sort -rn | head -40
+grep -v -e '^status' -e '^event' body.log | sort | uniq -c | sort -rn | head -40
+note "body recover sequence (4.5.5j.1: abs_us is the clock of the hosts' recover lines)"
+grep '^event' body.log | head -200
 grep '^status' body.log | tail -3
 echo "bridge_ci_failed_steps=$fails"
 [ $fails -eq 0 ]

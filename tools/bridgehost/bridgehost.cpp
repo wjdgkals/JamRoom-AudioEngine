@@ -69,6 +69,9 @@ int main(int argc, char** argv) {
     double remoteEnergy = 0, maxAbs = 0;
     bool pressed = false;
     br::U recoverAtCall = ~br::U(0);
+    // 4.5.5j.1: absolute times (the system-wide monotonic clock the body's
+    // `event` lines use): Recover pressed, first call with remote PCM.
+    br::U pressUs = 0, firstRemoteUs = 0, firstRemoteCall = 0;
     while (true) {
         const br::U due = start + br::U(double(calls) * periodUs);
         while (br::nowUs() + 1000 < due) br::preciseSleepUs(300);
@@ -80,7 +83,9 @@ int main(int argc, char** argv) {
             buf.setSample(1, i, 0.5f * x);  // right at half level: tells the channels apart (an inverted
                                             // right would cancel in the engine's mono downmix (L+R)/2)
         }
+        const br::U callUs = br::nowUs();
         plugin->processBlock(buf, midi);
+        const br::U remoteBefore = remoteFrames;
         for (int i = 0; i < block; ++i) {
             const float x = ident(f + br::U(i));
             const float l = buf.getSample(0, i), r = buf.getSample(1, i);
@@ -90,12 +95,14 @@ int main(int argc, char** argv) {
             if (dl == 0.f && dr == 0.f) ++dryExact;
             else { ++remoteFrames; remoteEnergy += double(dl) * dl + double(dr) * dr; }
         }
+        if (pressed && !firstRemoteUs && remoteFrames > remoteBefore) { firstRemoteUs = callUs; firstRemoteCall = calls; }
         f += br::U(block);
         ++calls;
         const double t = double(calls) * periodUs / 1e6;
         if (phase == "recover" && !pressed && t >= 2.0 && mapped) {
             pressed = true;
             recoverAtCall = calls;
+            pressUs = br::nowUs();
             map.get()->recoverRequests.fetch_add(1);  // the plugin's Recover button
         }
         if (t >= seconds) break;
@@ -117,7 +124,11 @@ int main(int argc, char** argv) {
                                       rg && rg->recoverRequests.load() > 0;  // remote tone after Recover
     else if (phase == "rate") ok = remoteFrames == 0 && (!rg || rg->hostRefusal.load() == 2);  // refused at 44.1 kHz: dry only
     else if (phase == "nobody") ok = remoteFrames == 0;
-    (void)recoverAtCall;
+    if (phase == "recover")
+        std::printf("recover press_abs_us=%llu first_remote_abs_us=%llu press_to_remote_ms=%.3f press_call=%llu first_remote_call=%llu\n",
+                    (unsigned long long)pressUs, (unsigned long long)firstRemoteUs,
+                    firstRemoteUs ? double(firstRemoteUs - pressUs) / 1e3 : -1.0, (unsigned long long)recoverAtCall,
+                    (unsigned long long)firstRemoteCall);
     std::printf("verdict %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 3;
 }

@@ -75,6 +75,14 @@ public:
     // Stage 4.5.4b: the captured input of the same callback, called before
     // render() on the driver thread (full duplex). Default: ignored.
     virtual void capture(const float* const* ins, int channels, int frames) noexcept { (void)ins; (void)channels; (void)frames; }
+    // Stage 4.5.5j.1: a backend whose callbacks are relayed (the DAW bridge)
+    // may supply the time the real device callback was entered, on the
+    // session clock, before capture()/render() of that callback. It is used
+    // only for the device time axis (DeviceTimeline) and only if it is not
+    // in the future and not older than the previous axis point; the block
+    // deadline and every output gate keep using this callback's own entry
+    // time. Direct backends (ASIO, WASAPI, virtual devices) never call it.
+    virtual void entryTime(std::uint64_t us) noexcept { (void)us; }
 protected:
     ~DeviceSink() = default;
 };
@@ -172,6 +180,8 @@ public:
         running_.store(false);
         // Stage 4.5.3b: every open (restart, format change) is a new device time axis.
         if (timeline_) timeline_->begin(++timelineGeneration_, actual.rate);
+        suppliedSet_ = false;
+        lastAxisUs_ = 0;
         if (!backend_.start(*this) || !running_.load()) {
             closing_.store(true);
             backend_.stop();
@@ -231,6 +241,9 @@ public:
     const Negotiated& negotiated() const noexcept { return negotiated_; }
     const DeviceRequest& request() const noexcept { return request_; }
     std::uint64_t handedOff() const noexcept { return handedOff_.load(); }
+    // 4.5.5j.1: supplied entry times used for / rejected from the time axis.
+    std::uint64_t axisSupplied() const noexcept { return axisSupplied_.load(); }
+    std::uint64_t axisRejected() const noexcept { return axisRejected_.load(); }
     // Owner thread. Safety revision of the last block handed to the driver, 0
     // if the last callback ended silent, the device is not open or faulted, or
     // that delivery is older than the stall limit (statusFreshUs if unset).
@@ -324,6 +337,11 @@ private:
         record(reason);
     }
 
+    void entryTime(std::uint64_t us) noexcept override {
+        suppliedUs_ = us;
+        suppliedSet_ = true;
+    }
+
     // Input of an open, running, fault-free device with exactly the opened
     // channels; anything else is dropped (the render of the same callback
     // records the fault).
@@ -375,7 +393,21 @@ private:
         packet_.stamp = {device_.authority().context, ++number_, position_, n};
         // The entry time is this callback's start: pair it with the frame
         // position before this callback (same boundary). Atomics only.
-        if (timeline_) timeline_->publish(position_, entry);
+        // 4.5.5j.1: a supplied entry time (relayed callbacks) replaces it on
+        // the axis only; `start` and the deadline above stay this callback's.
+        std::uint64_t axisAt = entry;
+        if (suppliedSet_) {
+            if (suppliedUs_ <= entry && suppliedUs_ >= lastAxisUs_) {
+                axisAt = suppliedUs_;
+                axisSupplied_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                axisRejected_.fetch_add(1, std::memory_order_relaxed);
+            }
+            suppliedSet_ = false;
+        }
+        if (axisAt < lastAxisUs_) axisAt = lastAxisUs_;  // never backwards (a rejected point after supplied ones)
+        lastAxisUs_ = axisAt;
+        if (timeline_) timeline_->publish(position_, axisAt);
         position_ += n;
         for (std::size_t s = 0; s < sources_; ++s) packet_.ready[s] = false;
         packet_.deadlineUs = start + n * 1000000ULL / static_cast<std::uint64_t>(negotiated_.rate);
@@ -430,6 +462,9 @@ private:
     CaptureFeed capture_{};
     std::uint64_t captureAt_{0};  // driver thread only: capture() entry of this callback
     bool captureSeen_{false};
+    std::uint64_t suppliedUs_{0}, lastAxisUs_{0};  // driver thread only (4.5.5j.1)
+    bool suppliedSet_{false};
+    std::atomic<std::uint64_t> axisSupplied_{}, axisRejected_{};
     VirtualDevice device_;
     DeviceRequest request_{};
     Negotiated negotiated_{};

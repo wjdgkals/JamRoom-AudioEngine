@@ -23,6 +23,10 @@ on:
         description: Stage 4.5.5j JamRoom Bridge VST3 plugin, pluginval, two-process bridge and benches (bridge.yml)
         type: boolean
         default: false
+      bridge_bench:
+        description: "Stage 4.5.5j.1 bridge bench: SECONDS|DAW blocks|variants (mode[:key=value,...])"
+        type: string
+        default: "30|256 128 64|direct bridge bridge:axis=daw bridge:wake=hybrid bridge:wake=event"
 
 permissions:
   contents: read
@@ -85,3 +89,4 @@ jobs:
     uses: ./.github/workflows/bridge.yml
     with:
       os_list: '["windows-2022"]'
+      bench: ${{ inputs.bridge_bench }}

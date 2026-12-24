@@ -35,6 +35,7 @@ public:
         juce::Random rng;
         const auto token = (br::U(std::uint32_t(rng.nextInt())) << 32) ^ br::U(std::uint32_t(rng.nextInt())) ^ br::U(reinterpret_cast<std::uintptr_t>(this));
         if (mapped_) client_ = std::make_unique<br::BridgeClient>(map_.get(), token);
+        if (client_) client_->setWakeHandle(map_.wakeHandle());  // 4.5.5j.1: signalled only while a body waits
         setLatencySamples(0);
     }
     ~BridgeProcessor() override { if (client_) client_->deactivate(); }

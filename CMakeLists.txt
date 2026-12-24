@@ -144,7 +144,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     target_link_libraries(bridge_test PRIVATE jae_bridge)
     target_compile_options(bridge_test PRIVATE ${jae_warnings})
     set(jae_bridge_cases integrity_fixed integrity_variable stereo rates restart_epoch offline stop_resume body_restart
-        multi_instance overflow_underrun ceiling safety_stop session oversize_in_place bypass mode_switch)
+        multi_instance overflow_underrun ceiling safety_stop session oversize_in_place bypass mode_switch time_axis)
     if(NOT WIN32)
         list(APPEND jae_bridge_cases crash)
     endif()
@@ -154,6 +154,11 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     foreach(b 64 128 256)
         add_test(NAME bridge_realtime_${b} COMMAND bridge_test realtime_${b} 5)
         set_tests_properties(bridge_realtime_${b} PROPERTIES LABELS realtime)
+    endforeach()
+    # 4.5.5j.1 CP3: the body's event and hybrid wake (poll is the cases above).
+    foreach(w event hybrid)
+        add_test(NAME bridge_realtime_128_${w} COMMAND bridge_test realtime_128 5 0 ${w})
+        set_tests_properties(bridge_realtime_128_${w} PROPERTIES LABELS realtime)
     endforeach()
 
     # P2 engine: deterministic virtual-time suite (real AOO over loopback UDP).

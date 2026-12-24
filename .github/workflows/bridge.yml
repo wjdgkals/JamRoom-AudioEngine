@@ -17,9 +17,9 @@ on:
       os_list:
         type: string
         default: '["ubuntu-24.04", "windows-2022"]'
-      bench_seconds:
+      bench:  # 4.5.5j.1: SECONDS|DAW blocks|variants; a variant is mode[:key=value,...]
         type: string
-        default: "30"
+        default: "30|256 128 64|direct bridge bridge:axis=daw bridge:wake=hybrid bridge:wake=event"
 
 permissions:
   contents: read
@@ -88,13 +88,16 @@ jobs:
           set +e +o pipefail  # every run is executed and recorded, failures included
           rc=0
           exe=$(find build -type f \( -name p2bridge -o -name p2bridge.exe \) -not -path '*/CMakeFiles/*' | head -1)
-          for c in "256 2 10" "128 3 5" "64 4 5"; do
-            set -- $c
-            for m in bridge direct; do
-              echo "== $m block=$1 lead=$2 aoo_ms=$3" | tee -a bench.log
-              "$exe" --allow-loopback-and-recover ${{ inputs.bench_seconds }} mode=$m daw=$1 sizes_b=$1 block=$1 lead=$2 aoo_ms=$3 2>&1 | tee -a bench.log | grep -E '^(e2e|body|bridge_cost|self|peer|verdict)'
+          IFS='|' read -r secs sizes variants <<< "${{ inputs.bench }}"
+          echo "bench seconds=$secs sizes=$sizes variants=$variants" | tee -a bench.log
+          for b in $sizes; do
+            case $b in 256) lead=2; aoo=10;; 128) lead=3; aoo=5;; *) lead=4; aoo=5;; esac
+            for v in $variants; do
+              m=${v%%:*}; extra=""; [ "$v" != "$m" ] && extra=$(echo "${v#*:}" | tr ',' ' ')
+              echo "== $v block=$b lead=$lead aoo_ms=$aoo" | tee -a bench.log
+              "$exe" --allow-loopback-and-recover $secs mode=$m daw=$b sizes_b=$b block=$b lead=$lead aoo_ms=$aoo $extra 2>&1 | tee -a bench.log | grep -E '^(e2e|body|bridge_cost|bridge |self|peer|stream|clock|deadline|wake|growth|verdict)'
               r=${PIPESTATUS[0]}
-              echo "run=${m}_$1 rc=$r" | tee -a bench.log
+              echo "run=${v}_$b rc=$r" | tee -a bench.log
               [ $r -eq 0 ] || rc=1
             done
           done
