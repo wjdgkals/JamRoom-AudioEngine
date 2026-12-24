@@ -1,5 +1,5 @@
-state=held
-holder=run-20261224-1344
-started=2026-12-24T13:44:02Z
-heartbeat=2026-12-24T14:03:40Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261224-1344 2026-12-24T14:04:20Z BL-026 분류(회귀 근거 없음), 진단·시험 추가, CI 51600592252·51600595891 진행 중
