@@ -31,6 +31,7 @@
 | D-023 | AOO `source_desc::process()`가 재생 큐가 비면 받은 블록을 직접 옮긴다(버그 수정, 기본 경로). AOO를 별도 네트워크 스레드로 쓰면 잠금이 필요하다(엔진은 RX 작업자 하나) | `docs/SILENCE_BL001.md` 2절, `cmake/AooPatch.cmake` | BL-001 |
 | D-024 | `leadSlack`: 데이터가 늦으면 리드 여유 안에서 RX 틱을 미룬다. 연구 옵션, 기본 꺼짐 | 같은 문서 3절 | BL-001 |
 | D-025 | 점유 보정 모드 3(과잉만큼 정량 배출 뒤 대기). 연구 옵션. 기본은 모드 1 유지, 전환은 APR-003 | `docs/SILENCE_BL001.md` 4절, `guard-dose` | BL-001 |
+| D-026 | `txLateBlocks`: 마감을 조금(최대 `lead`블록) 넘긴 송신 블록은 0 대신 PCM을 보낸다. 전송 시각·순서가 같아 지연은 변하지 않는다. 연구 옵션, 기본 꺼짐 | `docs/SILENCE_BL001.md` 7절, `txlate-*` | BL-019 |
 
 ## 2. 사용자 승인 기록
 

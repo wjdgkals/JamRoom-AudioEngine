@@ -2304,8 +2304,8 @@ int main(int argc, char** argv) {
     // 0.5 s; its device goes on. The receiver absorbs the delay (leadSlack), but
     // by default the blocks past their deadline carry zeros. `txLate` keeps
     // their PCM: same packets, same times, so the same delay.
-    struct TxLateResult { U zeroed{}, sent{}, maxUs{}, ends{}, blocks{}, notReady{}; PerSource heard{}; std::vector<float> left; };
-    const auto txLateRun = [](unsigned block, unsigned lead, double ms, unsigned txLate, bool sendOff = false) {
+    struct TxLateResult { U zeroed{}, sent{}, maxUs{}, ends{}, blocks{}, notReady{}; PerSource heard{}, after{}; std::vector<float> left; };
+    const auto txLateRun = [](unsigned block, unsigned lead, double ms, unsigned txLate, bool stop = false) {
         auto s = build(2);
         s->block = block;
         s->lead = lead;
@@ -2318,11 +2318,14 @@ int main(int argc, char** argv) {
             for (double t = 11; t < 14; t += 0.5) s->p[1].txStalls.push_back({t, t + ms / 1000});
         make(*s, 1);
         mesh(*s, 2);
-        bool off = false;
-        if (sendOff)  // inside the first stall: Stop while late blocks wait
-            s->event = [&off](double t, Sim& m) {
-                if (!off && t >= 11.0) off = m.p[1].eng->emergencyStop();
-            };
+        // Stop between the pull of the first late block (its approval already
+        // read, its PCM copied) and the approval check before sending.
+        struct StopAt { P2Engine* e; U at; bool done; } stopAt{s->p[1].eng.get(), 1000000000 + 11001000, false};
+        if (stop)
+            s->p[1].eng->input().setTestSeam([](void* c, int point) {
+                auto& x = *static_cast<StopAt*>(c);
+                if (point == 2 && !x.done && vnow >= x.at) x.done = x.e->emergencyStop();
+            }, &stopAt);
         run(*s, {0, 1});
         const auto &e = *s->p[0].eng, &tx = *s->p[1].eng;
         TxLateResult r{};
@@ -2334,9 +2337,11 @@ int main(int argc, char** argv) {
         r.notReady = e.stats().notReady;
         const auto a = analyse(*s, 0, {1}, sec(9), sec(15.5));
         r.heard = a.src[0];
+        const auto c = analyse(*s, 0, {1}, sec(11.2), sec(15.5));
+        r.after = c.src[0];
         r.left.assign(s->p[0].dev->left.begin(), s->p[0].dev->left.begin() + long(sec(15.5)));
         std::printf("INFO txlate block=%u stall_ms=%.1f txLateBlocks=%u stop=%d: zeroed=%llu late_sent=%llu late_max_us=%llu output_ends=%llu lag=%ld failed=%llu/%llu\n",
-                    block, ms, txLate, int(sendOff), (unsigned long long)r.zeroed, (unsigned long long)r.sent, (unsigned long long)r.maxUs,
+                    block, ms, txLate, int(stopAt.done), (unsigned long long)r.zeroed, (unsigned long long)r.sent, (unsigned long long)r.maxUs,
                     (unsigned long long)r.ends, r.heard.lag, (unsigned long long)r.heard.failed, (unsigned long long)r.heard.checked);
         return r;
     };
@@ -2357,11 +2362,13 @@ int main(int argc, char** argv) {
         expect(clean(on.heard) && on.sent == 0 && on.zeroed == 0 && on.left == off.left, "txlate-limit: no stall, bit-identical output");
         // Beyond the bound: zeros as before; a value over `lead` is held to it.
         const auto far = txLateRun(128, 3, 40, 3), over = txLateRun(128, 3, 40, 1000);
-        expect(far.zeroed > 0 && far.sent > 0 && far.maxUs > 8000, "txlate-limit: 40 ms, blocks later than the lead are zeroed");
+        expect(far.zeroed > 0 && far.sent == 6 * 3 && far.maxUs > 8000, "txlate-limit: 40 ms, only the 3 newest blocks of each stall are within the lead");
         expect(over.zeroed == far.zeroed && over.sent == far.sent, "txlate-limit: the bound is never more than the lead");
-        // Stop during the stall: approval is checked at the moment of sending.
+        const auto one = txLateRun(128, 3, 7, 1), all = txLateRun(128, 3, 7, 3);
+        expect(one.sent > 0 && one.zeroed > 0 && one.sent + one.zeroed == all.sent, "txlate-limit: a bound of one block sends only the blocks within it");
         const auto stop = txLateRun(128, 3, 7, 3, true);
-        expect(stop.sent == 0, "txlate-limit: after Stop no late block carries PCM");
+        expect(all.sent > 0 && stop.maxUs > 0 && stop.sent == 0 && stop.after.checked > 100 && stop.after.failed == stop.after.checked,
+               "txlate-limit: Stop between pull and send, no late block carries PCM and nothing is heard");
     };
 
     // Silence the sender sends is a stream, not a shortage.

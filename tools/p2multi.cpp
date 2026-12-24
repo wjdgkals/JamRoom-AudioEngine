@@ -102,7 +102,7 @@ using U = std::uint64_t;
 using ull = unsigned long long;
 
 struct Snap {  // engine counters at Recover applied / at Stop
-    U silenced{}, notReady{}, missing{}, txLate{}, rxLate{};
+    U silenced{}, notReady{}, missing{}, txLate{}, rxLate{};  // txLate: every late block, zeroed or sent (BL-019)
 };
 struct SlotSnap {
     U notReady{}, missing{}, late{}, busy{}, overflow{}, aheadSum{}, aheadN{};
@@ -163,7 +163,7 @@ struct Side {
 
 static Snap snap(const Side& s) {
     const auto& st = s.eng->stats();
-    return {s.eng->session().silenced(), st.notReady.load(), st.framesMissing.load(), st.txLate.load(), st.rxLate.load()};
+    return {s.eng->session().silenced(), st.notReady.load(), st.framesMissing.load(), st.txLate.load() + st.txLateSent.load(), st.rxLate.load()};
 }
 static SlotSnap snapSlot(const Side& s, int slot) {
     const auto& p = s.eng->peerStats(unsigned(slot));

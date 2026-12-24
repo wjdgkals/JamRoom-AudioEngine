@@ -36,15 +36,14 @@ open_questions: 기본 모드 1은 128에서 장애 없이도 큐를 비운다(g
 
 ## 진행 중 CI
 
-| 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
-|---|---|---|---|---|---|
-| Linux | 51584746934 | `f8c76fa` | bridge, sanitizers, bench `120\|256 128\|direct bridge;120\|128\|direct:slack=1,occ=3 bridge:slack=1,occ=3;120\|64\|direct:slack=1,occ=3` | BL-001 수정과 후보 옵션 비교 | 2026-12-24 12:26 |
-| Windows | 51584750224 | `f8c76fa` | 같음(sanitizers 없음) | 같음 | 2026-12-24 12:26 |
+없음.
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-24 | Windows | 51584750224 | `f8c76fa` | bridge, 120 s 기본값 256·128 direct·bridge, `slack=1,occ=3` 128·64 | msvc 성공, 벤치 일부 실패(측정): 256 P/P, 기본값 128 F/F(지속 무음), 옵션 128 F/F(2.6 ms 무음 3개, 1개), 옵션 64 direct P |
+| 2026-12-24 | Linux | 51584746934 | `f8c76fa` | 같음 + sanitizers | build-test, 새니타이저 2종 성공, 벤치 일부 실패(측정): 256 P/P, 기본값 128 direct F(지속 무음)·bridge F(2.6 ms), 옵션 128 **P/P**, 옵션 64 direct F(1–4 ms 무음 49개) |
 | 2026-12-24 | Windows | 51581451043 | `5953b91` | bridge, bench `120\|256 128\|direct bridge` | msvc 성공, 벤치 실패(측정): direct 256 1블록, direct·bridge 128 무음(`no_ready_sources`) |
 | 2026-12-24 | Linux | 51581447675 | `5953b91` | 같음 | build-test 성공, 벤치 실패(측정): 256 통과, direct·bridge 128 무음(`no_ready_sources`) |
 | 2026-12-24 | Windows | 51574085712 | `76248c2` | bridge, bench `30\|256\|direct bridge` | 성공(msvc, bridge) |

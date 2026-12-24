@@ -412,7 +412,9 @@ struct P2Config {
     // with the same tag and sequence, so the receiver's queue and delay are
     // the same; only its content differs. The send approval is still checked
     // at the moment of sending (after Stop or a lost lease: zeros). A block
-    // later than that is zeroed as before.
+    // later than that is zeroed as before. The deadline already includes the
+    // excess of the largest callback over `block`; the bound is this engine's
+    // own `lead`, not a measurement of what the receiver can absorb.
     unsigned txLateBlocks{0};
     Wake wake{Wake::sleep};   // RX wait (stage455b dual default; hybrid yields: 134 % CPU on 4 cores, CP5)
     InputSource input{InputSource::device};
