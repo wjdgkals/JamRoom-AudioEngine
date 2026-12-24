@@ -1,5 +1,5 @@
-state=held
-holder=run-20261224-1957
-started=2026-12-24T19:57:52Z
-heartbeat=2026-12-24T21:30:08Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261224-1957 2026-12-24T21:30:11Z BL-012 B2 slackPerPeer done (option off), CI 51667583851/51667580290 in progress, APR-004 requested
