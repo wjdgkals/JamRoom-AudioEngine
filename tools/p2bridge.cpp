@@ -468,6 +468,7 @@ int main(int argc, char** argv) {
         else if (k == "guard_us") guardUs = U(std::atoll(v.c_str()));
         else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());  // 0 off, 1 guard (before APR-003), 3 measured dose (default)
         else if (k == "hold_ms") cfg.recovery.supplyHoldMs = unsigned(std::atoi(v.c_str()));  // APR-002 research, 0: off
+        else if (k == "trim") cfg.trimStart = v == "1";  // BL-012 B3 research: drop a start surplus block while the output is locked
         else if (k == "legacy") {}  // 1: the defaults before APR-003 (applied above)
         else if (k == "slack") cfg.leadSlack = v == "1";  // BL-001 research: wait for late data inside the lead
         else if (k == "txlate") cfg.txLateBlocks = unsigned(std::atoi(v.c_str()));  // BL-019 research: periods past the deadline that keep their PCM
@@ -614,13 +615,13 @@ int main(int argc, char** argv) {
         const auto& e = *S[i]->eng;
         const auto& p = e.peerStats(0);
         std::printf("stream peer=%s rx_from_other arrivals=%llu aoo_lost=%llu aoo_gap=%llu gaps=%llu starves=%llu resyncs=%llu resets=%llu "
-                    "recover_ticks_max=%llu outage_ticks_max=%llu concealed=%llu guard_acts=%llu corr_max_ppm=%.1f corr_now_ppm=%.1f occ_ref=%llu | "
+                    "recover_ticks_max=%llu outage_ticks_max=%llu concealed=%llu guard_acts=%llu corr_max_ppm=%.1f corr_now_ppm=%.1f occ_ref=%llu start_trims=%llu | "
                     "tx_zero=%llu tx_late=%llu tx_late_sent=%llu tx_late_max_us=%llu tx_no_clock=%llu capture_dropped=%llu\n",
                     S[i]->name, (unsigned long long)p.arrivals.load(), (unsigned long long)p.aooLost.load(), (unsigned long long)p.aooGap.load(),
                     (unsigned long long)p.gaps.load(), (unsigned long long)p.starves.load(), (unsigned long long)p.resyncs.load(),
                     (unsigned long long)p.resets.load(), (unsigned long long)p.recoverTicksMax.load(), (unsigned long long)p.outageTicksMax.load(),
                     (unsigned long long)p.framesConcealed.load(), (unsigned long long)p.guardActs.load(),
-                    double(p.corrMaxMilliPpm.load()) / 1000.0, double(p.corrMilliPpm.load()) / 1000.0, (unsigned long long)p.occRef.load(),
+                    double(p.corrMaxMilliPpm.load()) / 1000.0, double(p.corrMilliPpm.load()) / 1000.0, (unsigned long long)p.occRef.load(), (unsigned long long)p.startTrims.load(),
                     (unsigned long long)e.stats().txZero.load(), (unsigned long long)e.stats().txLate.load(),
                     (unsigned long long)e.stats().txLateSent.load(), (unsigned long long)e.stats().txLateMaxUs.load(),
                     (unsigned long long)e.stats().txNoClock.load(), (unsigned long long)e.stats().captureDropped.load());

@@ -60,6 +60,9 @@
 
 // cmake/AooPatch.cmake (APR-002): for aoo_sink_process() on this thread.
 void jamroom_aoo_ratio_refill(bool on) noexcept;
+// BL-012 B3: ask the next aoo_sink_process() on this thread to drop one queued
+// block; returns whether an earlier request was still open.
+bool jamroom_aoo_discard(bool on) noexcept;
 
 namespace jamroom::audio::p2 {
 
@@ -487,6 +490,17 @@ struct P2Config {
     // that waits for a resend counts as queued: such a tick does not wait.
     bool leadSlack{true};
     unsigned leadSlackMarginUs{0};
+    // BL-012 B3 research option (docs/START_TRIM.md), off by default. While a
+    // stream starts, an RX tick can come out one sample short (the resampling
+    // ratio still settles) and play nothing: the block that arrived meanwhile
+    // stays queued for good, one block of delay more than the AOO buffer asks
+    // for. With this on, a playing participant whose queue never fell below
+    // the buffer plus (almost) one whole block for `trimWindowSec` loses one
+    // block, only while this device's output is locked, i.e. unheard. The
+    // buffer itself always stays; an irregular arrival lowers the minimum and
+    // nothing is removed. Not while the occupancy control works on the queue.
+    bool trimStart{false};
+    double trimWindowSec{1.0};
     // Stage 4.5.5f: horizon (s) of the device clock fit (StreamClock).
     double clockHorizonSec{20};
     // Stage 4.5.5f occupancy guard, per participant (docs/CLOCK_455F.md).
@@ -563,7 +577,8 @@ struct P2Config {
 // The options of D-032 and APR-002 in effect, for the tools' logs.
 inline std::string optionsText(const P2Config& c) {
     return "slack=" + std::to_string(int(c.leadSlack)) + " occ=" + std::to_string(c.occupancy.mode) + " txlate=" +
-           std::to_string(std::min(c.txLateBlocks, c.lead)) + " hold_ms=" + std::to_string(c.recovery.supplyHoldMs);
+           std::to_string(std::min(c.txLateBlocks, c.lead)) + " hold_ms=" + std::to_string(c.recovery.supplyHoldMs) +
+           " trim=" + std::to_string(int(c.trimStart));
 }
 
 // Lock-free counters: one writer each, read by the owner.
@@ -622,6 +637,7 @@ struct PeerStats {
     // signed), its reference queue (samples), ticks at the bound.
     std::atomic<std::int64_t> corrMilliPpm{}, corrMaxMilliPpm{};
     std::atomic<U> occRef{}, corrTicks{}, guardActs{}, excessDrops{};
+    std::atomic<U> startTrims{};  // BL-012 B3: blocks removed while the output was locked
     void reset() {
         for (auto* a : {&callbacks, &notReady, &framesPresent, &framesMissing, &framesPlayed, &framesHeld, &framesConcealed, &ramps,
                         &ticks, &playing, &late, &busy, &overflow, &aheadSum, &aheadMax, &aheadN, &arrivals, &aooRejected,
@@ -635,6 +651,7 @@ struct PeerStats {
         corrTicks.store(0);
         guardActs.store(0);
         excessDrops.store(0);
+        startTrims.store(0);
         aheadMin.store(~U(0));
     }
 };
@@ -1089,7 +1106,16 @@ public:
             // APR-002, option on, a stream that has been out: the settling
             // resampling ratio must not end it again (cmake/AooPatch.cmake).
             jamroom_aoo_ratio_refill(cfg_.recovery.supplyHoldMs && sl.wasOut);
+            // BL-012 B3: decided at the last tick; only if still unheard.
+            const bool trim = sl.trimDue && !session_.delivering();
+            sl.trimDue = false;
+            if (trim) jamroom_aoo_discard(true);
             const bool playable = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
+            if (trim && !jamroom_aoo_discard(false)) {
+                sl.stats.startTrims.fetch_add(1, std::memory_order_relaxed);
+                sl.occN = 0;  // the guard's reference is taken again
+                sl.occRef = -1;
+            }
             aoo_sink_handle_events(sl.sink, &P2Engine::sinkEvents, &sl);
             float fill = -1.f;
             if (sl.srcId >= 0) {  // 4.5.5f: buffer occupancy (RX worker only; not the device callback)
@@ -1109,6 +1135,7 @@ public:
                                  sl.lastArrivalUs ? now - std::min(now, sl.lastArrivalUs) : ~U(0), wakeLate, fill, sl.u,
                                  sl.stats.resets.load(std::memory_order_relaxed)});
             occupancy(sl, playing && playable, fill);
+            if (cfg_.trimStart) watchSurplus(sl, playing && playable, fill);
             if (!playing) std::fill(pcm, pcm + cfg_.block, 0.f);
             anyPlaying |= playing;
             sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
@@ -1191,6 +1218,10 @@ private:
         double occGiven{}; // mode 3: correction applied since the dose began (ppm x s)
         U occMeasure{};    // mode 3: ticks the dose is still being measured
         U occWait{};       // mode 3: ticks before the guard may act again
+        // BL-012 B3: ticks watched, the lowest queue in them, drop a block at the next tick
+        U trimN{};
+        double trimMin{};
+        bool trimDue{};
         int occDir{};  // guard: +1 draining a backlog, -1 refilling, 0 idle
         bool settledBefore{};  // 4.5.5f: the guard reference had settled before the current outage
         U burst{};       // 4.5.5f: most datagrams in one RX tick since the outage began
@@ -1294,6 +1325,8 @@ private:
             sl.occN = 0;
             sl.occDir = 0;
             sl.occWait = 0;
+            sl.trimN = 0;
+            sl.trimDue = false;
             sl.u = 0;
             sl.settledBefore = false;
             publish(sl, PeerState(c & 3) == PeerState::removing ? StreamState::retired : StreamState::absent);
@@ -1630,6 +1663,21 @@ private:
         if (std::llabs(m) > sl.stats.corrMaxMilliPpm.load(std::memory_order_relaxed))
             sl.stats.corrMaxMilliPpm.store(std::llabs(m), std::memory_order_relaxed);
         if (sl.u != 0) sl.stats.corrTicks.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // BL-012 B3, once per RX tick of one slot (RX worker): is a whole block
+    // more than the AOO buffer queued at every tick of the window?
+    void watchSurplus(Slot& sl, bool steady, float fill) noexcept {
+        if (!steady || fill < 0.f || sl.occDir || sl.u != 0 || session_.delivering()) {
+            sl.trimN = 0;
+            return;
+        }
+        const double q = double(fill) * double(aooCapacity_);
+        sl.trimMin = sl.trimN++ ? std::min(sl.trimMin, q) : q;
+        if (double(sl.trimN) < cfg_.trimWindowSec * (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block)) return;
+        // 1/8 block: the resampler's fraction (measured: 767 of 768 queued).
+        sl.trimDue = sl.trimMin >= double(aooCapacity_) + 0.875 * double(cfg_.block);
+        sl.trimN = 0;
     }
 
     void resetWorkers() {

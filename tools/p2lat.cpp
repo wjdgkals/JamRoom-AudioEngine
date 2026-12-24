@@ -13,6 +13,7 @@
 //     verbose=0 (1: a stage line for every direction)
 //     open_gap_us=667 (participant i opens i gaps after the first: start phase)
 //     legacy=0 (1: the engine defaults before APR-003)
+//     trim=0 (1: P2Config::trimStart, docs/START_TRIM.md)
 //
 // The device model is ASIO-like: one callback per period hands n input
 // frames (recorded during the previous period) and takes n output frames
@@ -221,7 +222,7 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> kv{{"n", "2"}, {"dev", "128"}, {"block", "128"}, {"lead", "2"}, {"aoo_ms", "10"},
                                           {"seconds", "20"}, {"net_ms", "1"}, {"jitter_ms", "1"}, {"loss", "0"},
                                           {"ppm", "0,30,-20,10,-30,20"}, {"seed", "1"}, {"dev_jitter_us", "0"}, {"verbose", "0"},
-                                          {"resend", "-1"}, {"legacy", "0"}, {"open_gap_us", "667"}};
+                                          {"resend", "-1"}, {"legacy", "0"}, {"trim", "0"}, {"open_gap_us", "667"}};
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const auto eq = a.find('=');
@@ -241,6 +242,7 @@ int main(int argc, char** argv) {
     cfg.aooBufferMs = std::atoi(kv["aoo_ms"].c_str());
     cfg.aooResendLimit = std::atoi(kv["resend"].c_str());
     if (kv["legacy"] == "1") cfg.previousDefaults();
+    cfg.trimStart = kv["trim"] == "1";
     std::printf("options %s\n", optionsText(cfg).c_str());
     cfg.input = InputSource::device;
     cfg.peers = n - 1;

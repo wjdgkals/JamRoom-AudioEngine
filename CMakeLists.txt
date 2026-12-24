@@ -188,6 +188,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               lastone-plain pair-gap pair-stall pair-hold slack-hold slack-stall slack-limit slack-other guard-dose  # BL-001
               guard-step defaults  # APR-003
               early-recover  # BL-026
+              trim-start trim-open trim-race  # BL-012 B3
               txlate-stall txlate-limit txlate-variable  # BL-019
               hold-return hold-old hold-timeout hold-repeat hold-stop hold-fault hold-leave hold-stale)  # APR-002
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})

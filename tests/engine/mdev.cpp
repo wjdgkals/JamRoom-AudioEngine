@@ -294,6 +294,7 @@ struct Sim {
     int slack{-1};                             // BL-001: P2Config::leadSlack (-1: default)
     int txLate{-1};                            // BL-019: P2Config::txLateBlocks (-1: default)
     bool legacy{false};                        // APR-003: P2Config::previousDefaults()
+    bool trim{false};                          // BL-012 B3: P2Config::trimStart
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
     std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
     bool noRef{false};                         // 4.5.5f: no whole-run references (long runs)
@@ -329,6 +330,7 @@ static void make(Sim& s, unsigned slots) {
         if (s.slack >= 0) c.leadSlack = s.slack != 0;
         if (s.txLate >= 0) c.txLateBlocks = unsigned(s.txLate);
         if (s.occ >= 0) c.occupancy.mode = s.occ;
+        c.trimStart = s.trim || std::getenv("MDEV_TRIM");
         if (s.pace) {
             c.txQuantum = c.block;
             for (auto n : q.dev->sizes) c.txQuantum = std::gcd(c.txQuantum, n);
@@ -2280,6 +2282,108 @@ int main(int argc, char** argv) {
         expect(clean(a.src[0]) && clean(b.src[0]) && b.src[0].lag > a.src[0].lag + 3 * 64, "guard-step: the stall leaves more than one and a half blocks of delay");
         expect(clean(c.src[0]) && c.src[0].lag <= a.src[0].lag + 128 && c.src[0].lag >= a.src[0].lag - 128, "guard-step: 180 s later the delay is within a block of the one before");
         expect(gaps == 0 && e.peerStats(0).guardActs == 1 && e.stats().rxSlackTicks == slack31, "guard-step: one dose for the whole step, no interruption and the queue never dry");
+    };
+    // BL-012 B3 (docs/START_TRIM.md): at 256 frames the stream p1 -> p0 starts
+    // with one whole block more in its AOO queue than the buffer asks for (an
+    // RX tick one sample short while the resampling ratio settles). With
+    // trimStart the block is dropped while the output is still locked.
+    struct TrimRun { std::unique_ptr<Sim> s; Analysis a, b; U trims0{}, trims1{}, gaps{}, ends{}; std::size_t out0{}, out1{}; };
+    const auto trimRun = [](bool on, U gapUs, double recoverAt, double holdMs) {
+        TrimRun r;
+        r.s = build(2);
+        auto& s = *r.s;
+        s.seconds = 14;
+        s.openGapUs = gapUs;
+        s.trim = on;
+        s.sizes = {{256}, {256}};
+        s.p[0].recoverAt = s.p[1].recoverAt = recoverAt;
+        if (holdMs > 0) {
+            s.p[0].fault = std::make_unique<FaultPlan>();
+            s.p[0].fault->rules.push_back({0, 11.0, 11.0 + holdMs / 1000, 2, 0});
+        }
+        make(s, 1);
+        mesh(s, 2);
+        U g0 = 0, g1 = 0;
+        s.event = [&](double t, Sim& m) {
+            if (t < recoverAt) { g0 = m.p[0].eng->peerStats(0).gaps; g1 = m.p[1].eng->peerStats(0).gaps; }
+        };
+        run(s, {0, 1});
+        const auto &e0 = *s.p[0].eng, &e1 = *s.p[1].eng;
+        r.trims0 = e0.peerStats(0).startTrims;
+        r.trims1 = e1.peerStats(0).startTrims;
+        r.gaps = e0.peerStats(0).gaps - g0 + e1.peerStats(0).gaps - g1;
+        r.ends = e0.session().outputEndCount(OutputEnd::noReadySources) + e1.session().outputEndCount(OutputEnd::noReadySources);
+        const U from = sec(recoverAt + 0.5);
+        r.a = analyse(s, 0, {1}, from, sec(13.5));
+        r.b = analyse(s, 1, {0}, from, sec(13.5));
+        const auto hash = [](const ManualDevice& d) {
+            std::size_t h = 0;
+            for (float v : d.left) h = h * 1000003u ^ std::hash<float>{}(v);
+            for (float v : d.right) h = h * 1000003u ^ std::hash<float>{}(v);
+            return h;
+        };
+        r.out0 = hash(*s.p[0].dev);
+        r.out1 = hash(*s.p[1].dev);
+        return r;
+    };
+    tests["trim-start"] = [trimRun] {
+        {   // This start phase leaves no surplus in either direction: nothing may change.
+            const auto off = trimRun(false, 667, 8, 0), on = trimRun(true, 667, 8, 0);
+            expect(on.trims0 == 0 && on.trims1 == 0 && on.out0 == off.out0 && on.out1 == off.out1 && clean(on.a.src[0]) && clean(on.b.src[0]),
+                   "trim-start 667 us: no surplus: nothing removed, both outputs bit-identical");
+        }
+        for (const U gap : {U(2000), U(4000)}) {
+            const auto off = trimRun(false, gap, 8, 0), on = trimRun(true, gap, 8, 0), held = trimRun(true, gap, 8, 8);
+            const long fell = off.a.src[0].lag - on.a.src[0].lag;
+            std::printf("INFO trim-start open_gap_us=%llu: lag p1->p0 %ld -> %ld, p0->p1 %ld -> %ld, trims %llu/%llu\n", (unsigned long long)gap,
+                        off.a.src[0].lag, on.a.src[0].lag, off.b.src[0].lag, on.b.src[0].lag, (unsigned long long)on.trims0, (unsigned long long)on.trims1);
+            const std::string n = "trim-start " + std::to_string(gap) + " us: ";
+            expect(off.trims0 == 0 && off.trims1 == 0 && clean(off.a.src[0]) && clean(off.b.src[0]), n + "off: nothing is removed");
+            expect(on.trims0 == 1 && std::labs(fell - 256) <= 2, n + "on: one block is removed once, the delay falls by one block");
+            expect(clean(on.a.src[0]) && clean(on.b.src[0]) && on.gaps == 0 && on.ends == 0, n + "on: every block is heard, no interruption");
+            expect(on.trims1 == 0 && on.out1 == off.out1, n + "the direction without a surplus is bit-identical");
+            expect(clean(held.a.src[0]) && held.gaps == 0 && held.ends == 0, n + "on: datagrams 8 ms late still cost nothing");
+        }
+    };
+    // An output that is already open is never touched, whatever is queued.
+    tests["trim-open"] = [trimRun] {
+        const auto off = trimRun(false, 2000, 0.5, 0), on = trimRun(true, 2000, 0.5, 0);
+        expect(on.trims0 == 0 && on.trims1 == 0 && on.out0 == off.out0 && on.out1 == off.out1 && clean(on.a.src[0]),
+               "trim-open: Recover before the decision: nothing removed, both outputs bit-identical");
+    };
+    // Recover close to the moment of the removal (~1 s after the start): the
+    // removed block is cross-faded into the next, so no step reaches the
+    // FrameQueue even if the output opens on it. A 440 Hz tone is not periodic
+    // in 256 frames: a plain cut would step by up to twice the amplitude.
+    tests["trim-race"] = [] {
+        unsigned removed = 0, kept = 0;
+        const double w = 2 * 3.14159265358979323846 * 440 / 48000, amp = 0.05;
+        // The tone's own slope, plus the fade-in over 64 frames.
+        const double outBound = 1.3 * amp * (w + 1.0 / 64);
+        for (int i = 0; i < 12; ++i) {
+            auto s = build(2);
+            s->seconds = 3;
+            s->openGapUs = 2000;
+            s->trim = true;
+            s->noRef = true;
+            s->sizes = {{256}, {256}};
+            s->p[0].recoverAt = 0.98 + 0.01 * i;
+            s->p[1].recoverAt = 0.5;  // the sender's tone starts well before
+            make(*s, 1);
+            for (auto& q : s->p) q.dev->gen = [=](U f) { return float(amp * std::sin(w * double(f))); };
+            mesh(*s, 2);
+            run(*s, {0, 1});
+            const auto& e = *s->p[0].eng;
+            const U trims = e.peerStats(0).startTrims;
+            (trims ? removed : kept) += 1;
+            double out = 0;
+            const auto& L = s->p[0].dev->left;
+            for (std::size_t f = 1; f < L.size(); ++f) out = std::max(out, double(std::fabs(L[f] - L[f - 1])));
+            std::printf("INFO trim-race recover=%.2f trims=%llu largest output step %.5f (bound %.5f) ends=%llu\n", 0.98 + 0.01 * i,
+                        (unsigned long long)trims, out, outBound, (unsigned long long)e.session().outputEndCount(OutputEnd::noReadySources));
+            expect(trims <= 1 && out <= outBound && e.session().outputEndCount(OutputEnd::noReadySources) == 0, "trim-race: no step in the output and no interruption");
+        }
+        expect(removed && kept, "trim-race: the sweep covers both a Recover before and after the removal");
     };
     // APR-003 (D-032): the defaults, the way back, and what must stay as it was.
     tests["defaults"] = [] {

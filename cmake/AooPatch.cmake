@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Two one-line changes to the pinned AOO (SonoBus 35f1062 deps/aoo).
+# Changes to the pinned AOO (SonoBus 35f1062 deps/aoo).
 #
 # 1. Stage 4.5.5d fix (source.cpp):
 #
@@ -40,6 +40,12 @@
 # thread (jamroom_aoo_ratio_refill, off by default). Not for every stream: the
 # false underrun at a stream's start also discards one surplus block, and
 # without it the steady delay at 256 frames is 5.3 ms longer.
+#
+# BL-012 B3, sink.cpp: the caller may ask process() on its thread to take one
+# whole block out of the audio queue without playing it (jamroom_aoo_discard,
+# off by default: the engine option trimStart, docs/START_TRIM.md). Only when
+# another block is queued behind it, which is cross-faded with the removed one,
+# so the signal has no step.
 #
 # The fetched tree stays as verified by its manifest; the patched copy of
 # source.cpp is written to the build tree and compiled instead. The
@@ -99,7 +105,31 @@ function(jae_aoo_patched_sink aoo_dir out_var)
         message(FATAL_ERROR "AOO patch: expected text (resampler update) not found exactly once in ${src}")
     endif()
     string(REPLACE "${old3}" "${new3}" text "${text}")
-    # The switch: before the function that uses it, outside any namespace.
+    set(old4 "    int32_t nsamples = audioqueue_.blocksize();\n\n    // read samples from resampler\n")
+    set(new4 "${old4}    // JamRoom BL-012: drop one surplus block, cross-faded into the next
+    if (jamroomDiscard && audioqueue_.read_available() >= 2 && infoqueue_.read_available() >= 2){
+        auto old = (aoo_sample *)alloca(nsamples * sizeof(aoo_sample));
+        std::copy(audioqueue_.read_data(), audioqueue_.read_data() + nsamples, old);
+        block_info dropped;
+        infoqueue_.read(dropped);
+        audioqueue_.read_commit();
+        auto next = const_cast<aoo_sample *>(audioqueue_.read_data()); // same thread as every writer
+        const int32_t nch = std::max<int32_t>(1, decoder_->nchannels()), nfr = nsamples / nch;
+        for (int32_t i = 0; i < nfr * nch; ++i){
+            const float g = (float)(i / nch + 1) / (float)nfr;
+            next[i] = old[i] + g * (next[i] - old[i]);
+        }
+        jamroomDiscard = false;
+    }
+")
+    string(FIND "${text}" "${old4}" first)
+    string(FIND "${text}" "${old4}" last REVERSE)
+    if(first EQUAL -1 OR NOT first EQUAL last)
+        message(FATAL_ERROR "AOO patch: expected text (process start) not found exactly once in ${src}")
+    endif()
+    string(REPLACE "${old4}" "${new4}" text "${text}")
+    # The switches: before the function that uses them, outside any namespace.
+    string(PREPEND text "static thread_local bool jamroomDiscard = false; // JamRoom BL-012\nbool jamroom_aoo_discard(bool on) noexcept { const bool was = jamroomDiscard; jamroomDiscard = on; return was; }\n")
     string(PREPEND text "static thread_local bool jamroomRatioRefill = false; // JamRoom APR-002\nvoid jamroom_aoo_ratio_refill(bool on) noexcept { jamroomRatioRefill = on; }\n")
     set(dir "${CMAKE_BINARY_DIR}/aoo_patched")
     file(MAKE_DIRECTORY "${dir}")

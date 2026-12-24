@@ -291,6 +291,9 @@ public:
         if (now > at && now - at > limit) return 0;  // at > now: a callback stored after now().
         return revision;
     }
+    // Any thread: the last callback handed PCM to the driver (open output, a
+    // supply hold included). Stays true if the callbacks then stop.
+    bool delivering() const noexcept { return delivered_.load() != 0; }
     std::uint64_t silenced() const noexcept { return silenced_.load(); }
     // Blocks copied into the driver buffer and zeroed again before returning.
     std::uint64_t zeroedAfterCopy() const noexcept { return zeroedAfterCopy_.load(); }
