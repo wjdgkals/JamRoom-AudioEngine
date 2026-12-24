@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261224-1313 2026-12-24T13:34:46Z APR-002 implemented (default off), CI 51594989593 51594992628 pending
+state=held
+holder=run-20261224-1335
+started=2026-12-24T13:35:53Z
+heartbeat=2026-12-24T13:35:53Z
+note=-
