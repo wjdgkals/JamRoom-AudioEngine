@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261224-1757 2026-12-24T18:32:32Z BL-012 B3b done locally, CI 51644443475 51644446844 in progress, next BL-027
+state=held
+holder=run-20261224-1857
+started=2026-12-24T18:57:51Z
+heartbeat=2026-12-24T18:57:51Z
+note=-
