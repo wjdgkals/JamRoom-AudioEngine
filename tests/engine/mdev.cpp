@@ -2485,7 +2485,7 @@ int main(int argc, char** argv) {
     // just under 1 and AOO reports an underrun with three blocks queued. If the
     // user has pressed Recover before that, the output of a pair ends (S7).
     tests["refill-start"] = [] {
-        struct Run { U gaps[2]{}, ends{}; Analysis a, b; };
+        struct Run { U gaps[2]{}, ends{}, refills{}; Analysis a, b; };
         const auto go = [](unsigned block, unsigned lead, int aoo, double ppm, U gap, bool refill) {
             Run r;
             auto s = build(2);
@@ -2506,6 +2506,7 @@ int main(int argc, char** argv) {
             for (std::size_t i = 0; i < 2; ++i) {
                 r.gaps[i] = s->p[i].eng->peerStats(0).gaps - g[i];
                 r.ends += s->p[i].eng->session().outputEndCount(OutputEnd::noReadySources);
+                r.refills += s->p[i].eng->peerStats(0).refills;
             }
             r.a = analyse(*s, 0, {1}, sec(1.4), sec(5.5));
             r.b = analyse(*s, 1, {0}, sec(1.4), sec(5.5));
@@ -2522,6 +2523,7 @@ int main(int argc, char** argv) {
                                 (unsigned long long)off.ends, (unsigned long long)on.ends, off.a.src[0].lag, off.b.src[0].lag, on.a.src[0].lag, on.b.src[0].lag);
                     met += off.ends > 0;
                     expect(on.gaps[0] + on.gaps[1] == 0 && on.ends == 0 && clean(on.a.src[0]) && clean(on.b.src[0]), n + "on: every block is heard through the first valid clock fit");
+                    if (off.ends) expect(on.refills > 0 && off.refills == 0, n + "on: it was the refill that kept the stream playing");
                     if (!off.ends) expect(std::labs(on.a.src[0].lag - off.a.src[0].lag) <= 2 && std::labs(on.b.src[0].lag - off.b.src[0].lag) <= 2, n + "on: the delay is the same as off");
                 }
         expect(met > 0, "refill-start: without the option an output ends in at least one of the runs");
@@ -2552,19 +2554,60 @@ int main(int argc, char** argv) {
             expect(on.gaps <= off.gaps && on.open && on.b.src[1].lag <= off.b.src[1].lag + 2, n + "on: neither more interruptions nor more delay than off");
         }
     };
-    // The option must not use up margin: the longest single late arrival a
-    // steady stream absorbs is the same with it on.
-    tests["refill-late"] = [resyncRun] {
-        for (const auto& [block, lead, aoo, pass, fail] :
-             {std::tuple<unsigned, unsigned, int, double, double>{256, 2, 10, 20, 28}, {128, 3, 5, 12, 16}, {64, 4, 5, 8, 12}})
-            for (const double ms : {pass, fail}) {
-                const std::vector<Rule> late{{1, 11.0, 11.0 + ms / 1000, 2, 0}};
-                const auto off = resyncRun(block, lead, aoo, false, late, 5, 11, 12, 2000), on = resyncRun(block, lead, aoo, false, late, 5, 11, 12, 2000, true);
-                const std::string n = "refill-late " + std::to_string(block) + ", " + std::to_string(int(ms)) + " ms: ";
-                std::printf("INFO %sinterruptions off %llu on %llu, lag off %ld on %ld\n", n.c_str(), (unsigned long long)off.gaps, (unsigned long long)on.gaps,
-                            off.a.src[1].lag, on.a.src[1].lag);
-                expect(on.gaps == off.gaps && on.gaps == (ms == fail) && on.a.src[1].lag == off.a.src[1].lag, n + "same margin and same delay as off");
-            }
+    // What the option costs, in runs where it acts (found in review). The false
+    // underrun at 2 s changes the queue as well, by one block in either
+    // direction, so without it the delay is up to one block below off (and a
+    // late arrival that off just absorbs interrupts once) or above it, constant.
+    tests["refill-late"] = [] {
+        struct Run { U gaps{}, refills{}, ends{}; Analysis a, b; };
+        const auto go = [](unsigned n, unsigned block, unsigned lead, int aoo, U phase, std::vector<double> ppm, double ms, bool refill) {
+            Run r;
+            auto s = build(n);
+            s->block = block;
+            s->lead = lead;
+            s->aooMs = aoo;
+            s->sizes.assign(n, {block});
+            s->seconds = 14;
+            s->openGapUs = phase;
+            s->refill = refill;
+            const std::size_t me = n - 2, slot = n - 2;  // the last but one listens to the last
+            s->p[me].fault = std::make_unique<FaultPlan>();
+            if (ms > 0) s->p[me].fault->rules.push_back({unsigned(slot), 9.0, 9.0 + ms / 1000, 2, 0});
+            make(*s, n - 1);
+            for (std::size_t i = 0; i < n; ++i) s->p[i].dev->ppm = ppm[i];
+            mesh(*s, n);
+            U g0 = 0;
+            s->event = [&](double t, Sim& m) { if (t < 8) g0 = m.p[me].eng->peerStats(unsigned(slot)).gaps; };
+            std::vector<std::size_t> all(n);
+            for (std::size_t i = 0; i < n; ++i) all[i] = i;
+            run(*s, all);
+            const auto& e = *s->p[me].eng;
+            r.gaps = e.peerStats(unsigned(slot)).gaps - g0;
+            r.refills = e.peerStats(unsigned(slot)).refills;
+            r.ends = e.session().outputEndCount(OutputEnd::noReadySources);
+            std::vector<std::size_t> who{n - 1};  // the last first, then the others in the mix
+            for (std::size_t i = 0; i < me; ++i) who.push_back(i);
+            r.a = analyse(*s, me, who, sec(8.2), sec(8.95));
+            r.b = analyse(*s, me, who, sec(9.5), sec(13.5));
+            return r;
+        };
+        struct { unsigned n, block, lead; int aoo; U phase; std::vector<double> ppm; double ms; } const cases[]{
+            {3, 128, 3, 5, 3300, {0, -10, 10}, 10}, {3, 128, 3, 5, 3300, {0, -10, 10}, 12},
+            {3, 256, 2, 10, 4000, {0, -10, 10}, 16}, {3, 256, 2, 10, 4000, {0, -10, 10}, 24},
+            {2, 128, 3, 5, 667, {0, 10}, 0}, {2, 128, 3, 5, 667, {0, 100}, 0}};
+        U acted = 0;
+        for (const auto& c : cases) {
+            const auto off = go(c.n, c.block, c.lead, c.aoo, c.phase, c.ppm, c.ms, false), on = go(c.n, c.block, c.lead, c.aoo, c.phase, c.ppm, c.ms, true);
+            const std::string n = "refill-late " + std::to_string(c.n) + " peers " + std::to_string(c.block) + ", " + std::to_string(int(c.ms)) + " ms late: ";
+            std::printf("INFO %srefills %llu, interruptions off %llu on %llu, lag off %ld -> %ld, on %ld -> %ld\n", n.c_str(), (unsigned long long)on.refills,
+                        (unsigned long long)off.gaps, (unsigned long long)on.gaps, off.a.src[0].lag, off.b.src[0].lag, on.a.src[0].lag, on.b.src[0].lag);
+            acted += on.refills;
+            const long d = on.a.src[0].lag - off.a.src[0].lag;
+            expect(off.refills == 0 && on.a.src[0].lag >= 0 && std::labs(d) <= long(c.block) + 2, n + "the delay is at most one block from off");
+            const bool shallow = c.ms == 10 || c.ms == 16 || c.ms == 0;  // within the margin of a stream at the AOO buffer
+            expect(on.ends == 0 && clean(on.b.src[0]) && on.gaps <= off.gaps + (shallow ? 0 : 1), n + "at most one more interruption beyond the buffer's own margin, then steady");
+        }
+        expect(acted > 0, "refill-late: the option acts in these runs");
     };
     // An output that is already open is never touched, whatever is queued.
     tests["trim-open"] = [trimRun] {

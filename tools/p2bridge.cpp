@@ -616,13 +616,13 @@ int main(int argc, char** argv) {
         const auto& e = *S[i]->eng;
         const auto& p = e.peerStats(0);
         std::printf("stream peer=%s rx_from_other arrivals=%llu aoo_lost=%llu aoo_gap=%llu gaps=%llu starves=%llu resyncs=%llu resets=%llu "
-                    "recover_ticks_max=%llu outage_ticks_max=%llu concealed=%llu guard_acts=%llu corr_max_ppm=%.1f corr_now_ppm=%.1f occ_ref=%llu start_trims=%llu | "
+                    "recover_ticks_max=%llu outage_ticks_max=%llu concealed=%llu guard_acts=%llu corr_max_ppm=%.1f corr_now_ppm=%.1f occ_ref=%llu start_trims=%llu refills=%llu | "
                     "tx_zero=%llu tx_late=%llu tx_late_sent=%llu tx_late_max_us=%llu tx_no_clock=%llu capture_dropped=%llu\n",
                     S[i]->name, (unsigned long long)p.arrivals.load(), (unsigned long long)p.aooLost.load(), (unsigned long long)p.aooGap.load(),
                     (unsigned long long)p.gaps.load(), (unsigned long long)p.starves.load(), (unsigned long long)p.resyncs.load(),
                     (unsigned long long)p.resets.load(), (unsigned long long)p.recoverTicksMax.load(), (unsigned long long)p.outageTicksMax.load(),
                     (unsigned long long)p.framesConcealed.load(), (unsigned long long)p.guardActs.load(),
-                    double(p.corrMaxMilliPpm.load()) / 1000.0, double(p.corrMilliPpm.load()) / 1000.0, (unsigned long long)p.occRef.load(), (unsigned long long)p.startTrims.load(),
+                    double(p.corrMaxMilliPpm.load()) / 1000.0, double(p.corrMilliPpm.load()) / 1000.0, (unsigned long long)p.occRef.load(), (unsigned long long)p.startTrims.load(), (unsigned long long)p.refills.load(),
                     (unsigned long long)e.stats().txZero.load(), (unsigned long long)e.stats().txLate.load(),
                     (unsigned long long)e.stats().txLateSent.load(), (unsigned long long)e.stats().txLateMaxUs.load(),
                     (unsigned long long)e.stats().txNoClock.load(), (unsigned long long)e.stats().captureDropped.load());

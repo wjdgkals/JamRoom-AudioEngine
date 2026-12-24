@@ -40,7 +40,9 @@
 # thread (jamroom_aoo_ratio_refill, off by default). Not for every stream: the
 # false underrun at a stream's start also discards one surplus block, and
 # without it the steady delay at 256 frames is 5.3 ms longer. BL-012 B3b: the
-# engine option trimStart uses it too, for streams that have been out.
+# engine option trimStart uses it too, for streams that have been out; BL-027:
+# steadyRefill, for streams that are playing. The switch returns whether a
+# block was taken this way since its last call.
 #
 # BL-012 B3, sink.cpp: the caller may ask process() on its thread to take one
 # whole block out of the audio queue without playing it (jamroom_aoo_discard,
@@ -98,6 +100,7 @@ function(jae_aoo_patched_sink aoo_dir out_var)
         samplerate_ = info.sr;
         resampler_.write(audioqueue_.read_data(), nsamples);
         audioqueue_.read_commit();
+        jamroomRefilled = true;
     }
 ")
     string(FIND "${text}" "${old3}" first)
@@ -131,7 +134,7 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     string(REPLACE "${old4}" "${new4}" text "${text}")
     # The switches: before the function that uses them, outside any namespace.
     string(PREPEND text "static thread_local bool jamroomDiscard = false; // JamRoom BL-012\nbool jamroom_aoo_discard(bool on) noexcept { const bool was = jamroomDiscard; jamroomDiscard = on; return was; }\n")
-    string(PREPEND text "static thread_local bool jamroomRatioRefill = false; // JamRoom APR-002\nvoid jamroom_aoo_ratio_refill(bool on) noexcept { jamroomRatioRefill = on; }\n")
+    string(PREPEND text "static thread_local bool jamroomRatioRefill = false, jamroomRefilled = false; // JamRoom APR-002\nbool jamroom_aoo_ratio_refill(bool on) noexcept { const bool did = jamroomRefilled; jamroomRefilled = false; jamroomRatioRefill = on; return did; }\n")
     set(dir "${CMAKE_BINARY_DIR}/aoo_patched")
     file(MAKE_DIRECTORY "${dir}")
     file(WRITE "${dir}/sink.cpp.new" "${text}")

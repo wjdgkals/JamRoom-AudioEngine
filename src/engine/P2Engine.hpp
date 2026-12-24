@@ -59,7 +59,7 @@
 #endif
 
 // cmake/AooPatch.cmake (APR-002): for aoo_sink_process() on this thread.
-void jamroom_aoo_ratio_refill(bool on) noexcept;
+bool jamroom_aoo_ratio_refill(bool on) noexcept;
 // BL-012 B3: ask the next aoo_sink_process() on this thread to drop one queued
 // block; returns whether an earlier request was still open.
 bool jamroom_aoo_discard(bool on) noexcept;
@@ -521,7 +521,10 @@ struct P2Config {
     // can be one sample short and play nothing with whole blocks queued. With
     // this on, a stream in `playing` takes the next block instead. Not before:
     // while a stream starts (resync, silent) the same false underrun also
-    // discards a surplus block (D-028).
+    // discards a surplus block (D-028). The false underrun this avoids could
+    // itself change the queue, so in the runs where it occurs the delay (and,
+    // with it, the margin for late data) can end up to one block below or
+    // above the one without the option.
     bool steadyRefill{false};
     // Stage 4.5.5f: horizon (s) of the device clock fit (StreamClock).
     double clockHorizonSec{20};
@@ -660,6 +663,7 @@ struct PeerStats {
     std::atomic<std::int64_t> corrMilliPpm{}, corrMaxMilliPpm{};
     std::atomic<U> occRef{}, corrTicks{}, guardActs{}, excessDrops{};
     std::atomic<U> startTrims{};  // BL-012 B3: blocks removed while the output was locked
+    std::atomic<U> refills{};     // BL-027: ticks saved from a false underrun by taking the next block
     void reset() {
         for (auto* a : {&callbacks, &notReady, &framesPresent, &framesMissing, &framesPlayed, &framesHeld, &framesConcealed, &ramps,
                         &ticks, &playing, &late, &busy, &overflow, &aheadSum, &aheadMax, &aheadN, &arrivals, &aooRejected,
@@ -674,6 +678,7 @@ struct PeerStats {
         guardActs.store(0);
         excessDrops.store(0);
         startTrims.store(0);
+        refills.store(0);
         aheadMin.store(~U(0));
     }
 };
@@ -1135,6 +1140,7 @@ public:
             sl.trimDue = false;
             if (trim) jamroom_aoo_discard(true);
             const bool playable = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
+            sl.stats.refills.fetch_add(jamroom_aoo_ratio_refill(false), std::memory_order_relaxed);
             if (trim && !jamroom_aoo_discard(false)) {
                 sl.stats.startTrims.fetch_add(1, std::memory_order_relaxed);
                 sl.occN = 0;  // the guard's reference is taken again
