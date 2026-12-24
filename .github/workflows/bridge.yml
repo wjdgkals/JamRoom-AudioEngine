@@ -73,7 +73,11 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then z=pluginval_Windows.zip; else z=pluginval_Linux.zip; fi
           curl -fsSL -o "$d/$z" "https://github.com/Tracktion/pluginval/releases/download/v1.0.4/$z"
           echo "pluginval_zip=$z sha256=$( (sha256sum "$d/$z" 2>/dev/null || certutil -hashfile "$d/$z" SHA256) | head -2 | tail -1 | cut -c1-64)" | tee pluginval.log
-          unzip -q -o "$d/$z" -d "$d/out"
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell -NoProfile -Command "Expand-Archive -Force -Path '$(cygpath -w "$d/$z")' -DestinationPath '$(cygpath -w "$d/out")'"
+          else
+            unzip -q -o "$d/$z" -d "$d/out"
+          fi
           pv=$(find "$d/out" -type f \( -name pluginval -o -name pluginval.exe \) | head -1)
           chmod +x "$pv"
           echo "PLUGINVAL=$pv" >> "$GITHUB_ENV"

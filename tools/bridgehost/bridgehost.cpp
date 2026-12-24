@@ -15,7 +15,7 @@
 // The test-only "press" of Recover writes the plugin's own request counter in
 // the bridge's shared memory (what the plugin's Recover button does).
 // Exit: 0 the phase's checks held, 3 a check failed, 2 setup error.
-#include "bridge/PcmBridge.hpp"
+#include "bridge/HostBackend.hpp"  // preciseSleepUs (and PcmBridge)
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
     br::U recoverAtCall = ~br::U(0);
     while (true) {
         const br::U due = start + br::U(double(calls) * periodUs);
-        while (br::nowUs() + 1000 < due) std::this_thread::sleep_for(std::chrono::microseconds(300));
+        while (br::nowUs() + 1000 < due) br::preciseSleepUs(300);
         while (br::nowUs() < due) {}
         if (br::nowUs() > due + br::U(periodUs / 2)) ++lateCalls;
         for (int i = 0; i < block; ++i) {

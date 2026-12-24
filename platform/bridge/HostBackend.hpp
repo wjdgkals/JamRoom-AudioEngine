@@ -34,6 +34,26 @@ namespace jamroom::bridge {
 
 namespace wl = jamroom::audio::windows_lab;
 
+// A short sleep for non-audio threads (the body's poll, test pacing). On
+// Windows std::this_thread::sleep_for wakes at the system tick (~15.6 ms by
+// default; measured in CI as a 15.6 ms p50 wake), far past a 1.3–5.3 ms DAW
+// block, so it waits on a per-thread high-resolution waitable timer
+// (Windows 10 1803+), falling back to a yield.
+inline void preciseSleepUs(U us) noexcept {
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    thread_local const HANDLE t = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    LARGE_INTEGER due;
+    due.QuadPart = -LONGLONG(us > 0 ? us * 10 : 1);  // relative, 100 ns units
+    if (t && SetWaitableTimer(t, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(t, INFINITE);
+    else SwitchToThread();
+#else
+    std::this_thread::sleep_for(std::chrono::microseconds(us));
+#endif
+}
+
 struct HostOptions {
     // Sample rates at which the P2 engine has been verified. 44.1 kHz is
     // refused: the engine's AOO buffer arithmetic assumes 48 frames per ms
@@ -43,7 +63,7 @@ struct HostOptions {
     unsigned underrunFault{8};     // underruns within 128 records that stall the session (0: count only)
     U pollUs{100};
     void* sleepData{};
-    void (*sleepUs)(void*, U){};   // default: std::this_thread::sleep_for
+    void (*sleepUs)(void*, U){};   // default: preciseSleepUs
     void (*threadInit)(void*){};   // called once on the backend thread (e.g. Windows MMCSS)
     bool manual{false};            // tests: no thread; pump() drives
     bool downmixMono{true};
@@ -337,7 +357,7 @@ private:
     }
     void sleep(U us) noexcept {
         if (o_.sleepUs) o_.sleepUs(o_.sleepData, us);
-        else std::this_thread::sleep_for(std::chrono::microseconds(us));
+        else preciseSleepUs(us);
     }
 
     Region* r_{};

@@ -833,7 +833,7 @@ static int realtime(int B, double seconds, unsigned margin) {
         bool started = false;
         U startPos = 0;
         while (go.load()) {
-            while (nowUs() + 300 < next) std::this_thread::sleep_for(std::chrono::microseconds(200));
+            while (nowUs() + 300 < next) preciseSleepUs(200);
             while (nowUs() < next) {}
             if (nowUs() > next + period / 2) ++lateCalls;
             const U p = d.pos;
@@ -868,6 +868,11 @@ static int realtime(int B, double seconds, unsigned margin) {
                 (unsigned long long)lateCalls, (unsigned long long)checked, (unsigned long long)bad, int(h.lastFault()),
                 stallName(h.stallCause()));
     CHECK(checked > 0 && bad == 0);
+    // The bridge must keep up, not only stay correct: underruns (the body
+    // woke later than L) and late mock-DAW calls (the measurement itself is
+    // invalid) each at most 1 % of the calls.
+    CHECK(pr.body.get()->downUnderrun.load() * 100 <= calls);
+    CHECK(lateCalls * 100 <= calls);
     CHECK(!h.faulted());
     return 0;
 }
