@@ -330,6 +330,7 @@ CI의 상세 지연 표본을 볼 수 없어 이 작업 환경(Linux, CPU 할당
 - 플러그인 바이너리: pluginval 엄격도 10 SUCCESS(본체 없음 / 본체 동작 중), 시험 호스트 2 프로세스 단계 통과(Linux 로컬, Linux CI, Windows CI).
 - Windows CI: 첫 실행에서 본체가 15.6 ms 틱으로 깨어나는 결함을 찾아 고쳤다(고해상도 타이머, 실시간 시험 판정 강화). 수정 후 깨어남 p50 약 0.5 ms, 언더런 0, `p2bridge` 벤치 6회 모두 통과(64 브릿지 포함, 각 1회).
 - mingw-w64 교차 빌드: `bridge_test`, `p2bridge` 링크 성공(Windows 공유 메모리 경로 컴파일 확인). 이 컨테이너의 Wine이 동작하지 않아 실행은 Windows CI에서 확인한다.
+- BL-002: `bridge_test`에 `underrun_cause`(언더런 원인 분류, `docs/VST3_BRIDGE_IO.md` 9.6절)를 추가했다. 일반·ASan/UBSan·TSan 통과.
 - 4.5.5j.1: `bridge_test`에 `time_axis`(DAW 시각 축, 미래·과거 시각 거부, 실제 마감 초과 집계)와 `realtime_128_event`, `realtime_128_hybrid`를 추가했다. 폴링과 하이브리드는 DAW 신호 0을 판정한다. `session_handoff`, `session_final_gate`는 마감 잠금 집계를 판정한다. 일반·ASan/UBSan·TSan에서 통과했고 pluginval(엄격도 10)도 SUCCESS였다. 엔진 경유 30 s/120 s 비교는 `docs/VST3_BRIDGE_IO.md` 9.5절에 있다.
 
 ## 4. 알려진 간헐 동작
