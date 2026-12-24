@@ -1,0 +1,2 @@
+# active: scheduled runs may work. paused: runs stop at once without changes.
+mode=active

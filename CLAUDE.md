@@ -4,34 +4,37 @@
 
 ## 0. 시작 순서
 
-1. **작업 브랜치는 `research/autonomous-audio`다.** 기본 브랜치(`main`)에는 이 관리 문서가 없다. 먼저 `git fetch origin research/autonomous-audio && git checkout research/autonomous-audio`를 실행한다.
+1. **작업 브랜치는 `research/autonomous-audio`다.** 기본 브랜치(`main`)에는 이 관리 문서가 없다. 먼저 `git fetch origin research/autonomous-audio && git checkout -B research/autonomous-audio origin/research/autonomous-audio`를 실행한다.
 2. 다음 순서로 읽는다: `CLAUDE.md` → `AUTONOMY.md` → `ROADMAP.md` → `ACCEPTANCE.md` → `STATUS.md` → `BACKLOG.md` → `DECISIONS.md` → `BENCHMARKS.md`.
-3. 예약 실행은 `AUTONOMY.md`의 절차를 그대로 따른다: 잠금 확인 → 잠금 획득 → 작업 → 체크포인트 → 잠금 해제.
+3. 예약 실행은 `AUTONOMY.md`의 절차를 그대로 따른다: `tools/autonomy/autonomy.sh check` → `acquire` → 작업 → 체크포인트(`heartbeat`) → `release`.
+4. 이전 채팅의 기억에 의존하지 않는다. 필요한 사실은 모두 이 문서들과 `docs/`, Git 이력에 있다. 없으면 없다고 기록한다.
 
 ## 1. 목표와 원칙
 
-완벽에 가까운 저지연 합주용 오디오 엔진을 만든다. 품질과 안정성이 개발 속도보다 우선한다.
+Yamaha SYNCROOM에 준하거나 더 나은 실제 음악 합주 경험을 주는, 완벽에 가까운 오디오 엔진을 만든다. 개발 속도를 위해 핵심 오디오 품질을 타협하지 않는다. 동시에 실제 합주 성능에 기여하지 않는 연구와 반복 시험은 줄인다.
 
 | 원칙 | 의미 |
 |---|---|
 | **Audio First** | 실제 음악 합주 품질(끊김, 무음, 지연, 청각 안전)이 모든 판단의 첫 기준이다. 가상 시험을 통과하려고 제품 지연을 늘리지 않는다 |
 | **ASIO First** | Windows 제품 경로는 ASIO 장치 콜백이 시간 기준이다. 작은 버퍼(64·128)에서의 동작을 우선 설계한다 |
 | **DAW Native** | DAW 안에서는 DAW가 장치를 소유한다. VST3 Bridge는 DAW 콜백에서 대기·잠금·할당·I/O를 하지 않는다 |
-| **SYNCROOM Benchmark** | 2인 실합주 체감 지연과 안정성의 비교 기준. 6인 이상은 확장 목표다 |
+| **SYNCROOM Benchmark** | 2인 실합주 체감 지연과 안정성의 비교 기준. 128프레임 2인을 우선하고 256 기준선을 보존한다. 6인 이상은 확장 목표다 |
 
-## 2. 절대 규칙 (승인 없이 바꾸지 않는다)
+## 2. 절대 규칙
+
+승인 대상과 자율 범위의 전체 목록은 `AUTONOMY.md` 5절에 있다. 아래는 어떤 실행에서도 지키는 규칙이다.
 
 - `main` 병합·푸시 금지. 기존 PR 변경 금지. PR 생성은 사용자가 요청할 때만 한다.
 - 기존 연구 브랜치(`research/stage455*`) 변경 금지. 기존 Git 이력 재작성, 강제 푸시 금지.
-- 유료 CI 금지. GitHub 표준 호스팅 실행기(공개 저장소 무료)만 쓴다. 추가 과금 외부 서비스 금지.
-- **전역 안전 계약**(`ACCEPTANCE.md` 1절) 변경·완화 금지. 출력은 잠긴 채 시작하고 명시적 Recover로만 열린다. 자동 출력 재개는 금지다.
-- 핵심 엔진 교체 금지: 공식 AOO 전환, 리샘플러 교체, 엔진 경로 재작성은 승인 대상이다.
+- 유료 실행기와 추가 결제 금지. GitHub 표준 호스팅 실행기(공개 저장소 무료)만 쓴다.
+- **전역 출력 안전 계약**(`ACCEPTANCE.md` 1절) 변경·완화 금지. 출력은 잠긴 채 시작하고 명시적 Recover로만 열린다. 전역 출력의 자동 재개는 금지다.
+- 합격 기준 완화 금지. 핵심 엔진 전체 교체, 대규모 아키텍처 변경, 중요한 제품 기본값 변경은 승인 뒤에만 한다.
 - 실시간 오디오 스레드(장치 콜백, DAW `process()`)에서 할당·잠금·블로킹 대기·파일/콘솔 I/O·소켓 금지. 로그에는 이름, 식별자, 개인 경로를 남기지 않는다.
 - 비공개 JamRoom 저장소는 읽거나 바꾸지 않는다. 그 내부 정보(제품 구조, 엔진 외 기술 스택)를 이 공개 저장소에 쓰지 않는다.
 - 실행 파일·플러그인을 공개 Artifact로 올리지 않는다(텍스트 로그만).
 - 실제 마이크·악기, 외부 네트워크 시험, 물리 장치 검증을 했다고 주장하지 않는다. 가상 장치 결과로 실제 ASIO·DAW 호환성을 판단하지 않는다.
-- 같은 시험을 통과할 때까지 반복 실행하지 않는다. 실패한 실행도 모두 기록한다(`ACCEPTANCE.md` 4절).
-- 라이선스(GPL-3.0-or-later) 임의 변경 금지. 새 의존성은 승인 대상이다.
+- 같은 시험을 통과할 때까지 반복 실행하지 않는다. 같은 가설의 재시험은 최대 2회다. 실패한 실행도 모두 기록한다(`ACCEPTANCE.md` 4절).
+- 라이선스(GPL-3.0-or-later) 임의 변경 금지. 새 외부 의존성은 버전, 출처, 라이선스, 유지보수 상태를 `THIRD_PARTY_NOTICES.md`와 `third_party/`에 기록하고, GPL 호환이 아니거나 엔진 핵심을 대체하면 승인을 받는다.
 
 ## 3. 커밋 규칙
 
@@ -66,8 +69,9 @@ ctest --test-dir build -L realtime --output-on-failure       # 실시간(벽시�
 
 | 문서 | 내용 |
 |---|---|
-| `AUTONOMY.md` | 예약 실행 절차, 잠금, 승인 대기, 자율 범위, 예산 |
-| `STATUS.md` | 현재 상태, 실행 잠금, 체크포인트, 승인 대기열, 실행 이력 |
+| `AUTONOMY.md` | 예약 실행 절차, 잠금, 일시정지, 승인 대기, 권한, 등급, 예산 |
+| `.autonomy/`, `tools/autonomy/autonomy.sh` | 실행 잠금 파일, 일시정지 스위치, 잠금 도구 |
+| `STATUS.md` | 현재 상태, 검증 기준선, 후보 커밋, 체크포인트, 진행 중·지난 CI, 승인 대기열, 실행 이력 |
 | `BACKLOG.md` | 작업 후보와 분류(자율 가능/승인 필요) |
 | `ACCEPTANCE.md` | 안전 계약, 안정 기준선, 변경 유형별 검증 기준 |
 | `ROADMAP.md` | 단계 이력과 앞으로의 단계 |
