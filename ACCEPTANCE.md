@@ -66,7 +66,7 @@
 | 적응형 버퍼 크기 변경 | C | 없음(구현과 함께) |
 | 클록 보정과 버퍼 변경 동시 | C | 없음(구현과 함께) |
 | 점유 보정 과다 배출 | A, C | `guard-dose` |
-| 장치를 연 직후(1 s) Recover | A | `early-recover` |
+| 장치를 연 직후(1 s) Recover | A | `early-recover`, 두 장치 동시 시작은 `refill-start` |
 | 짧은 통신 장애 | A, D | `pair-gap`, `pair-stall`, `hold-return`, `engine_recovery_*` |
 | 장시간 통신 장애 | A, D | `hold-timeout`, `engine_recovery_*`(3 s) |
 | 복구 중 추가 장애 | A, D | `hold-repeat` |

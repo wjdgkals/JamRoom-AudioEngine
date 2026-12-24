@@ -65,6 +65,7 @@ JamRoom AudioEngine이 점진적으로 도달할 구조를 정리한다. 기존 
 | `txLateBlocks` | 조금 늦은 송신 블록의 0 전송(D-026) | `txQuantum`, 가변·큰 콜백, `leadSlack`+모드 3 조합 시험함(`txlate-variable`) | 없음(전송 시각·순서 동일) | `txlate-*` 통과, Windows 128 P/P | 채택(APR-003 조건부) | 기본 경로 |
 | `supplyHoldMs` | 2인 짧은 공백의 영구 무음(D-027, APR-002) | AOO 복귀 처리(D-028), 은닉 | 공백 시작의 끊김 | `hold-*`, `virtual_hold`, `core_supply_hold` 통과 | 실제 인터넷 공백 빈도 측정 뒤 별도 승인 | 계층 E 자동 복구로 통합 |
 | `trimStart` | 시작 때 AOO 큐에 남는 여분 1블록(D-033) | 점유 보정과 같은 큐를 움직임(배출·대기 중이면 하지 않고, 뺀 뒤 기준을 다시 잡음). `leadSlack`과 여유를 나눠 씀 | 늦은 도착을 견디는 한도 1블록 감소(256: 26 → 20 ms, 공백 뒤 20 → 16 ms) | `trim-*` 통과, 256 한 방향 −5.3 ms(가상), 공백 뒤에도 유지(B3b) | 장시간·실제 회선 확인 뒤 별도 승인 | 계층 D 예산으로 통합 |
+| `steadyRefill` | 재생 중 변환 비율이 1 아래로 내려갈 때의 가짜 언더런(D-035, BL-027) | `trimStart`·`supplyHoldMs`와 같은 AOO 보충 경로를 씀 | 보충이 일어난 스트림의 지연·여유가 최대 1블록 다름(양방향) | `refill-*` 통과, 128 시작 2초의 출력 잠김 5/56 → 0(가상) | CI와 실시간 확인 뒤 별도 승인 | 계층 E 수신 판정으로 통합 |
 | `Recovery::conceal` | 공백 경계 클릭(4.5.5e) | 2인에서는 쓰이지 않음 | 한 블록 페이드뿐 | 결정적 통과 | PLC 단계 결과 | PLC로 대체 |
 | 브릿지 `wake=event`·`hybrid`, `dawTime` | 본체 기상 지연(4.5.5j.1) | — | DAW 스레드 신호 비용 | `VST3_BRIDGE_IO.md` 9.5절 | 실제 DAW 측정 | Phase F |
 
