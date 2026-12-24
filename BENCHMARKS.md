@@ -102,3 +102,11 @@ P = 통과, F = 실패. 블록 순서는 256/128/64. 세부와 실패 원인은 
 | 2026-12-24 | run-20261224-1344 | `eea40bc`+진단 | LOC | `tools/bridge_ci.sh`(pluginval 포함) | 2개 동시 실행: 1개 통과, 1개는 64 단계 F(`reason=deadline`). 단독 실행: 통과(언더런 누계 42, TSan 빌드와 겹쳤을 수 있음) |
 | 2026-12-24 | run-20261224-1344 | `eea40bc`+진단 | LOC | 결정적 `-LE "realtime\|long"` | 159/159 통과(`early-recover` 추가). TSan: `early-recover`와 본체 `mode=body` 보고 0 |
 | 2026-12-24 | run-20261224-1344 | `eea40bc`+진단 | LOC | 실시간 7개 | 1차 6/7: `engine_loopback_realtime` F(B 장치 스레드 20 ms 이상 정지, `clock_steps=1`, 유일 송신자 공백으로 잠금. TSan 빌드와 겹쳤을 수 있음). 그 시험만 재시험 1회 P |
+| 2026-12-24 | run-20261224-1407 | `80d471f` | LCI 51600592252 | 120 s, direct/bridge | 256 기본값 P/P(p50 a→b 24.2/21.7 ms, b→a 29.1/26.3 ms, 성장 0). 128 `slack=1,occ=3,txlate=3` P/**F**: direct 무음 0(a→b 지연 변화 −3.0 ms), bridge 언더런 3·2.7 ms 무음 3개(식별 100 %, 도구 표시는 PASS였음). 128 기본값+`hold_ms=500` F/F(99.956/99.961 %): 공백 각 1건 10.7 ms 무음 뒤 재개, 잠금 0 |
+| 2026-12-24 | run-20261224-1407 | `80d471f` | WCI 51600595891 | 30 s 256 기본값, direct/bridge | P/P. pluginval 뒤 Recover 10.66 ms |
+| 2026-12-24 | run-20261224-1407 | `80d471f` | LCI 51600592252 | `press_to_remote_ms` | 256 10.66, 128 8.00, 64 5.33, pluginval 뒤 256 10.66 |
+| 2026-12-24 | run-20261224-1407 | `80d471f` | WCI 51600595891 | `press_to_remote_ms` | 256 10.67, 128 8.00, 64 4.00, pluginval 뒤 256 10.66 |
+| 2026-12-24 | run-20261224-1407 | `6c72716` | LOC(TSan) | `p2bridge` 통계 읽기 | 수정 전 16 s 보고 5, 수정 뒤 14 s poll·event·hybrid·direct 각 1회 보고 0 |
+| 2026-12-24 | run-20261224-1407 | `830e19c` | LOC | 결정적 `-LE "realtime\|long"` | 160/160 통과(`txlate-variable` 추가). `txlate-*` 3개 ASan/UBSan·TSan 보고 0 |
+| 2026-12-24 | run-20261224-1407 | `623e91d` | LOC | 14 s 128 브릿지, 본체 지연 3 ms 주입, 판정 전/후 각 1회 | 두 실행 모두 언더런 4. 이전 도구는 bridge=PASS(e2e로 FAIL), 새 도구는 식별 100 %에서 bridge=FAIL. 주입 없음 P |
+| 2026-12-24 | run-20261224-1407 | — | CI 로그 17개 재검토 | 과거 PASS 중 언더런 포함 여부 | 51600592252의 1건뿐. 이전 표의 브릿지 판정은 바뀌지 않는다 |
