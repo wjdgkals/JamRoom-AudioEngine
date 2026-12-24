@@ -1,5 +1,5 @@
-state=held
-holder=run-20261224-1857
-started=2026-12-24T18:57:51Z
-heartbeat=2026-12-24T19:44:11Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261224-1857 2026-12-24T19:44:14Z BL-027 steadyRefill option done, CI 51652112596 and 51652115935 in progress
