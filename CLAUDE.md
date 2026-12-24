@@ -20,6 +20,15 @@ Yamaha SYNCROOM에 준하거나 더 나은 실제 음악 합주 경험을 주는
 | **DAW Native** | DAW 안에서는 DAW가 장치를 소유한다. VST3 Bridge는 DAW 콜백에서 대기·잠금·할당·I/O를 하지 않는다 |
 | **SYNCROOM Benchmark** | 2인 실합주 체감 지연과 안정성의 비교 기준. 128프레임 2인을 우선하고 256 기준선을 보존한다. 6인 이상은 확장 목표다 |
 
+### 1.1 장기 개발 전략(2026-12-24 "Development Strategy V3", `DECISIONS.md` D-029)
+- **최종 구조를 향한 순차 개발.** 목표 구조는 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md`(계층 A 장치, B 송신, C 전송, D 적응형 지연 관리, E 수신 복구·품질, F 믹싱·출력)다. 단계는 `ROADMAP.md`의 Phase A–H다.
+- **보존.** 기존 Audio Core, P2Engine, AOO 연동, DeviceSession, ASIO Direct, VST3 Bridge와 연구 결과를 보존하고 점진적으로 발전시킨다. 처음부터 다시 만들지 않는다.
+- **현상을 섞지 않는다.** 네트워크 지터, 장치 클록 편차, 송신·수신 작업자 지연, 브릿지 기상 지연, 실제 손실, 수신 버퍼 부족, 엔진 내부 PCM 폐기, 안전장치 잠금은 서로 다른 해결책을 쓴다.
+- **제어 원칙.** 장기 클록 편차는 정밀한 리샘플링으로, 지터와 처리 지연은 재생 여유와 적응형 버퍼로 다룬다. 점유율을 맞추려고 필요한 여유까지 없애지 않는다. 아직 재생할 수 있는 PCM을 버리지 않는다. 여러 제어가 같은 오차를 중복 보정하지 않는다.
+- **구조 우선.** 같은 원인이 반복되면 임시 예외보다 책임 분리를 먼저 검토한다(`AUTONOMY.md` 1.6).
+- **SYNCROOM 자료.** 공개 자료에서 확인한 원칙만 쓴다. 비공개 알고리즘을 추측해 사실로 적지 않는다. 특허는 참고만 하고, 실시예를 그대로 구현하려면 권리 검토와 승인이 필요하다.
+- 핵심 엔진 완성 전에는 UI·아바타·그래픽 개발을 하지 않는다.
+
 ## 2. 절대 규칙
 
 승인 대상과 자율 범위의 전체 목록은 `AUTONOMY.md` 5절에 있다. 아래는 어떤 실행에서도 지키는 규칙이다.
@@ -73,8 +82,9 @@ ctest --test-dir build -L realtime --output-on-failure       # 실시간(벽시�
 | `.autonomy/`, `tools/autonomy/autonomy.sh` | 실행 잠금 파일, 일시정지 스위치, 잠금 도구 |
 | `STATUS.md` | 현재 상태, 검증 기준선, 후보 커밋, 체크포인트, 진행 중·지난 CI, 승인 대기열, 실행 이력 |
 | `BACKLOG.md` | 작업 후보와 분류(자율 가능/승인 필요) |
-| `ACCEPTANCE.md` | 안전 계약, 안정 기준선, 변경 유형별 검증 기준 |
-| `ROADMAP.md` | 단계 이력과 앞으로의 단계 |
+| `ACCEPTANCE.md` | 안전 계약, 안정 기준선, 변경 유형별 검증, 통합 회귀 상황, 엄격 검증(A)과 실사용 평가(B) |
+| `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md` | 목표 구조, 현상 분류, 제어 책임 표, 연구 옵션 기록, SYNCROOM 자료 사용 규칙 |
+| `ROADMAP.md` | 단계 이력과 Phase A–H |
 | `DECISIONS.md` | 설계 결정과 사용자 승인 기록 |
 | `BENCHMARKS.md` | 기준 측정값과 CI 실행 ID |
 | `docs/` | 구조, 시험, CI, 단계별 연구 기록(기존) |
