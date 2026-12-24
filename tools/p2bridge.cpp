@@ -468,6 +468,7 @@ int main(int argc, char** argv) {
         else if (k == "guard_us") guardUs = U(std::atoll(v.c_str()));
         else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());  // 0 off, 1 guard (before APR-003), 3 measured dose (default)
         else if (k == "hold_ms") cfg.recovery.supplyHoldMs = unsigned(std::atoi(v.c_str()));  // APR-002 research, 0: off
+        else if (k == "refill") cfg.steadyRefill = v == "1";  // BL-027 research: no false underrun while playing
         else if (k == "trim") cfg.trimStart = v == "1";  // BL-012 B3 research: drop a start surplus block while the output is locked
         else if (k == "legacy") {}  // 1: the defaults before APR-003 (applied above)
         else if (k == "slack") cfg.leadSlack = v == "1";  // BL-001 research: wait for late data inside the lead

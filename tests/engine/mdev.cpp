@@ -298,6 +298,7 @@ struct Sim {
     bool legacy{false};                        // APR-003: P2Config::previousDefaults()
     bool trim{false};                          // BL-012 B3: P2Config::trimStart
     double trimWindow{1.0};                    // P2Config::trimWindowSec
+    bool refill{false};                        // BL-027: P2Config::steadyRefill
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
     std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
     bool noRef{false};                         // 4.5.5f: no whole-run references (long runs)
@@ -335,6 +336,7 @@ static void make(Sim& s, unsigned slots) {
         if (s.occ >= 0) c.occupancy.mode = s.occ;
         c.trimStart = s.trim || std::getenv("MDEV_TRIM");
         c.trimWindowSec = s.trimWindow;
+        c.steadyRefill = s.refill || std::getenv("MDEV_REFILL");
         if (s.pace) {
             c.txQuantum = c.block;
             for (auto n : q.dev->sizes) c.txQuantum = std::gcd(c.txQuantum, n);
@@ -2385,7 +2387,7 @@ int main(int argc, char** argv) {
     // gap of a few blocks). Three participants, so listener 0's output stays
     // open; slot 1 (p2) is faulted.
     struct Resync { std::unique_ptr<Sim> s; Analysis a, b; U gaps{}; bool open{}; };
-    const auto resyncRun = [](unsigned block, unsigned lead, int aooMs, bool on, std::vector<Rule> rules, double ppm, double at, double back, U openGap = 667) {
+    const auto resyncRun = [](unsigned block, unsigned lead, int aooMs, bool on, std::vector<Rule> rules, double ppm, double at, double back, U openGap = 667, bool refill = false) {
         Resync r;
         r.s = build(3);
         auto& s = *r.s;
@@ -2395,6 +2397,7 @@ int main(int argc, char** argv) {
         s.seconds = back + 3;
         s.openGapUs = openGap;
         s.trim = on;
+        s.refill = refill;
         s.sizes = {{block}, {block}, {block}};
         s.p[0].fault = std::make_unique<FaultPlan>();
         s.p[0].fault->rules = std::move(rules);
@@ -2476,6 +2479,93 @@ int main(int argc, char** argv) {
         expect(on.gaps == 3 && on.open && clean(on.b.src[1]), "trim-resync-repeat: interrupted by the three outages only, heard afterwards");
         expect(on.b.src[1].lag <= on.a.src[1].lag + 258 && on.b.src[1].lag <= off.b.src[1].lag + 2, "trim-resync-repeat: at most one block later, never later than without the option");
     };
+    // BL-027 (docs/START_TRIM.md 6): two devices that start together. Until
+    // the clock fits become valid (2 s) both sides run at the nominal rate and
+    // each tick uses exactly one queued block; then the resampling ratio falls
+    // just under 1 and AOO reports an underrun with three blocks queued. If the
+    // user has pressed Recover before that, the output of a pair ends (S7).
+    tests["refill-start"] = [] {
+        struct Run { U gaps[2]{}, ends{}; Analysis a, b; };
+        const auto go = [](unsigned block, unsigned lead, int aoo, double ppm, U gap, bool refill) {
+            Run r;
+            auto s = build(2);
+            s->block = block;
+            s->lead = lead;
+            s->aooMs = aoo;
+            s->sizes = {{block}, {block}};
+            s->seconds = 6;
+            s->openGapUs = gap;
+            s->refill = refill;
+            s->p[0].recoverAt = s->p[1].recoverAt = 1.0;
+            make(*s, 1);
+            s->p[1].dev->ppm = ppm;
+            mesh(*s, 2);
+            U g[2]{};
+            s->event = [&](double t, Sim& m) { if (t < 1) for (std::size_t i = 0; i < 2; ++i) g[i] = m.p[i].eng->peerStats(0).gaps; };
+            run(*s, {0, 1});
+            for (std::size_t i = 0; i < 2; ++i) {
+                r.gaps[i] = s->p[i].eng->peerStats(0).gaps - g[i];
+                r.ends += s->p[i].eng->session().outputEndCount(OutputEnd::noReadySources);
+            }
+            r.a = analyse(*s, 0, {1}, sec(1.4), sec(5.5));
+            r.b = analyse(*s, 1, {0}, sec(1.4), sec(5.5));
+            return r;
+        };
+        unsigned met = 0;
+        for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}})
+            for (const double ppm : {-30.0, -1.0, 30.0})
+                for (const U gap : {U(667), U(2000), U(3300)}) {
+                    const auto off = go(block, lead, aoo, ppm, gap, false), on = go(block, lead, aoo, ppm, gap, true);
+                    const std::string n = "refill-start " + std::to_string(block) + " ppm " + std::to_string(int(ppm)) + " phase " + std::to_string(gap) + " us: ";
+                    std::printf("INFO %sinterruptions off %llu/%llu on %llu/%llu, output ends %llu/%llu, lag off %ld/%ld on %ld/%ld\n", n.c_str(),
+                                (unsigned long long)off.gaps[0], (unsigned long long)off.gaps[1], (unsigned long long)on.gaps[0], (unsigned long long)on.gaps[1],
+                                (unsigned long long)off.ends, (unsigned long long)on.ends, off.a.src[0].lag, off.b.src[0].lag, on.a.src[0].lag, on.b.src[0].lag);
+                    met += off.ends > 0;
+                    expect(on.gaps[0] + on.gaps[1] == 0 && on.ends == 0 && clean(on.a.src[0]) && clean(on.b.src[0]), n + "on: every block is heard through the first valid clock fit");
+                    if (!off.ends) expect(std::labs(on.a.src[0].lag - off.a.src[0].lag) <= 2 && std::labs(on.b.src[0].lag - off.b.src[0].lag) <= 2, n + "on: the delay is the same as off");
+                }
+        expect(met > 0, "refill-start: without the option an output ends in at least one of the runs");
+    };
+    // The same false underrun after an outage (128 frames, nearly equal
+    // clocks: up to 13 more interruptions), alone and with recurring late bursts.
+    tests["refill-outage"] = [resyncRun] {
+        unsigned more = 0;
+        for (const double ppm : {0.0, 1.0})
+            for (const U phase : {U(667), U(1300), U(2000), U(3300)}) {
+                const std::vector<Rule> gap{{1, 11.0, 11.1, 1, 0}};
+                const auto off = resyncRun(128, 3, 5, false, gap, ppm, 11, 13, phase), on = resyncRun(128, 3, 5, false, gap, ppm, 11, 13, phase, true);
+                const std::string n = "refill-outage ppm " + std::to_string(int(ppm)) + " phase " + std::to_string(phase) + " us: ";
+                std::printf("INFO %sinterruptions off %llu on %llu, lag off %ld on %ld\n", n.c_str(), (unsigned long long)off.gaps, (unsigned long long)on.gaps,
+                            off.b.src[1].lag, on.b.src[1].lag);
+                more += off.gaps > 1;
+                expect(on.gaps == 1 && on.open && clean(on.b.src[0]) && clean(on.b.src[1]), n + "on: one interruption, the outage itself");
+                expect(on.a.src[1].lag == off.a.src[1].lag && on.b.src[1].lag <= off.b.src[1].lag + 2, n + "on: never later than off");
+            }
+        expect(more > 0, "refill-outage: without the option the stream drops out again in at least one of the runs");
+        for (const auto& [block, lead, aoo, ms, every] : {std::tuple<unsigned, unsigned, int, double, double>{256, 2, 10, 18, 0.7}, {128, 3, 5, 14, 2.0}}) {
+            std::vector<Rule> rules;
+            for (double t = 11.5; t < 28; t += every) rules.push_back({1, t, t + ms / 1000, 2, 0});
+            const auto off = resyncRun(block, lead, aoo, false, rules, 0, 11, 25, 2000), on = resyncRun(block, lead, aoo, false, rules, 0, 11, 25, 2000, true);
+            const std::string n = "refill-outage " + std::to_string(block) + " late bursts: ";
+            std::printf("INFO %sinterruptions off %llu on %llu, lag off %ld on %ld\n", n.c_str(), (unsigned long long)off.gaps, (unsigned long long)on.gaps,
+                        off.b.src[1].lag, on.b.src[1].lag);
+            expect(on.gaps <= off.gaps && on.open && on.b.src[1].lag <= off.b.src[1].lag + 2, n + "on: neither more interruptions nor more delay than off");
+        }
+    };
+    // The option must not use up margin: the longest single late arrival a
+    // steady stream absorbs is the same with it on.
+    tests["refill-late"] = [resyncRun] {
+        for (const auto& [block, lead, aoo, pass, fail] :
+             {std::tuple<unsigned, unsigned, int, double, double>{256, 2, 10, 20, 28}, {128, 3, 5, 12, 16}, {64, 4, 5, 8, 12}})
+            for (const double ms : {pass, fail}) {
+                const std::vector<Rule> late{{1, 11.0, 11.0 + ms / 1000, 2, 0}};
+                const auto off = resyncRun(block, lead, aoo, false, late, 5, 11, 12, 2000), on = resyncRun(block, lead, aoo, false, late, 5, 11, 12, 2000, true);
+                const std::string n = "refill-late " + std::to_string(block) + ", " + std::to_string(int(ms)) + " ms: ";
+                std::printf("INFO %sinterruptions off %llu on %llu, lag off %ld on %ld\n", n.c_str(), (unsigned long long)off.gaps, (unsigned long long)on.gaps,
+                            off.a.src[1].lag, on.a.src[1].lag);
+                expect(on.gaps == off.gaps && on.gaps == (ms == fail) && on.a.src[1].lag == off.a.src[1].lag, n + "same margin and same delay as off");
+            }
+    };
     // An output that is already open is never touched, whatever is queued.
     tests["trim-open"] = [trimRun] {
         const auto off = trimRun(false, 2000, 0.5, 0), on = trimRun(true, 2000, 0.5, 0);
@@ -2532,8 +2622,8 @@ int main(int argc, char** argv) {
         o.previousDefaults();
         expect(d.leadSlack && d.occupancy.mode == 3 && d.txLateBlocks >= d.lead, "defaults: leadSlack, occupancy mode 3, txLateBlocks up to the lead");
         expect(!o.leadSlack && o.occupancy.mode == 1 && o.txLateBlocks == 0, "defaults: previousDefaults() turns all three back");
-        expect(d.block == 256 && d.lead == 2 && d.aooBufferMs == 10 && d.recovery.supplyHoldMs == 0 && !d.recovery.conceal,
-               "defaults: 256 frames, lead 2, AOO 10 ms, supply hold and concealment off");
+        expect(d.block == 256 && d.lead == 2 && d.aooBufferMs == 10 && d.recovery.supplyHoldMs == 0 && !d.recovery.conceal && !d.trimStart && !d.steadyRefill,
+               "defaults: 256 frames, lead 2, AOO 10 ms, supply hold, concealment, trimStart and steadyRefill off");
     };
     // BL-026: every other scenario presses Recover at 8 s. A user (and the
     // bridge test host) presses it within the first seconds, while the clock

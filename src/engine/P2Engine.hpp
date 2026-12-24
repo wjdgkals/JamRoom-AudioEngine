@@ -514,6 +514,15 @@ struct P2Config {
     double trimWindowSec{1.0};
     double trimStartSec{4.0};
     double trimRepeatSec{30.0};
+    // BL-027 research option (docs/START_TRIM.md 6), off by default. AOO
+    // decides with the old resampling ratio that it holds enough samples, then
+    // applies the new one: when the ratio falls through 1 (the device clock fit
+    // becomes valid 2 s after the start; a stream settles after an outage) it
+    // can be one sample short and play nothing with whole blocks queued. With
+    // this on, a stream in `playing` takes the next block instead. Not before:
+    // while a stream starts (resync, silent) the same false underrun also
+    // discards a surplus block (D-028).
+    bool steadyRefill{false};
     // Stage 4.5.5f: horizon (s) of the device clock fit (StreamClock).
     double clockHorizonSec{20};
     // Stage 4.5.5f occupancy guard, per participant (docs/CLOCK_455F.md).
@@ -591,7 +600,7 @@ struct P2Config {
 inline std::string optionsText(const P2Config& c) {
     return "slack=" + std::to_string(int(c.leadSlack)) + " occ=" + std::to_string(c.occupancy.mode) + " txlate=" +
            std::to_string(std::min(c.txLateBlocks, c.lead)) + " hold_ms=" + std::to_string(c.recovery.supplyHoldMs) +
-           " trim=" + std::to_string(int(c.trimStart));
+           " trim=" + std::to_string(int(c.trimStart)) + " refill=" + std::to_string(int(c.steadyRefill));
 }
 
 // Lock-free counters: one writer each, read by the owner.
@@ -1118,7 +1127,9 @@ public:
             float* out[]{pcm};
             // APR-002 or BL-012 B3b, option on, a stream that has been out: the
             // settling resampling ratio must not end it again (cmake/AooPatch.cmake).
-            jamroom_aoo_ratio_refill((cfg_.recovery.supplyHoldMs || (cfg_.trimStart && (!sl.keepSurplus || sl.st == StreamState::playing))) && sl.wasOut);
+            // BL-027, option on: nor may it interrupt one that plays steadily.
+            const bool steady = cfg_.steadyRefill && sl.st == StreamState::playing;
+            jamroom_aoo_ratio_refill(steady || ((cfg_.recovery.supplyHoldMs || (cfg_.trimStart && (!sl.keepSurplus || sl.st == StreamState::playing))) && sl.wasOut));
             // BL-012 B3: decided at the last tick; only if still unheard.
             const bool trim = sl.trimDue && !session_.delivering();
             sl.trimDue = false;
