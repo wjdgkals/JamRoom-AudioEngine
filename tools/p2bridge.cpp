@@ -733,7 +733,9 @@ int main(int argc, char** argv) {
     }
     const bool e2eOk = ab.blocks > 0 && ab.identified == ab.blocks && ba.blocks > 0 && ba.identified == ba.blocks;
     const bool selfOk = bb < 0.5 && (monitor || aa < 0.5);
-    const bool bridgeOk = !bridge || (!hostFaulted && overflows == 0 && dawSide.overCeiling.load() == 0 && dawSide.tr.lost() == 0);
+    // Underruns fail the run (ACCEPTANCE.md 4): the identification blocks do not
+    // cover every frame, so a silent block can leave identified at 100 %.
+    const bool bridgeOk = !bridge || (!hostFaulted && underruns == 0 && overflows == 0 && dawSide.overCeiling.load() == 0 && dawSide.tr.lost() == 0);
     std::printf("verdict e2e=%s self=%s bridge=%s (underruns counted: %llu)\n", e2eOk ? "PASS" : "FAIL", selfOk ? "PASS" : "FAIL",
                 bridgeOk ? "PASS" : "FAIL", (unsigned long long)underruns);
     ok &= e2eOk && selfOk && bridgeOk;
