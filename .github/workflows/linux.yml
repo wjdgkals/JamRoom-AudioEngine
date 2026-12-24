@@ -33,6 +33,10 @@ on:
         description: "blocks.yml: extra p2multi keys"
         type: string
         default: ""
+      refill_ab:
+        description: APR-004 same-runner comparison of refill=1 and refill=0 (defaults-ab.yml)
+        type: boolean
+        default: false
       bridge:
         description: Stage 4.5.5j JamRoom Bridge VST3 plugin, pluginval, two-process bridge and benches (bridge.yml)
         type: boolean
@@ -103,6 +107,14 @@ jobs:
     if: ${{ inputs.multi }}
     uses: ./.github/workflows/multi.yml
     with:
+      os_list: '["ubuntu-24.04"]'
+
+  refill-ab:
+    if: ${{ inputs.refill_ab }}
+    uses: ./.github/workflows/defaults-ab.yml
+    with:
+      key: refill
+      pairs: "5"
       os_list: '["ubuntu-24.04"]'
 
   aoo:

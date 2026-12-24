@@ -524,7 +524,7 @@ struct P2Config {
     double trimWindowSec{1.0};
     double trimStartSec{4.0};
     double trimRepeatSec{30.0};
-    // BL-027 research option (docs/START_TRIM.md 6), off by default. AOO
+    // BL-027 (docs/START_TRIM.md 6), default on (APR-004, D-037). AOO
     // decides with the old resampling ratio that it holds enough samples, then
     // applies the new one: when the ratio falls through 1 (the device clock fit
     // becomes valid 2 s after the start; a stream settles after an outage) it
@@ -535,7 +535,7 @@ struct P2Config {
     // itself change the queue, so in the runs where it occurs the delay (and,
     // with it, the margin for late data) can end up to one block below or
     // above the one without the option.
-    bool steadyRefill{false};
+    bool steadyRefill{true};
     // Stage 4.5.5f: horizon (s) of the device clock fit (StreamClock).
     double clockHorizonSec{20};
     // Stage 4.5.5f occupancy guard, per participant (docs/CLOCK_455F.md).
@@ -600,12 +600,13 @@ struct P2Config {
         // in a burst is dropped while still silent (late burst; it resyncs).
         bool dropExcess{true};
     } occupancy{};
-    // The behaviour before APR-003 (D-032): the three options off again. Kept
+    // The behaviour before APR-003 and APR-004 (D-032, D-037): all four off. Kept
     // for comparison and as the way back until Phase H decides.
     void previousDefaults() noexcept {
         leadSlack = false;
         occupancy.mode = 1;
         txLateBlocks = 0;
+        steadyRefill = false;
     }
 };
 
@@ -675,6 +676,7 @@ struct PeerStats {
     std::atomic<U> occRef{}, corrTicks{}, guardActs{}, excessDrops{};
     std::atomic<U> startTrims{};  // BL-012 B3: blocks removed while the output was locked
     std::atomic<U> refills{};     // BL-027: ticks saved from a false underrun by taking the next block
+    std::atomic<U> falseGaps{};   // interruptions (of `gaps`) with more than a block still queued: not a lack of data
     void reset() {
         for (auto* a : {&callbacks, &notReady, &framesPresent, &framesMissing, &framesPlayed, &framesHeld, &framesConcealed, &ramps,
                         &ticks, &playing, &late, &busy, &overflow, &aheadSum, &aheadMax, &aheadN, &arrivals, &aooRejected,
@@ -690,6 +692,7 @@ struct PeerStats {
         excessDrops.store(0);
         startTrims.store(0);
         refills.store(0);
+        falseGaps.store(0);
         aheadMin.store(~U(0));
     }
 };
@@ -727,6 +730,7 @@ struct StreamEvent {
     U sinceArrivalUs{};         // since the newest datagram (~0: none yet)
     U wakeLateUs{};             // this tick ran this long after it was due
     float fill{};               // AOO queue fill ratio after the tick (-1: unknown)
+    long queued{-1};            // the same in samples (-1: unknown)
     double corrPpm{};           // occupancy correction now
     U resets{};                 // the slot's AOO queue resets so far
 };
@@ -1332,10 +1336,13 @@ private:
         // 4.5.5e: the stream state decides whether this block plays.
         const StreamState before = sl.st;
         const unsigned arrivedNow = unsigned(sl.arrived);
+        // A failed read consumes nothing, so this is what the tick had to play.
+        const long queued = fill < 0.f ? -1 : std::lround(double(fill) * double(aooCapacity_));
+        if (before == StreamState::playing && !playable && queued > long(cfg_.block)) sl.stats.falseGaps.fetch_add(1, std::memory_order_relaxed);
         const bool playing = advance(sl, playable, fill);
         if (streamLog_ && (before != sl.st || (!playable && sl.st != StreamState::absent)))
             streamLog_->add({now, sl.k, i, before, sl.st, playable, arrivedNow,
-                             sl.lastArrivalUs ? now - std::min(now, sl.lastArrivalUs) : ~U(0), wakeLate, fill, sl.u,
+                             sl.lastArrivalUs ? now - std::min(now, sl.lastArrivalUs) : ~U(0), wakeLate, fill, queued, sl.u,
                              sl.stats.resets.load(std::memory_order_relaxed)});
         occupancy(sl, playing && playable, fill);
         if (cfg_.trimStart) watchSurplus(sl, playing && playable, fill);

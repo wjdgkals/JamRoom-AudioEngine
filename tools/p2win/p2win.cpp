@@ -186,7 +186,7 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> kv{{"type", ""}, {"device", ""}, {"input_device", ""}, {"rate", "48000"},
                                           {"buffer", "256"}, {"inputs", "0"}, {"first_out", "0"}, {"first_in", "0"},
                                           {"input", "ident"}, {"level_db", "-30"}, {"lead", "2"}, {"block", "256"},
-                                          {"aoo_ms", "10"}, {"seconds", "120"}, {"log", ""}, {"status_s", "2"}, {"buffers", ""}, {"legacy", "0"}};
+                                          {"aoo_ms", "10"}, {"seconds", "120"}, {"log", ""}, {"status_s", "2"}, {"buffers", ""}, {"legacy", "0"}, {"refill", ""}};
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         const auto eq = a.find('=');
@@ -201,7 +201,8 @@ int main(int argc, char** argv) {
     cfg.lead = unsigned(std::atoi(kv["lead"].c_str()));
     cfg.block = unsigned(std::atoi(kv["block"].c_str()));
     cfg.aooBufferMs = std::atoi(kv["aoo_ms"].c_str());
-    if (kv["legacy"] == "1") cfg.previousDefaults();  // the behaviour before APR-003
+    if (kv["legacy"] == "1") cfg.previousDefaults();  // the behaviour before APR-003 and APR-004
+    if (!kv["refill"].empty()) cfg.steadyRefill = kv["refill"] == "1";  // BL-027 (default 1)
     cfg.amp = amp;
     const std::string in = kv["input"];
     cfg.input = in == "device" ? InputSource::device : in == "tone" ? InputSource::tone : in == "silence" ? InputSource::silence : InputSource::ident;

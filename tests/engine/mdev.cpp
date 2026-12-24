@@ -300,7 +300,7 @@ struct Sim {
     bool legacy{false};                        // APR-003: P2Config::previousDefaults()
     bool trim{false};                          // BL-012 B3: P2Config::trimStart
     double trimWindow{1.0};                    // P2Config::trimWindowSec
-    bool refill{false};                        // BL-027: P2Config::steadyRefill
+    int refill{-1};                            // BL-027: P2Config::steadyRefill (-1: default)
     bool perPeer{false};                       // BL-012 B2: P2Config::slackPerPeer
     bool wakeTimes{false};                     // the RX step runs only when it asked to (rxWorker), not at every 50 us
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
@@ -340,7 +340,8 @@ static void make(Sim& s, unsigned slots) {
         if (s.occ >= 0) c.occupancy.mode = s.occ;
         c.trimStart = s.trim || std::getenv("MDEV_TRIM");
         c.trimWindowSec = s.trimWindow;
-        c.steadyRefill = s.refill || std::getenv("MDEV_REFILL");
+        if (const char* e = std::getenv("MDEV_REFILL")) c.steadyRefill = std::atoi(e) != 0;
+        if (s.refill >= 0) c.steadyRefill = s.refill != 0;
         c.slackPerPeer = s.perPeer || std::getenv("MDEV_SLACK_PEER");
         if (s.pace) {
             c.txQuantum = c.block;
@@ -2621,6 +2622,131 @@ int main(int argc, char** argv) {
         }
         expect(acted > 0, "refill-late: the option acts in these runs");
     };
+    // APR-004: the default (on) with the other defaults (APR-003), 2 to 4
+    // participants, clock differences, data that is late again and again and
+    // an outage with its resync. Listener 0 hears the faults; the sum over
+    // every direction of every participant.
+    struct Mix { U gaps{}, falseGaps{}, refills{}, ends{}, failed{}, faulted{}; long lag{}, lagEnd{}; bool steady{true}; };
+    const auto mixRun = [](unsigned n, unsigned block, unsigned lead, int aoo, U phase, double ppm, double lateMs, bool outage, int refill) {
+        Mix r;
+        auto s = build(n);
+        s->block = block;
+        s->lead = lead;
+        s->aooMs = aoo;
+        s->sizes.assign(n, {block});
+        s->seconds = 27;
+        s->openGapUs = phase;
+        s->refill = refill;
+        const unsigned slot = n - 2;  // listener 0 hears participant n - 1 there
+        auto f = std::make_unique<FaultPlan>();
+        if (outage) f->rules.push_back({slot, 11.0, 11.1, 1, 0});
+        if (lateMs > 0) for (double t = 12.5; t < 22; t += 1.3) f->rules.push_back({slot, t, t + lateMs / 1000, 2, 0});
+        s->p[0].fault = std::move(f);
+        make(*s, n - 1);
+        for (std::size_t i = 0; i < n; ++i) s->p[i].dev->ppm = i % 2 ? ppm : -ppm * double(i) / 2;
+        mesh(*s, n);
+        std::vector<std::vector<U>> g(n, std::vector<U>(n)), q = g;
+        s->event = [&](double t, Sim& m) {
+            if (t < 8.5) for (std::size_t i = 0; i < n; ++i) for (unsigned k = 0; k + 1 < n; ++k) {
+                g[i][k] = m.p[i].eng->peerStats(k).gaps;
+                q[i][k] = m.p[i].eng->peerStats(k).falseGaps;
+            }
+        };
+        std::vector<std::size_t> all(n);
+        for (std::size_t i = 0; i < n; ++i) all[i] = i;
+        run(*s, all);
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& e = *s->p[i].eng;
+            for (unsigned k = 0; k + 1 < n; ++k) {
+                r.gaps += e.peerStats(k).gaps - g[i][k];
+                r.falseGaps += e.peerStats(k).falseGaps - q[i][k];
+                r.refills += e.peerStats(k).refills;
+            }
+            r.faulted = i == 0 ? e.peerStats(slot).gaps - g[0][slot] : r.faulted;
+            r.ends += e.session().outputEndCount(OutputEnd::noReadySources);
+            std::vector<std::size_t> who;
+            for (std::size_t k = 0; k < n; ++k) if (k != i) who.push_back(k);
+            const auto a = analyse(*s, i, who, sec(23), sec(26.5));
+            for (const auto& x : a.src) { r.steady &= clean(x); r.failed += x.failed; }
+            if (i == 0) r.lagEnd = a.src.back().lag;
+            if (i == 0) r.lag = analyse(*s, i, who, sec(9), sec(10.9)).src.back().lag;
+        }
+        return r;
+    };
+    for (const unsigned n : {2u, 3u, 4u})
+    tests["refill-mix-" + std::to_string(n)] = [mixRun, n] {
+        U falseOff = 0, falseOn = 0, gapsOff = 0, gapsOn = 0, refills = 0;
+        for (const auto& [block, lead, aoo, late] : {std::tuple<unsigned, unsigned, int, double>{256, 2, 10, n == 2 ? 10.0 : 14.0}, {128, 3, 5, 9}})
+                for (const double ppm : {0.0, 1.0, 80.0})
+                    for (const U phase : {U(667), U(2000)}) {
+                        const bool outage = n > 2;  // a pair's output ends at an outage (S7)
+                        const auto off = mixRun(n, block, lead, aoo, phase, ppm, late, outage, 0), on = mixRun(n, block, lead, aoo, phase, ppm, late, outage, -1);
+                        const std::string m = "refill-mix " + std::to_string(n) + " peers " + std::to_string(block) + " ppm " + std::to_string(int(ppm)) + " phase " + std::to_string(phase) + ": ";
+                        std::printf("INFO %soff gaps %llu (false %llu, faulted stream %llu) ends %llu lag %ld -> %ld | on gaps %llu (false %llu, faulted %llu) ends %llu lag %ld -> %ld refills %llu\n", m.c_str(),
+                                    (unsigned long long)off.gaps, (unsigned long long)off.falseGaps, (unsigned long long)off.faulted, (unsigned long long)off.ends, off.lag, off.lagEnd,
+                                    (unsigned long long)on.gaps, (unsigned long long)on.falseGaps, (unsigned long long)on.faulted, (unsigned long long)on.ends, on.lag, on.lagEnd, (unsigned long long)on.refills);
+                        falseOff += off.falseGaps; falseOn += on.falseGaps; gapsOff += off.gaps; gapsOn += on.gaps; refills += on.refills;
+                        expect(on.falseGaps == 0, m + "on: no interruption with a block still queued");
+                        expect(on.gaps <= off.gaps && on.ends <= off.ends, m + "on: no more interruptions than off");
+                        expect(!outage || on.gaps >= 1, m + "on: the outage itself is still an interruption");
+                        expect(on.steady, m + "on: every block of every direction is heard afterwards");
+                        expect(std::labs(on.lagEnd - off.lagEnd) <= long(block) + 2 || on.lagEnd < off.lagEnd, m + "on: at most one block later than off");
+                    }
+        std::printf("INFO refill-mix total: gaps %llu -> %llu, false %llu -> %llu, refills %llu\n", (unsigned long long)gapsOff, (unsigned long long)gapsOn,
+                    (unsigned long long)falseOff, (unsigned long long)falseOn, (unsigned long long)refills);
+        // Two participants meet it at the start (refill-start), three and four here.
+        expect(n == 2 ? gapsOn == 0 : falseOff > 0 && refills > 0, "refill-mix: the runs meet the defect (two participants: no interruption at all)");
+    };
+    // Measurement, not in CTest (docs/START_TRIM.md 6.5): the delay and the
+    // longest single late arrival a steady stream absorbs, off and on, for
+    // listener n - 2 (its last slot), whose stream the start can change.
+    for (const unsigned n : {2u, 3u, 4u})
+        for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}})
+            tests["refill-margin-" + std::to_string(n) + "-" + std::to_string(block)] = [n, block = block, lead = lead, aoo = aoo] {
+                const auto one = [&](U phase, double ppm, double ms, int refill, long& lag, U& refills) {
+                    auto s = build(n);
+                    s->block = block; s->lead = lead; s->aooMs = aoo;
+                    s->sizes.assign(n, {block});
+                    s->seconds = 10; s->openGapUs = phase; s->refill = refill; s->noRef = ms > 0;
+                    const std::size_t me = n - 2; const unsigned slot = n - 2;
+                    s->p[me].fault = std::make_unique<FaultPlan>();
+                    if (ms > 0) s->p[me].fault->rules.push_back({slot, 9.0, 9.0 + ms / 1000, 2, 0});
+                    make(*s, n - 1);
+                    for (std::size_t i = 0; i < n; ++i) s->p[i].dev->ppm = i % 2 ? ppm : -ppm;
+                    mesh(*s, n);
+                    U g0 = 0;
+                    s->event = [&](double t, Sim& m) { if (t < 8.8) g0 = m.p[me].eng->peerStats(slot).gaps; };
+                    std::vector<std::size_t> all(n);
+                    for (std::size_t i = 0; i < n; ++i) all[i] = i;
+                    run(*s, all);
+                    if (ms == 0) { lag = analyse(*s, me, {n - 1}, sec(8.4), sec(9.4)).src[0].lag; refills = s->p[me].eng->peerStats(slot).refills; }
+                    return s->p[me].eng->peerStats(slot).gaps == g0;
+                };
+                for (const double ppm : {0.0, 10.0})
+                    for (const U phase : {U(667), U(2000), U(3300), U(4600)}) {
+                        long lag[2]{}; int most[2]{}; U refills[2]{};
+                        for (int r = 0; r < 2; ++r) {
+                            one(phase, ppm, 0, r, lag[r], refills[r]);
+                            int lo = 0, hi = 40;  // ms: lo absorbed, hi not
+                            while (hi - lo > 1) { const int mid = (lo + hi) / 2; long l; U f; (one(phase, ppm, mid, r, l, f) ? lo : hi) = mid; }
+                            most[r] = lo;
+                        }
+                        std::printf("INFO refill-margin n=%u block=%u ppm=%g phase=%llu refills=%llu lag %ld -> %ld late_ms %d -> %d\n", n, block, ppm,
+                                    (unsigned long long)phase, (unsigned long long)refills[1], lag[0], lag[1], most[0], most[1]);
+                    }
+            };
+    // A real lack of data stays one: the sender stops for longer than the
+    // buffer and the lead (as its TX worker did in CI 51675864682). On or off,
+    // the pair's output ends with less than a block queued, not a false gap.
+    tests["refill-short"] = [mixRun] {
+        for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}})
+            for (const int refill : {0, -1}) {
+                const auto r = mixRun(2, block, lead, aoo, 667, 0, 45, false, refill);
+                std::printf("INFO refill-short %u refill=%d: faulted stream gaps %llu, false %llu, output ends %llu\n", block, refill ? 1 : 0,
+                            (unsigned long long)r.faulted, (unsigned long long)r.falseGaps, (unsigned long long)r.ends);
+                expect(r.faulted >= 1 && r.ends >= 1 && (refill == 0 || r.falseGaps == 0), "refill-short: a lack of data is reported as one and ends the output (S7)");
+            }
+    };
     // An output that is already open is never touched, whatever is queued.
     tests["trim-open"] = [trimRun] {
         const auto off = trimRun(false, 2000, 0.5, 0), on = trimRun(true, 2000, 0.5, 0);
@@ -2675,10 +2801,10 @@ int main(int argc, char** argv) {
         const P2Config d{};
         P2Config o{};
         o.previousDefaults();
-        expect(d.leadSlack && d.occupancy.mode == 3 && d.txLateBlocks >= d.lead, "defaults: leadSlack, occupancy mode 3, txLateBlocks up to the lead");
-        expect(!o.leadSlack && o.occupancy.mode == 1 && o.txLateBlocks == 0, "defaults: previousDefaults() turns all three back");
-        expect(d.block == 256 && d.lead == 2 && d.aooBufferMs == 10 && d.recovery.supplyHoldMs == 0 && !d.recovery.conceal && !d.trimStart && !d.steadyRefill,
-               "defaults: 256 frames, lead 2, AOO 10 ms, supply hold, concealment, trimStart and steadyRefill off");
+        expect(d.leadSlack && d.occupancy.mode == 3 && d.txLateBlocks >= d.lead && d.steadyRefill, "defaults: leadSlack, occupancy mode 3, txLateBlocks up to the lead, steadyRefill (APR-004)");
+        expect(!o.leadSlack && o.occupancy.mode == 1 && o.txLateBlocks == 0 && !o.steadyRefill, "defaults: previousDefaults() turns all four back");
+        expect(d.block == 256 && d.lead == 2 && d.aooBufferMs == 10 && d.recovery.supplyHoldMs == 0 && !d.recovery.conceal && !d.trimStart && !d.slackPerPeer,
+               "defaults: 256 frames, lead 2, AOO 10 ms, supply hold, concealment, trimStart and slackPerPeer off");
     };
     // BL-026: every other scenario presses Recover at 8 s. A user (and the
     // bridge test host) presses it within the first seconds, while the clock

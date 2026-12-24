@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# APR-003 (D-032): the engine defaults against the ones before (legacy=1) on
-# one Windows runner, alternating, a fixed number of runs. Loopback, virtual
+# The engine defaults against the ones before, on one runner, alternating, a
+# fixed number of runs. key=legacy: APR-003 (D-032), all options, 4 participants
+# at 256. key=refill: APR-004 (D-037), steadyRefill alone, 2 to 4 at 128 frames. Loopback, virtual
 # devices. Every run is recorded; none is repeated. The job fails only when a
 # run gives no result: the comparison is read from the table.
 name: Defaults comparison (real time)
@@ -11,13 +12,23 @@ on:
       pairs:
         type: string
         default: "10"
+      key:
+        type: string
+        default: legacy
+      os_list:
+        type: string
+        default: '["windows-2022"]'
 
 permissions:
   contents: read
 
 jobs:
   compare:
-    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os_list) }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
@@ -28,30 +39,46 @@ jobs:
           persist-credentials: false
       - name: Configure and build p2multi
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_ASIO=OFF -DJAE_WINDOWS_DEVICE=OFF 2>&1 | tail -3
+          if [ "$RUNNER_OS" = Windows ]; then
+            cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_ASIO=OFF -DJAE_WINDOWS_DEVICE=OFF 2>&1 | tail -3
+          else
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -3
+          fi
           cmake --build build --config Release --target p2multi --parallel 2 2>&1 | tail -3
-          test -x build/Release/p2multi.exe
+          test -x build/Release/p2multi.exe -o -x build/p2multi
       - name: Alternating runs
         env:
           PAIRS: ${{ inputs.pairs }}
+          KEY: ${{ inputs.key }}
         run: |
           mkdir -p logs; bad=0
-          run() {  # scenario, legacy, index, options...
-            local out="logs/$1_$2_$3.txt" rc=0 s="$1" l="$2" r="$3"; shift 3
-            build/Release/p2multi.exe --allow-loopback-and-recover 4 24 legacy="$l" "$@" > "$out" 2>&1 || rc=$?
+          exe=build/p2multi; [ -x "$exe" ] || exe=build/Release/p2multi.exe
+          sum() { grep -oE "$1=[0-9]+" "$2" | cut -d= -f2 | awk '{s+=$1} END {print s+0}'; }
+          run() {  # scenario, key value, index, participants, options...
+            local out="logs/$1_$2_$3.txt" rc=0 s="$1" l="$2" r="$3" n="$4"; shift 4
+            "$exe" --allow-loopback-and-recover "$n" 24 "$KEY=$l" "$@" > "$out" 2>&1 || rc=$?
             grep -q '^summary' "$out" || bad=$((bad + 1))
-            echo "AB scenario=$s legacy=$l run=$r rc=$rc ends=$(grep '^silence peer=' "$out" | grep -oE 'end_reason=[a-z_]+' | cut -d= -f2 | paste -sd,) $(grep -oE 'delivery_pct_worst=[0-9.]+' "$out" | head -1) $(grep -oE 'near_device_stall=[0-9]+' "$out" | head -1)" | tee -a ab.log
-            if [ $rc -ne 0 ]; then grep -E '^(options|silence|peer=)' "$out" | cut -c1-700 || true; fi
+            echo "AB scenario=$s $KEY=$l run=$r rc=$rc refills=$(sum refills "$out") false_gaps=$(sum false_gaps "$out") ends=$(grep '^silence peer=' "$out" | grep -oE 'end_reason=[a-z_]+' | cut -d= -f2 | paste -sd,) $(grep -oE 'delivery_pct_worst=[0-9.]+' "$out" | head -1) $(grep -oE 'near_device_stall=[0-9]+' "$out" | head -1)" | tee -a ab.log
+            if [ $rc -ne 0 ]; then grep -E '^(options|silence|silence_gap|peer=)' "$out" | cut -c1-700 || true; fi
           }
           for r in $(seq 1 "$PAIRS"); do
             order="0 1"; [ $((r % 2)) -eq 0 ] && order="1 0"
             for l in $order; do
-              run loss5_conceal "$l" "$r" fault=loss fault_ms=2000 loss=0.05 conceal=1
-              run churn "$l" "$r" churn=1
+              if [ "$KEY" = refill ]; then
+                b="block=128 lead=3 aoo_ms=5 dev=128"
+                run pair128 "$l" "$r" 2 $b
+                run gap3_128 "$l" "$r" 3 $b fault=gap fault_ms=100
+                run gap4_128 "$l" "$r" 4 $b fault=gap fault_ms=100
+                run churn4_128 "$l" "$r" 4 $b churn=1
+              else
+                run loss5_conceal "$l" "$r" 4 fault=loss fault_ms=2000 loss=0.05 conceal=1
+                run churn "$l" "$r" 4 churn=1
+              fi
             done
           done
           echo "== table"; cat ab.log
-          for s in loss5_conceal churn; do for l in 0 1; do
-            echo "ABSUM scenario=$s legacy=$l runs=$(grep -c "scenario=$s legacy=$l " ab.log) failed=$(grep "scenario=$s legacy=$l " ab.log | grep -vc ' rc=0 ' || true)"
+          for s in $(grep -oE 'scenario=[a-z0-9_]+' ab.log | cut -d= -f2 | sort -u); do for l in 0 1; do
+            grep "scenario=$s $KEY=$l " ab.log > one.log
+            echo "ABSUM scenario=$s $KEY=$l runs=$(wc -l < one.log) failed=$(grep -vc ' rc=0 ' one.log || true) refills=$(sum refills one.log) false_gaps=$(sum false_gaps one.log)"
           done; done
           exit $bad

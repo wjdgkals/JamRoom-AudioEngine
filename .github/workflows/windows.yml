@@ -16,9 +16,13 @@ on:
         type: boolean
         default: false
       defaults_ab:
-        description: APR-003 same-runner comparison of the defaults and legacy=1 (defaults-ab.yml)
+        description: Same-runner comparison of the defaults and the ones before (defaults-ab.yml)
         type: boolean
         default: false
+      defaults_ab_key:
+        description: "legacy (APR-003, 4 participants, 256) or refill (APR-004, 2-4 participants, 128)"
+        type: string
+        default: legacy
       asio:
         description: Stage 4.5.5i build with JUCE ASIO and the official SDK (GPLv3 option, runner temp only; asio.yml)
         type: boolean
@@ -87,6 +91,9 @@ jobs:
   defaults-ab:
     if: ${{ inputs.defaults_ab }}
     uses: ./.github/workflows/defaults-ab.yml
+    with:
+      key: ${{ inputs.defaults_ab_key }}
+      pairs: ${{ inputs.defaults_ab_key == 'refill' && '5' || '10' }}
 
   asio:
     if: ${{ inputs.asio }}
