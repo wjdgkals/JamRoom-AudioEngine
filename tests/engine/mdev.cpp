@@ -2347,7 +2347,8 @@ int main(int argc, char** argv) {
     // by default the blocks past their deadline carry zeros. `txLate` keeps
     // their PCM: same packets, same times, so the same delay.
     struct TxLateResult { U zeroed{}, sent{}, maxUs{}, ends{}, blocks{}, notReady{}; PerSource heard{}, after{}; std::vector<float> left; };
-    const auto txLateRun = [](unsigned block, unsigned lead, double ms, unsigned txLate, bool stop = false) {
+    struct TxLateSender { std::vector<unsigned> sizes; bool quantum; int occ; };  // sender callbacks (empty: the block), txQuantum = their gcd, occupancy mode
+    const auto txLateRun = [](unsigned block, unsigned lead, double ms, unsigned txLate, bool stop = false, const TxLateSender& sender = {{}, false, -1}) {
         auto s = build(2);
         s->block = block;
         s->lead = lead;
@@ -2355,7 +2356,9 @@ int main(int argc, char** argv) {
         s->seconds = 16;
         s->slack = true;
         s->txLate = txLate;
-        s->sizes = {{block}, {block}};
+        s->sizes = {{block}, sender.sizes.empty() ? std::vector<unsigned>{block} : sender.sizes};
+        s->pace = sender.quantum;
+        s->occ = sender.occ;
         if (ms > 0)
             for (double t = 11; t < 14; t += 0.5) s->p[1].txStalls.push_back({t, t + ms / 1000});
         make(*s, 1);
@@ -2411,6 +2414,27 @@ int main(int argc, char** argv) {
         const auto stop = txLateRun(128, 3, 7, 3, true);
         expect(all.sent > 0 && stop.maxUs > 0 && stop.sent == 0 && stop.after.checked > 100 && stop.after.failed == stop.after.checked,
                "txlate-limit: Stop between pull and send, no late block carries PCM and nothing is heard");
+    };
+
+    // The sender's callbacks vary (a DAW) or are larger than the network block,
+    // without and with txQuantum, and with the full option set of APR-003
+    // (leadSlack, occupancy mode 3, txLateBlocks).
+    tests["txlate-variable"] = [txLateRun] {
+        struct { unsigned block, lead; double ms; std::vector<unsigned> sizes; } const cases[]{
+            {128, 3, 7, {96, 160, 64, 192}}, {128, 3, 7, {256}}, {256, 2, 12, {240, 272, 64, 448}}};
+        for (const auto& c : cases)
+            for (const bool quantum : {false, true}) {
+                const TxLateSender sender{c.sizes, quantum, 3};
+                const std::string n = "txlate-variable " + std::to_string(c.block) + " callbacks " + std::to_string(c.sizes[0]) + (quantum ? ",.. quantum" : ",..");
+                const auto off = txLateRun(c.block, c.lead, c.ms, 0, false, sender);
+                const auto on = txLateRun(c.block, c.lead, c.ms, c.lead, false, sender);
+                const auto calm = txLateRun(c.block, c.lead, 0, c.lead, false, sender);
+                const auto calmOff = txLateRun(c.block, c.lead, 0, 0, false, sender);
+                expect(off.ends == 0 && off.zeroed > 0 && off.sent == 0, n + ": off, late blocks are zeros");
+                expect(on.ends == 0 && on.zeroed == 0 && on.sent == off.zeroed && clean(on.heard), n + ": on, every block is heard");
+                expect(on.heard.lag == off.heard.lag && on.blocks == off.blocks && on.maxUs == off.maxUs, n + ": on, same delay, packets and lateness");
+                expect(calm.zeroed == 0 && calm.sent == 0 && clean(calm.heard) && calm.left == calmOff.left, n + ": no stall, no late block and bit-identical output");
+            }
     };
 
     // APR-002: supplyHoldMs, two participants at 128 frames. Listener 0's only
