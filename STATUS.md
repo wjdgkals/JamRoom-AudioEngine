@@ -28,7 +28,7 @@ level: 2 (계측·시험 추가, 동작 불변)
 goal: 128 2인 단방향 무음의 시작 원인과 끝까지 이어지는 원인을 분리해 계측하고 결정적으로 재현
 done_when: 무음 시작 사건의 순서와 출력 잠금 원인이 로그에 남고, 결정적 시험이 같은 현상을 재현
 checkpoints: 1) 잠금 원인 계수 2) 결정적 재현 3) 128 측정 4) CI
-last_commit: 84c5062
+last_commit: 5953b91
 candidate_commit: -
 next_command: -
 open_questions: 유일한 송신자의 공백이 전역 잠금(noReadySources)을 만들고, output_locks는 마감 잠금만 세어 이를 놓쳤을 가능성
@@ -38,7 +38,8 @@ open_questions: 유일한 송신자의 공백이 전역 잠금(noReadySources)�
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| (없음) | | | | | |
+| Linux | 51581447675 | `5953b91` | bridge, bench `120\|256 128\|direct bridge` | BL-001 무음 원인 계측 | 2026-12-24 12:06 |
+| Windows | 51581451043 | `5953b91` | 같음 | 같음 | 2026-12-24 12:06 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
