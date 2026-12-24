@@ -296,6 +296,10 @@ public:
                 trace_->log[wl::trace::handoff].add(wl::trace::nowNs(), devFrame, at);
             }
             const U at = expected_ + L_;
+            // 4.5.5j.1: the return-path deadline. Before publishing: if the
+            // plugin has already finished the call that reads `at`, this
+            // output played as an underrun. Counted as late, never on time.
+            const bool missed = r_->pluginPos.load(std::memory_order_acquire) > at;
             for (int c = 0; c < kChannels; ++c)
                 for (std::uint32_t i = 0; i < n; ++i) r_->down[c][(at + i) & (kDownFrames - 1)] = out_[c][i];
             r_->downEnd.store(packEnd(served_, at + n), std::memory_order_release);
@@ -304,15 +308,13 @@ public:
             // Up-path wake latency: the plugin's callback entry to now.
             const U t = nowUs();
             wake_.add(t >= tUs ? t - tUs : 0);
-            // 4.5.5j.1: the return-path deadline. The plugin reads position
-            // pos + L about L frames after this record's callback began (exact
-            // for fixed blocks; variable blocks read it at the call covering
-            // pos + L). A record whose output was written after that played
-            // as an underrun: counted here as a miss, never as on time.
+            if (missed) lateRecords_.fetch_add(1, std::memory_order_relaxed);
+            // Slack: time left against the nominal read time (DAW entry + L);
+            // exact for fixed blocks called on time (a late DAW call shortens
+            // the next interval, which only the check above sees).
             nextDueUs_ = tUs + U(double(n) * 1e6 / double(rate_));  // hybrid wake: the next record's expected entry
             const U due = tUs + U(double(L_) * 1e6 / double(rate_));
-            if (t > due) { lateRecords_.fetch_add(1, std::memory_order_relaxed); slack_.add(0); }
-            else slack_.add(due - t);
+            slack_.add(t > due ? 0 : due - t);
             lastRecordUs_ = t;
             ++handled;
         }

@@ -577,7 +577,8 @@ int main(int argc, char** argv) {
     const U firstPos = bridge ? bodyMap.get()->hostFirstPos.load() : 0;
     const U lateRecords = bridge ? A.host->lateRecords() : 0;
     const double wakeP999 = bridge ? A.host->wake().q(0.999) : 0;
-    const U bodyCpu = bridge ? A.host->cpuUs() : 0, bodyWaits = bridge ? A.host->waits() : 0;
+    U bodyCpu = 0;  // read after close: the backend thread stores it when it ends
+    const U bodyWaits = bridge ? A.host->waits() : 0;
     const U sigN = bridge ? bodyMap.get()->wakeSignals.load() : 0, sigSum = bridge ? bodyMap.get()->wakeSignalNsSum.load() : 0,
             sigMax = bridge ? bodyMap.get()->wakeSignalNsMax.load() : 0;
     const double slackP01 = bridge ? A.host->slack().q(0.01) : 0, slackP50 = bridge ? A.host->slack().q(0.5) : 0;
@@ -601,6 +602,7 @@ int main(int argc, char** argv) {
                   e.session().axisRejected(), e.stats().rxWakeLateMaxUs.load(), e.stats().rxWakeLateTicks.load()};
     }
     for (auto* s : S) s->eng->close();
+    if (bridge) bodyCpu = A.host->cpuUs();
     if (bridge) dawSide.stop();
 
     std::printf("config mode=%s seconds=%.0f lead=%u block=%u aoo_ms=%d daw=%u sizes_b=%s margin=%u amp=%g monitor=%d axis=%s daw_sizes=%zu daw_ppm=%g "
@@ -683,11 +685,11 @@ int main(int argc, char** argv) {
                 missing = s.missingAtStop - s.missingAtOpen;
         const U nzStop = i == 0 ? nonZeroAfterStopA : nonZeroAfterStopB;
         std::printf("peer=%s recover=%d stop_ack=%d callbacks=%llu silenced_after_recover=%llu not_ready_after=%llu missing_after=%llu "
-                    "tx_late=%llu rx_late=%llu tx_enqueue_fail=%llu nonzero_after_stop=%llu trace_lost=%llu\n",
+                    "tx_late=%llu rx_late=%llu tx_enqueue_fail=%llu nonzero_after_stop=%llu trace_lost=%llu output_locks=%llu\n",
                     s.name, s.applied, s.stopAck, (unsigned long long)st.callbacks.load(), (unsigned long long)locked,
                     (unsigned long long)notReady, (unsigned long long)missing, (unsigned long long)st.txLate.load(),
                     (unsigned long long)st.rxLate.load(), (unsigned long long)st.txEnqueueFail.load(), (unsigned long long)nzStop,
-                    (unsigned long long)s.tr.lost());
+                    (unsigned long long)s.tr.lost(), (unsigned long long)s.eng->session().deadlineLocks());
         ok &= s.applied && s.stopAck && locked == 0 && notReady == 0 && missing == 0 && st.txEnqueueFail == 0 && nzStop == 0 &&
               s.tr.lost() == 0;
     }

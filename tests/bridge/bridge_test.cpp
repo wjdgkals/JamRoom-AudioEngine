@@ -919,11 +919,14 @@ static void timeAxis() {
         CHECK(tl.read(p) && p.frames == 0);
         if (daw) CHECK(p.us == t1);
         else CHECK(p.us >= before);
-        // 2. A record whose DAW entry lies far in the past (but after the
-        // previous point): late against its deadline, and never "on time".
+        // 2. A record handled after the plugin already played past its
+        // output position (the plugin's next call found nothing): late, and
+        // never "on time"; the following record is on time.
         d.call(c, 128);
-        const U lateBefore = h.lateRecords();
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));  // > L (2.667 ms) after the entry
+        const U lateBefore = h.lateRecords(), underBefore = r.downUnderrun.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));  // > L (2.667 ms) after the entry
+        d.call(c, 128);  // reads position 256: record 128's output, not written yet
+        CHECK(r.downUnderrun.load() == underBefore + 1);
         h.pump();
         CHECK(h.lateRecords() == lateBefore + 1);
         // 3. A supplied time in the future (untrusted value) is rejected: the axis keeps the processing time.
@@ -931,15 +934,15 @@ static void timeAxis() {
         lastRecord().tUs = nowUs() + 1000000;
         const U before3 = nowUs();
         h.pump();
-        CHECK(tl.read(p) && p.frames == 256);
+        CHECK(tl.read(p) && p.frames == 384);
         CHECK(p.us >= before3 && p.us < before3 + 500000);
         // 4. A supplied time older than the previous point is rejected (the axis never runs backwards).
         d.call(c, 128);
         lastRecord().tUs = 1;
         h.pump();
         wl::DeviceTimeline::Point q{};
-        CHECK(tl.read(q) && q.frames == 384 && q.us >= p.us);
-        if (daw) CHECK(s.axisSupplied() == 2 && s.axisRejected() == 2);
+        CHECK(tl.read(q) && q.frames == 512 && q.us >= p.us);
+        if (daw) CHECK(s.axisSupplied() == 3 && s.axisRejected() == 2);
         else CHECK(s.axisSupplied() == 0 && s.axisRejected() == 0);
         // The output stays locked (no Recover): the axis changes nothing of the gates.
         CHECK(s.handedOff() == 0);

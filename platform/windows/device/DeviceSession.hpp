@@ -244,6 +244,8 @@ public:
     // 4.5.5j.1: supplied entry times used for / rejected from the time axis.
     std::uint64_t axisSupplied() const noexcept { return axisSupplied_.load(); }
     std::uint64_t axisRejected() const noexcept { return axisRejected_.load(); }
+    // 4.5.5j.1: blocks past their deadline that locked the output (until an explicit Recover).
+    std::uint64_t deadlineLocks() const noexcept { return deadlineLocks_.load(); }
     // Owner thread. Safety revision of the last block handed to the driver, 0
     // if the last callback ended silent, the device is not open or faulted, or
     // that delivery is older than the stall limit (statusFreshUs if unset).
@@ -451,6 +453,7 @@ private:
         if (fault_.load() != DeviceFault::none) return false;
         if (clock_.now(clock_.data) >= packet_.deadlineUs) {
             device_.lockOutput();
+            deadlineLocks_.fetch_add(1, std::memory_order_relaxed);  // 4.5.5j.1: counted only
             return false;
         }
         return device_.stillDeliverable();
@@ -464,7 +467,7 @@ private:
     bool captureSeen_{false};
     std::uint64_t suppliedUs_{0}, lastAxisUs_{0};  // driver thread only (4.5.5j.1)
     bool suppliedSet_{false};
-    std::atomic<std::uint64_t> axisSupplied_{}, axisRejected_{};
+    std::atomic<std::uint64_t> axisSupplied_{}, axisRejected_{}, deadlineLocks_{};
     VirtualDevice device_;
     DeviceRequest request_{};
     Negotiated negotiated_{};
