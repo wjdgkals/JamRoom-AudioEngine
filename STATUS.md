@@ -38,13 +38,15 @@ open_questions: 유일한 송신자의 공백이 전역 잠금(noReadySources)�
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 51581447675 | `5953b91` | bridge, bench `120\|256 128\|direct bridge` | BL-001 무음 원인 계측 | 2026-12-24 12:06 |
-| Windows | 51581451043 | `5953b91` | 같음 | 같음 | 2026-12-24 12:06 |
+| Linux | 51584746934 | `f8c76fa` | bridge, sanitizers, bench `120\|256 128\|direct bridge;120\|128\|direct:slack=1,occ=3 bridge:slack=1,occ=3;120\|64\|direct:slack=1,occ=3` | BL-001 수정과 후보 옵션 비교 | 2026-12-24 12:26 |
+| Windows | 51584750224 | `f8c76fa` | 같음(sanitizers 없음) | 같음 | 2026-12-24 12:26 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-24 | Windows | 51581451043 | `5953b91` | bridge, bench `120\|256 128\|direct bridge` | msvc 성공, 벤치 실패(측정): direct 256 1블록, direct·bridge 128 무음(`no_ready_sources`) |
+| 2026-12-24 | Linux | 51581447675 | `5953b91` | 같음 | build-test 성공, 벤치 실패(측정): 256 통과, direct·bridge 128 무음(`no_ready_sources`) |
 | 2026-12-24 | Windows | 51574085712 | `76248c2` | bridge, bench `30\|256\|direct bridge` | 성공(msvc, bridge) |
 | 2026-12-24 | Linux | 51574089197 | `76248c2` | bridge, bench `30\|256\|direct bridge` | 성공(build-test, bridge) |
 | 2026-12-24 | Windows | 51569651645 | `ab43203` | bridge, bench `120\|128 64\|direct bridge bridge:wake=event` | msvc 성공, 벤치 일부 실패(측정) |
