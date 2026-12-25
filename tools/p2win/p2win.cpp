@@ -135,7 +135,7 @@ std::vector<int> intList(const std::string& s) {
 }
 
 // Opens the device without starting it: nothing is rendered or captured.
-int probe(int argc, char** argv) {
+int probeDevice(int argc, char** argv) {
     std::map<std::string, std::string> kv{{"type", ""}, {"device", ""}, {"input_device", ""}, {"rate", "48000"},
                                           {"buffer", "128"}, {"inputs", "0"}, {"first_out", "0"}, {"first_in", "0"}};
     for (int i = 2; i < argc; ++i) {
@@ -184,12 +184,16 @@ int runPair(int argc, char** argv) {
     }
     pair::Options o;
     if (!o.parse(kv)) { std::fprintf(stderr, "bad argument: %s\n", o.error.c_str()); return 1; }
-    const int inputs = std::atoi(kv["inputs"].c_str());
+    double buffer = o.cfg.block, inputs = 0, firstOut = 0, firstIn = 0;
+    if ((!kv["buffer"].empty() && !pair::Options::number(kv["buffer"], 16, 4096, buffer)) || !pair::Options::number(kv["inputs"], 0, 1, inputs) ||
+        !pair::Options::number(kv["first_out"], 0, 64, firstOut) || !pair::Options::number(kv["first_in"], 0, 64, firstIn)) {
+        std::fprintf(stderr, "bad argument: buffer=, inputs=, first_out= or first_in=\n");
+        return 1;
+    }
     if (o.cfg.input == InputSource::device && inputs != 1) { std::fprintf(stderr, "input=device needs inputs=1\n"); return 1; }
     if (kv["rate"] != "48000") { std::fprintf(stderr, "pair runs at rate=48000 only\n"); return 1; }
-    const int buffer = kv["buffer"].empty() ? int(o.cfg.block) : std::atoi(kv["buffer"].c_str());
     pair::Log log;
-    if (!log.open(o.log)) { std::fprintf(stderr, "log file cannot be written\n"); return 1; }
+    if (!log.open(o.log)) { std::fprintf(stderr, "log file exists already or cannot be written\n"); return 1; }
     auto type = makeType(kv["type"]);
     if (!type) { log.line("PAIR error=type %s not available in this build\n", kv["type"].c_str()); return 1; }
     WSADATA wsa{};
@@ -211,7 +215,7 @@ int runPair(int argc, char** argv) {
         const int il = dev.inputLatency(), ol = dev.outputLatency();
         l.line("PAIR driver type=%s input_latency_frames=%d (%.2f ms) output_latency_frames=%d (%.2f ms) bit_depth=%d\n", kv["type"].c_str(), il, il / 48.0, ol, ol / 48.0, dev.bitDepth());
     };
-    const wl::DeviceRequest req{kv["device"], 48000, buffer, std::atoi(kv["first_out"].c_str()), inputs, std::atoi(kv["first_in"].c_str()), kv["input_device"]};
+    const wl::DeviceRequest req{kv["device"], 48000, int(buffer), int(firstOut), int(inputs), int(firstIn), kv["input_device"]};
     const auto v = pair::run(dev, req, o, host, log);
     WSACleanup();
     return v.ran ? 0 : 1;
@@ -231,7 +235,7 @@ const char* stateName(wl::DeviceState s) {
 int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI juceInit;
     if (argc >= 2 && std::string(argv[1]) == "list") return list();
-    if (argc >= 2 && std::string(argv[1]) == "probe") return probe(argc, argv);
+    if (argc >= 2 && std::string(argv[1]) == "probe") return probeDevice(argc, argv);
     if (argc >= 3 && std::string(argv[1]) == "pair" && std::string(argv[2]) == "--allow-network-and-recover") return runPair(argc, argv);
     if (argc < 3 || std::string(argv[1]) != "run" || std::string(argv[2]) != "--allow-loopback-and-recover") {
         std::fprintf(stderr, "usage: p2win list | p2win probe ... | p2win run --allow-loopback-and-recover type=... device=... [key=value ...]\n"
@@ -373,6 +377,7 @@ int main(int argc, char** argv) {
         case 't':
             if (jamroom::bridge::bridgePluginActive()) { log.line("P2WIN t=%.3f restart refused: daw_bridge_active\n", t); break; }
             e = A.restart();
+            if (e == wl::OpenError::none) A.start();  // not started by restart() after one that failed
             log.line("P2WIN t=%.3f restart %s generation=%llu (output locked: type r)\n", t, eng::openErrorName(e),
                      (unsigned long long)A.generation());
             break;

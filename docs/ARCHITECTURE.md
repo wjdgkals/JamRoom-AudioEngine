@@ -25,7 +25,7 @@ P2 엔진은 오디오 장치 콜백과 AOO 송수신을 분리한 저지연 합
 | 공통 Audio Core, EngineControl | `include/jamroom/`, `src/core/` | 장치·소유자 |
 | 장치 계층 | `platform/windows/VirtualDevice.hpp`, `platform/windows/device/DeviceSession.hpp`, `DeviceTimeline.hpp`, `InputPath.hpp`, `Trace.hpp`, `EngineStats.hpp`. 이름과 달리 Windows 전용이 아니며 Linux에서도 빌드된다 | 장치 |
 | Windows 어댑터 | `platform/windows/device/JuceWasapi.hpp`(JUCE 7 WASAPI, 선택적 ASIO) | JUCE 장치·메시지 |
-| P2 엔진 | `src/engine/P2Engine.hpp`: Port(루프백 UDP), FrameQueue, StreamClock, TagAxis, P2Engine | TX·RX·소유자 |
+| P2 엔진 | `src/engine/P2Engine.hpp`: Port(UDP, 기본 루프백 전용), FrameQueue, StreamClock, TagAxis, P2Engine | TX·RX·소유자 |
 | 실시간 가상 장치 | `platform/windows/device/SimDevice.hpp` | 가상 장치 |
 | 측정 | `tools/Measure.hpp`(1:1 식별 신호 추적, 종단 지연), `tools/MultiMeasure.hpp`(다중 참가자 동시 식별) | 소유자 |
 
@@ -60,7 +60,7 @@ P2 엔진은 오디오 장치 콜백과 AOO 송수신을 분리한 저지연 합
 
 ## 6. Windows 어댑터
 
-`tools/p2win/p2win.cpp`는 한 프로세스 안에 엔진 두 개를 둔다. A는 실제 장치(JUCE WASAPI, 선택적 ASIO), B는 소리 없는 가상 장치다. 둘은 127.0.0.1 루프백으로 연결된다.
+`tools/p2win/p2win.cpp`는 한 프로세스 안에 엔진 두 개를 둔다. A는 실제 장치(JUCE WASAPI, 선택적 ASIO), B는 소리 없는 가상 장치다. 둘은 127.0.0.1 루프백으로 연결된다. `p2win pair`(BL-017)만 다르다: 엔진 하나를 실제 장치에 두고 다른 컴퓨터의 엔진과 `addRemote`로 연결한다(`tools/PairSession.hpp`, `docs/PAIR_TEST_GUIDE_KO.md`).
 
 - 장치 선택은 정확한 이름으로만 한다(기본 장치로 대체하지 않음). `list`는 이름을 콘솔에만 출력하고 로그 파일에는 쓰지 않는다.
 - 기본 입력은 합성 신호다. `input=device`일 때만 장치 입력을 쓴다.

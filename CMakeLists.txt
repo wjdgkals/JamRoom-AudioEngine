@@ -282,6 +282,16 @@ if(JAE_BUILD_TOOLS)
         add_test(NAME engine_pair_realtime COMMAND ${CMAKE_COMMAND} -DP2PAIR=$<TARGET_FILE:p2pair> -DDIR=${CMAKE_CURRENT_BINARY_DIR}
             -P ${PROJECT_SOURCE_DIR}/tests/engine/pair_test.cmake)
         set_tests_properties(engine_pair_realtime PROPERTIES TIMEOUT 120 LABELS realtime)
+        add_executable(pair_session_test tests/engine/pair_session_test.cpp)
+        target_link_libraries(pair_session_test PRIVATE jae_engine)
+        target_compile_options(pair_session_test PRIVATE ${jae_warnings})
+        if(WIN32)
+            target_link_libraries(pair_session_test PRIVATE ws2_32 winmm)
+        endif()
+        foreach(s held reopen self leave)
+            add_test(NAME engine_pair_${s} COMMAND pair_session_test ${s} ${CMAKE_CURRENT_BINARY_DIR})
+            set_tests_properties(engine_pair_${s} PROPERTIES TIMEOUT 120 LABELS realtime)
+        endforeach()
     endif()
     # Stage 4.5.5d: N participants in a full mesh, same fixture and criteria.
     add_executable(p2lat tools/p2lat.cpp)  # 4.5.5i: latency decomposition, virtual time

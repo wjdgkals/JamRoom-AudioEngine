@@ -7,7 +7,8 @@
 // sink, FrameQueue, statistics and Audio Core source (personal mix). One TX
 // and one RX worker serve all slots.
 // Research only: not the product engine (v0.2.1 P0), no SonoBus processor,
-// no UI. Loopback UDP only (127.0.0.1); no route to a configurable address.
+// no UI. UDP on loopback only (127.0.0.1), unless P2Config::Net says otherwise
+// (BL-017, tests between two computers).
 //
 //   DeviceBackend (SimDevice | ManualDevice | JuceBackend WASAPI/ASIO)
 //     -> DeviceSession (reused unchanged: locked start, faults, deadline,
@@ -120,7 +121,7 @@ public:
 #ifdef _WIN32
         u_long nb = 1;
         if (ioctlsocket(fd_, FIONBIO, &nb) != 0) return false;
-        if (anyInterface) {
+        if (anyInterface || port) {  // a peer in another process
             // Else sending to a computer whose program is not running yet makes
             // recvfrom() fail (WSAECONNRESET) and ends a drain early.
             BOOL report = FALSE;

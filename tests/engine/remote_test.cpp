@@ -5,7 +5,7 @@
 // engine on the same ports, while the first goes on.
 //
 //   remote_test late|restart|strangers|ports|clock|messages
-#include "PeerProbe.hpp"
+#include "PairSession.hpp"
 
 #include <cstdio>
 #include <functional>
@@ -70,7 +70,7 @@ static sockaddr_in loopback(std::uint16_t port) {
 }
 // Four ports nobody uses now. Under the ranges the systems hand out themselves
 // (other tests running at the same time get theirs there), another start per scenario.
-static std::uint16_t nextPort = 21000;
+static std::uint16_t nextPort = 0;
 static std::array<std::uint16_t, 4> freePorts() {
     std::array<std::uint16_t, 4> n{};
     for (int i = 0; i < 4; ++nextPort) {
@@ -257,7 +257,7 @@ static void clockDifference() {
             // 0 quiet, 1 up to 8 ms of jitter each way, 2 the same with one way 15 ms longer, 3 busy for 1 of every 3 minutes
             std::mt19937_64 rng(7 + line);
             std::exponential_distribution<double> jitter(1.0 / (line ? 2500.0 : 60.0));
-            probe::Peer a, b;
+            probe::Peer a, b(2);
             const auto theirs = [&](double t) { return U(5e11 + t * (1 + ppm * 1e-6)); };
             std::uint64_t dropped = 0;
             for (double t = 1e9; t < 1e9 + 600e6; t += 100000) {
@@ -276,13 +276,25 @@ static void clockDifference() {
             std::printf("INFO clock %.0f ppm, line %d: measured %.2f over %.0f s, residual %.0f us, round trip %.1f/%.1f ms, lost %llu of %llu\n", ppm, line, f.ppm, f.spanS,
                         f.residualUs, a.all.ms(0.5), a.all.ms(0.99), (unsigned long long)a.lost, (unsigned long long)dropped);
             expect(f.valid && std::fabs(f.ppm - ppm) < (line ? 2.0 : 0.2), "the clock difference is measured within 2 ppm (quiet: 0.2)");
-            expect(a.lost <= dropped && a.lost + 64 >= dropped && a.bad == 0, "unanswered questions are counted");
+            a.finish(U(1e9 + 602e6));
+            expect(a.lost == dropped && a.bad == 0, "unanswered questions are counted");
         }
+    {
+        probe::ClockDiff c;  // one answer 2.2 s late in one direction, then normal ones
+        for (int i = 0; i < 300; ++i) {
+            const double t = i * 1e6;
+            c.add(t, t + 7e9 + (i == 200 ? 2.2e6 : 5e3), t + 7e9 + (i == 200 ? 2.2e6 : 5e3), t + 1e4 + (i == 200 ? 2.2e6 : 0));
+        }
+        expect(c.fit().valid && c.fit().spanS > 280 && std::fabs(c.fit().ppm) < 0.1, "one long stall does not throw the measurement away");
+        probe::ClockDiff e;
+        for (int i = 0; i < 100; ++i) e.add(i * 1e6, i * 1e6, i * 1e6, i * 1e6 + 100);
+        expect(!e.fit().valid, "no value before two minutes");
+    }
     probe::ClockDiff d;
     expect(!d.fit().valid, "nothing measured: no value");
     for (int i = 0; i < 100; ++i) d.add(i * 1e6, i * 1e6 + 9e9, i * 1e6 + 9e9, i * 1e6 + 100);
-    for (int i = 100; i < 200; ++i) d.add(i * 1e6, i * 1e6 * 1.00005, i * 1e6 * 1.00005, i * 1e6 + 100);
-    expect(std::fabs(d.fit().ppm - 50) < 1 && d.fit().spanS < 100, "the other computer restarted: only what came since counts");
+    for (int i = 100; i < 300; ++i) d.add(i * 1e6, i * 1e6 * 1.00005, i * 1e6 * 1.00005, i * 1e6 + 100);
+    expect(std::fabs(d.fit().ppm - 50) < 1 && d.fit().spanS < 200, "the other computer restarted: only what came since counts");
 }
 
 static void messages() {
@@ -311,6 +323,36 @@ static void messages() {
     expect(p.answers == 1 && p.contact && p.all.maxUs == 900 && p.about.milliPpm == -12345 && p.about.block == 128 && p.about.flags == 1, "a real one counts");
     answer(1, 5, 105, 2100);
     expect(p.answers == 1 && p.bad == 8, "but only once");
+    p.ask(3000).write(b);
+    expect(!p.take(b, sizeof b, 3100, r) && p.self, "our own question coming back: peer= is this computer");
+    // 5 s alone, 10 s together with one answer missing, 10 s away, 5 s together, then it ends its session.
+    probe::Peer q, w(2);
+    for (int i = 0; i < 320; ++i) {
+        const U now = 1000000 + U(i) * 100000;
+        q.ask(now).write(b);
+        if (i < 50 || i == 100 || (i >= 150 && i < 250) || i >= 300) continue;
+        probe::Message back;
+        if (!w.take(b, sizeof b, now + 50, back)) { expect(false, "answered"); break; }
+        back.t3 = now + 60;
+        back.about.flags = i == 299 ? probe::About::leaving : 0;
+        back.write(b);
+        (void)q.take(b, sizeof b, now + 100, r);
+    }
+    q.finish(1000000 + 330 * 100000);
+    std::printf("INFO answers %llu lost %llu away %llu\n", (unsigned long long)q.answers, (unsigned long long)q.lost, (unsigned long long)q.unansweredAway);
+    expect(q.answers == 149 && q.lost == 1 && q.unansweredAway == 120, "lost, away, not there yet and gone on purpose are told apart");
+
+    pair::QueueTrack k;
+    const auto play = [&k](double from, double to, double at, double perMinute) {
+        for (double t = from + 10; t <= to; t += 10) k.add(t, 10, at + (t - from) / 60 * perMinute + (t - from < 60 ? 5 : 0), 1);
+    };
+    play(0, 110, 10, 0);
+    expect(!k.longest().valid(), "queue: nothing under two minutes");
+    k.restart();
+    play(200, 800, 20, -0.5);
+    k.restart();
+    play(900, 1100, 40, 3);
+    expect(k.longest().valid() && std::fabs(k.longest().perMinute() + 0.5) < 0.01 && k.longest().span() == 540 && k.longest().high < 20, "queue: the longest unbroken time alone, without its first minute");
 }
 
 int main(int argc, char** argv) {
@@ -320,7 +362,7 @@ int main(int argc, char** argv) {
 #endif
     aoo_initialize();
     const std::string s = argc > 1 ? argv[1] : "";
-    nextPort = std::uint16_t(21000 + 100 * (s.size() + (s == "restart" ? 20 : 0)));
+    nextPort = std::uint16_t(14000 + std::random_device{}() % 8000);
     if (s == "late") lateOrRestart(false);
     else if (s == "restart") lateOrRestart(true);
     else if (s == "strangers") strangers();

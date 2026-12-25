@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -33,8 +34,9 @@ public:
     };
     void add(double t1, double t2, double t3, double t4) {
         const double rtt = (t4 - t1) - (t3 - t2), offset = ((t2 - t1) + (t3 - t4)) / 2;
-        // Its clock jumped (the computer was restarted): start again.
-        if (!w_.empty() && std::fabs(offset - w_.back().offset) > 1e6) w_.clear();
+        // Its clock jumped (the computer was restarted): start again. A long
+        // delay one way moves the offset, too, by up to half its round trip.
+        if (!w_.empty() && std::fabs(offset - w_.back().offset) > 1e6 + (rtt + w_.back().rtt) / 2) w_.clear();
         if (w_.empty() || t4 - w_.back().from >= windowUs) {
             if (w_.size() >= most) w_.erase(w_.begin());
             w_.push_back({t4, t4, offset, rtt});
@@ -46,7 +48,7 @@ public:
     // single windows with a busy line do not move it.
     Fit fit() const {
         Fit f;
-        if (w_.size() < 6) return f;
+        if (w_.size() < fewest) return f;
         f.spanS = (w_.back().at - w_.front().at) / 1e6;
         const std::size_t step = std::max<std::size_t>(1, w_.size() / 3);
         std::vector<double> v;
@@ -65,7 +67,8 @@ public:
     }
 
 private:
-    static constexpr std::size_t most = 720;  // one hour
+    static constexpr std::size_t most = 720;   // one hour
+    static constexpr std::size_t fewest = 24;  // two minutes: with a few ms of jitter within ~2 ppm. After one it can be 8 ppm off
     struct Window { double from, at, offset, rtt; };
     static double median(std::vector<double>& v) {
         if (v.empty()) return 0;
@@ -100,7 +103,8 @@ struct Rtts {
 struct About {
     std::int32_t milliPpm{INT32_MIN};  // its device against its own clock, INT32_MIN: not known
     std::uint16_t block{};
-    std::uint8_t flags{};              // 1: its output is open, 2: it ends its session now
+    static constexpr std::uint8_t outputOpen = 1, leaving = 2, sending = 4;  // leaving: it ends its session on purpose
+    std::uint8_t flags{};              // sending: its input is sent, not zeros
 };
 struct Message {
     static constexpr int size = 36;
@@ -108,6 +112,7 @@ struct Message {
     std::uint32_t seq{};
     About about{};
     U t2{}, t3{};
+    std::uint32_t from{};  // a random number of the sender's process: finds out that peer= is our own address
     void write(char* p) const {
         std::fill_n(p, size, char(0));
         put(p, 0x3152504A, 4);  // "JPR1"
@@ -118,6 +123,7 @@ struct Message {
         put(p + 12, std::uint32_t(about.milliPpm), 4);
         put(p + 16, t2, 8);
         put(p + 24, t3, 8);
+        put(p + 32, from, 4);
     }
     bool read(const char* p, int n) {
         if (n != size || get(p, 4) != 0x3152504A) return false;
@@ -128,6 +134,7 @@ struct Message {
         about.milliPpm = std::int32_t(std::uint32_t(get(p + 12, 4)));
         t2 = get(p + 16, 8);
         t3 = get(p + 24, 8);
+        from = std::uint32_t(get(p + 32, 4));
         return kind == 1 || kind == 2;
     }
 
@@ -143,26 +150,30 @@ private:
 // The state of one side, without a socket: the caller passes times and bytes.
 class Peer {
 public:
+    static constexpr U lateUs = 3000000;       // an answer that takes longer counts as lost
+    static constexpr U awayUs = 3000000;       // no answer at all for so long: not loss, the peer or the line is away
+    explicit Peer(std::uint32_t me = 1) : me_(me) {}
     // The next question at `now`.
     Message ask(U now) {
+        expire(now, lateUs);
         Message m;
         m.kind = 1;
         m.seq = ++seq_;
-        auto& s = sent_[m.seq % sent_.size()];
-        if (s.open && contact) ++lost;
-        s = {m.seq, now, true};
+        m.from = me_;
+        sent_[m.seq % sent_.size()] = {m.seq, now, true};
         return m;
     }
     // A datagram from the peer's address. True: `reply` is to be sent, with t3 set to the time then.
     bool take(const char* p, int n, U now, Message& reply) {
         Message m;
         if (!m.read(p, n)) { ++bad; return false; }
-        lastUs = now;
-        about = m.about;
+        if (m.from == me_) { self = true; return false; }
         if (m.kind == 1) {
+            about = m.about;
             reply = {};
             reply.kind = 2;
             reply.seq = m.seq;
+            reply.from = me_;
             reply.t2 = now;
             return true;
         }
@@ -170,54 +181,89 @@ public:
         // Its values are not trusted: an answer to an open question only, and a possible one.
         const U held = m.t3 - m.t2;
         if (!s.open || s.seq != m.seq || m.t3 < m.t2 || m.t3 > (U(1) << 52) || now < s.at || held > now - s.at) { ++bad; return false; }
+        about = m.about;
         s.open = false;
-        contact = true;
+        if (!contact) {  // what was asked before the peer was there is no loss
+            for (auto& x : sent_) x.open = false;
+            contact = true;
+        }
+        const bool away = answers && now - lastUs > awayUs;
+        if (away)  // what was asked meanwhile, too
+            for (auto& x : sent_)
+                if (x.open && x.seq < m.seq) { x.open = false; ++run_; }
+        closeRun(away);
         ++answers;
+        lastUs = now;
         const double rtt = double(now - s.at - held);
         all.add(rtt);
         recent.add(rtt);
         clock.add(double(s.at), double(m.t2), double(m.t3), double(now));
         return false;
     }
+    // At the end: what is still open.
+    void finish(U now) {
+        expire(now, 1000000);
+        closeRun(now - lastUs > awayUs || (about.flags & About::leaving));
+    }
     ClockDiff clock;
     Rtts all, recent;
     About about{};   // the peer's
-    bool contact{};  // it has answered
-    U answers{}, lost{}, bad{}, lastUs{};  // lost: no answer within 64 questions, from the first answer on
+    bool contact{}, self{};  // it has answered; it is us
+    // lost: from the first answer on. unansweredAway: while nothing at all came back (awayUs).
+    U answers{}, lost{}, unansweredAway{}, bad{}, lastUs{};
 
 private:
+    void expire(U now, U after) {
+        for (auto& s : sent_)
+            if (s.open && now - std::min(now, s.at) > after) {
+                s.open = false;
+                run_ += contact;
+            }
+    }
+    void closeRun(bool away) {
+        (away ? unansweredAway : lost) += run_;
+        run_ = 0;
+    }
     struct Sent { std::uint32_t seq; U at; bool open; };
     std::array<Sent, 64> sent_{};
-    std::uint32_t seq_{};
+    std::uint32_t seq_{}, me_;
+    U run_{};
 };
 
 // The same on a socket and a thread of its own.
 class Link {
 public:
     ~Link() { stop(); }
+    explicit Link(MonotonicClock clock = {nullptr, steadyUs}) : clock_(clock) {}
     // Before start(): the port, bound as the engine's.
     bool open(bool anyInterface, std::uint16_t port) { return port_.open(anyInterface, port); }
     const sockaddr_in& address() const noexcept { return port_.address(); }
     void start(const sockaddr_in& peer, std::uint16_t block) {
         to_ = {&port_, peer};
         block_ = block;
+        s_ = Peer(std::random_device{}() | 1u);
         run_ = true;
         thread_ = std::thread([this] { loop(); });
     }
     void stop() {
         run_ = false;
         if (thread_.joinable()) thread_.join();
+        s_.finish(time());
     }
     // Owner, before the engine is stopped: the peer learns that this end is meant.
     void goodbye() {
-        flags_.store(2, std::memory_order_relaxed);
+        leaving_.store(true, std::memory_order_relaxed);
         std::this_thread::sleep_for(std::chrono::milliseconds(350));  // three questions
     }
+    // Any thread, cheap: as of the newest message.
     bool peerLeft() const noexcept { return left_.load(std::memory_order_relaxed); }
+    bool self() const noexcept { return self_.load(std::memory_order_relaxed); }
+    U lastAnswerUs() const noexcept { return last_.load(std::memory_order_relaxed); }  // 0: none yet
+    std::uint8_t peerFlags() const noexcept { return std::uint8_t(peerFlags_.load(std::memory_order_relaxed)); }
     // Any thread: what the peer is told about this side.
-    void tell(std::int64_t milliPpm, bool outputOpen) noexcept {
+    void tell(std::int64_t milliPpm, bool outputOpen, bool sending) noexcept {
         ppm_.store(milliPpm > INT32_MIN && milliPpm <= INT32_MAX ? std::int32_t(milliPpm) : INT32_MIN, std::memory_order_relaxed);
-        flags_.store(outputOpen ? 1 : 0, std::memory_order_relaxed);
+        flags_.store((outputOpen ? About::outputOpen : 0) | (sending ? About::sending : 0), std::memory_order_relaxed);
     }
     Peer state() const { std::lock_guard<std::mutex> g(m_); return s_; }
     void clearRecent() { std::lock_guard<std::mutex> g(m_); s_.recent.clear(); }
@@ -225,43 +271,49 @@ public:
 
 private:
     void send(Message m) {
-        m.about = {ppm_.load(std::memory_order_relaxed), block_, std::uint8_t(flags_.load(std::memory_order_relaxed))};
-        if (m.kind == 2) m.t3 = steadyUs(nullptr);
+        m.about = {ppm_.load(std::memory_order_relaxed), block_, std::uint8_t(flags_.load(std::memory_order_relaxed) | (leaving_.load(std::memory_order_relaxed) ? About::leaving : 0))};
+        if (m.kind == 2) m.t3 = time();
         char b[Message::size];
         m.write(b);
         (void)Port::reply(&to_, b, Message::size);
     }
     void loop() {
-        U next = steadyUs(nullptr);
+        U next = time();
         while (run_) {
-            if (steadyUs(nullptr) >= next) {
-                next = steadyUs(nullptr) + 100000;
+            if (time() >= next) {
+                next = time() + 100000;
                 Message q;
-                { std::lock_guard<std::mutex> g(m_); q = s_.ask(steadyUs(nullptr)); }
+                { std::lock_guard<std::mutex> g(m_); q = s_.ask(time()); }
                 send(q);
             }
-            const U now = steadyUs(nullptr);
+            const U now = time();
             port_.wait(next > now ? int((next - now + 999) / 1000) : 0);
             port_.drain([&](char* x, int n, const sockaddr_in& from) {
                 if (!Port::same(from, to_.to)) { strangers_.fetch_add(1, std::memory_order_relaxed); return; }
-                const U at = steadyUs(nullptr);
+                const U at = time();
                 Message a;
                 bool answer;
                 {
                     std::lock_guard<std::mutex> g(m_);
                     answer = s_.take(x, n, at, a);
-                    left_.store((s_.about.flags & 2) != 0, std::memory_order_relaxed);
+                    left_.store((s_.about.flags & About::leaving) != 0, std::memory_order_relaxed);
+                    peerFlags_.store(s_.about.flags, std::memory_order_relaxed);
+                    self_.store(s_.self, std::memory_order_relaxed);
+                    last_.store(s_.lastUs, std::memory_order_relaxed);
                 }
                 if (answer) send(a);
             });
         }
     }
+    U time() const { return clock_.now(clock_.data); }
+    MonotonicClock clock_;  // the engine's
     Port port_;
     Port::Endpoint to_{};
     std::uint16_t block_{};
     std::thread thread_;
-    std::atomic<bool> run_{false}, left_{false};
-    std::atomic<int> flags_{0};
+    std::atomic<bool> run_{false}, left_{false}, leaving_{false}, self_{false};
+    std::atomic<int> flags_{0}, peerFlags_{0};
+    std::atomic<U> last_{0};
     std::atomic<std::int32_t> ppm_{INT32_MIN};
     std::atomic<U> strangers_{};
     mutable std::mutex m_;

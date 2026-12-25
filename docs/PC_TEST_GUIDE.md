@@ -92,4 +92,4 @@ cmake --build build-asio --config Release
 
 ## 4. 범위 밖
 
-실제 악기·마이크 입력 송신과 음질, 두 PC 간 LAN·인터넷, 10분 이상 장시간 안정성, 다참가자.
+실제 악기·마이크 입력 송신과 음질, 10분 이상 장시간 안정성, 다참가자. 두 PC 간 LAN·인터넷은 `docs/PAIR_TEST_GUIDE_KO.md`(`p2win pair`)를 따른다.
