@@ -72,7 +72,7 @@ jobs:
           $w | Select-Object -First 20 | ForEach-Object { "::warning::$($_.Line)" }
           exit $rc
       - name: Deterministic tests (same set as the ASIO-off build)
-        run: ctest --test-dir build -C Release -LE "realtime|windows-juce|long" --output-on-failure --timeout 600 2>&1 | Tee-Object ctest.log; exit $LASTEXITCODE
+        run: ctest --test-dir build -C Release -LE "realtime|windows-juce|long" --output-on-failure --parallel 4 --timeout 600 2>&1 | Tee-Object ctest.log; exit $LASTEXITCODE
       - name: JUCE adapter tests with ASIO compiled in (no driver is loaded)
         run: ctest --test-dir build -C Release -L windows-juce -V --timeout 60 2>&1 | Tee-Object juce.log; exit $LASTEXITCODE
       - name: p2win list (registry names only; the runner has no ASIO driver)
