@@ -202,7 +202,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               adapt-late-256 adapt-late-128 adapt-late-64 adapt-once-256-25 adapt-once-128-20 adapt-once-128-30  # BL-013 C2, BL-010 R2
               adapt-once-64-14 adapt-once-64-20 adapt-long adapt-lost adapt-same adapt-ramp adapt-again adapt-three
               adapt-trouble adapt-stop adapt-mixed adapt-hold-off adapt-often adapt-first adapt-drift
-              first-late-256 first-late-128 first-late-64 first-late-join  # BL-031
+              first-late-256 first-late-128 first-late-64 first-late-join first-late-needed  # BL-031
               adapt-kept adapt-reuse adapt-account adapt-margin adapt-budget adapt-return
               resync-bursts-1024-128 resync-bursts-512-64 resync-bursts-512-128 resync-bursts-384-128  # BL-030
               resync-bursts-768-256 resync-bursts-768-128 resync-bursts-192-64 resync-bursts-long resync-twice

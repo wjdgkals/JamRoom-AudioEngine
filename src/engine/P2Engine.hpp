@@ -761,8 +761,9 @@ struct P2Config {
         // At the end of the resync after an outage of a steadily playing
         // stream, a queue beyond AOO's nominal buffer + 1.5 blocks that came
         // in a burst is dropped while still silent (late burst; it resyncs).
-        // BL-031: so is what stays queued that far beyond it through the whole
-        // resync of a participant that was never heard (its first data came late).
+        // BL-031, mode 3: so is what stays queued that far beyond it through the
+        // resync of a participant that was never heard and 100 ms more (its
+        // first data came late): dropLate.
         bool dropExcess{true};
     } occupancy{};
     // BL-013 C2 and BL-010 R2 (docs/ADAPTIVE_BL013.md 7), off by default: one
@@ -1608,6 +1609,7 @@ private:
         double fillWas{-1}, came{};      // BL-010 R2: frames queued after the last tick (-1: not playing); frames that came while it plays
         U cameTicks{};                   // in how many ticks
         double refBefore{};              // mean queue (occF) when the last outage began (0: not known)
+        bool watching{};                 // that resync goes on for a while: is what is queued needed?
         double lowest{-1};               // least frames queued in this resync, before it was ever heard
         // BL-030: ticks in a row with 3 or more datagrams, each after as many ticks
         // of silence and at most three smaller ones between; how many the last of
@@ -1798,8 +1800,10 @@ private:
             }
         }
         // BL-031: also without `adaptive`, before the participant is first heard.
-        if ((adaptive_ || (!sl.down && cfg_.occupancy.mode && cfg_.occupancy.dropExcess)) && sl.st != StreamState::playing)
+        if ((adaptive_ || (!sl.down && cfg_.occupancy.mode == 3 && cfg_.occupancy.dropExcess)) && sl.st != StreamState::playing)
             dropLate(sl, playable, out, rate, fill);
+        else
+            sl.watching = false;
         // 4.5.5e: the stream state decides whether this block plays.
         const StreamState before = sl.st;
         const unsigned arrivedNow = unsigned(sl.arrived);
@@ -1865,22 +1869,29 @@ private:
     // seen just after a delivery: another half more. At least half a block
     // stays, so AOO does not run out here.
     // Before it was ever heard, how much comes at once is not known yet: then
-    // only what stayed queued through the whole resync, if that is more than
-    // the block or so that a normal start leaves.
+    // only what stays queued beyond the block or so that a normal start leaves.
+    // The resync is too short to tell (data in clumps, one per 30 ms, needs what
+    // is queued just after one): if there seems to be more, it goes on, silent,
+    // until 100 ms have shown the least there is, or that there is no more.
     void dropLate(Slot& sl, bool playable, float** out, double rate, float& fill) noexcept {
         const double B = double(cfg_.block), nominal = double(aooCapacity_), queued = double(fill) * nominal;
+        sl.watching = false;
         if (!playable || fill < 0.f) { sl.lowest = -1; return; }
         const double half = (sl.cameTicks ? std::max(B, sl.came / double(sl.cameTicks)) : B) / 2;
         double top = std::clamp(sl.refBefore, nominal, nominal + half) + half;
         if (!sl.down) {
             sl.lowest = sl.st == StreamState::resync && sl.okRun && sl.lowest >= 0 ? std::min(sl.lowest, queued) : queued;
-            if (sl.okRun + 1 < resyncNeed_ || sl.lowest <= nominal + 1.5 * B || rhythmic(sl, 0)) return;
-            top += queued - sl.lowest;
+            if (sl.okRun + 1 < resyncNeed_ || sl.lowest <= nominal + 1.5 * B) return;
+            if (double(sl.okRun + 1 - resyncNeed_) * B < 0.1 * (rate_ > 0 ? rate_ : 48000.0)) { sl.watching = true; return; }
+            top = nominal + 1.5 * B + queued - sl.lowest;
         }
         while (fill >= 0.f && double(fill) * nominal > top) {
             (void)takeHoles(sl);  // of the block dropped now
             const U tag = oscAt(U(std::llround(sl.axis.tag(0, B, rate * (1 - sl.u * 1e-6)) * 1000.0)));
-            if (aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) <= 0) { fill = -1.f; break; }
+            if (toDeadline_) jamroom_aoo_deadline(true);  // a lost block is not waited for here either
+            const bool produced = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
+            if (toDeadline_) sl.stats.givenUp.fetch_add(U(jamroom_aoo_deadline(false)), std::memory_order_relaxed);
+            if (!produced) { fill = -1.f; break; }
             const JamroomHole* lost{};
             for (int j = 0, taken = jamroom_aoo_holes(&lost); j < taken; ++j) addHole(sl, lost[j]);
             sl.stats.lateDropped.fetch_add(1, std::memory_order_relaxed);
@@ -2051,6 +2062,7 @@ private:
             sl.came = 0;
             sl.cameTicks = sl.bursts = sl.burstSize = sl.between = sl.arrivedAt = 0;
             sl.fillWas = sl.lowest = -1;
+            sl.watching = false;
             sl.refBefore = 0;
             setExtra(sl, 0);
             sl.owed = sl.kept = sl.back = 0;
@@ -2344,7 +2356,7 @@ private:
     // Silence the sender sends is playable PCM: it stays `playing`.
     bool advance(Slot& sl, bool playable, float fill = -1.f) noexcept {
         const auto& R = cfg_.recovery;
-        const unsigned need = resyncNeed_;
+        const unsigned need = sl.watching ? ~0u : resyncNeed_;  // BL-031: not yet
         const U arrived = sl.arrived;
         if (arrived) burstRhythm(sl, arrived);
         // A backlog, delivered faster than real time (adaptive, after an

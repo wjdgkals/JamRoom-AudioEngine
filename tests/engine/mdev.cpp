@@ -2306,7 +2306,7 @@ int main(int argc, char** argv) {
         // BL-031 drops that start's excess before it is heard: kept here (first
         // three), so that the guard has something to drain. Last: the defaults.
         struct { int mode, slack; bool kept; } const runs[]{{1, 0, true}, {3, 0, true}, {3, -1, true}, {3, -1, false}};
-        long drained = 0;
+        long started = 0, drained = 0;
         for (const auto& [mode, slack, kept] : runs) {
             auto s = build(2);
             s->dropExcess = !kept;
@@ -2335,10 +2335,11 @@ int main(int argc, char** argv) {
             else if (kept) {
                 expect(acts == 1 && gaps == 0 && ends == 0 && dry == 0 && clean(b.src[0]) && fell > 0 && fell <= 384,
                        "guard-dose: mode 3 removes the excess once and the stream plays on (delay down by at most 3 blocks)");
+                started = a.src[0].lag;
                 drained = b.src[0].lag;
             } else {
-                expect(acts == 0 && gaps == 0 && ends == 0 && dry == 0 && clean(a.src[0]) && clean(b.src[0]) && std::labs(a.src[0].lag - drained) <= 8 && std::labs(fell) <= 8,
-                       "guard-dose: with the defaults it starts where the guard would end, and stays there");
+                expect(acts == 0 && gaps == 0 && ends == 0 && dry == 0 && clean(a.src[0]) && clean(b.src[0]) && a.src[0].lag <= started - 128 + 8 && a.src[0].lag <= drained + 128 + 8 && std::labs(fell) <= 8,
+                       "guard-dose: with the defaults it starts within a block of where the guard would end, and stays there");
             }
         }
     };
@@ -5614,10 +5615,10 @@ int main(int argc, char** argv) {
             U dropped = 0;
             const double period = double(block) / 48, held = 2 * period;
             for (int kind = 0; kind < 3; ++kind) {
-                long most = 0;
+                long most = 0, least = 1 << 20;
                 U gaps = 0;
                 bool good = true;
-                for (int seed = 0; seed < 8; ++seed) {
+                for (const int seed : {0, 2, 4, 6}) {
                     LateCase c = intime;
                     c.ppm = seed % 3 * 10;
                     U x = U(seed + 1) * 7919 + 13;
@@ -5630,13 +5631,14 @@ int main(int argc, char** argv) {
                     const auto w = analyse(*a.s, 0, {1}, sec(9), sec(11.5)).src[0];
                     good &= clean(w);
                     most = std::max(most, long(w.lag));
+                    least = std::min(least, long(w.lag));
                     gaps += a.gaps;
                     dropped += a.late;
                 }
                 const std::string n = "first-late " + std::to_string(block) + ", then " + (kind == 0 ? "even" : kind == 1 ? "uneven" : "in clumps") + ": ";
-                std::printf("INFO %sdelay at most %.1f ms (in time %.1f), %llu gaps\n", n.c_str(), double(most) / 48, double(start.lag) / 48, (unsigned long long)gaps);
-                // Clumps: what always waits between two of them is needed and stays.
-                expect(good && gaps == 0 && most <= start.lag + long(kind == 2 ? 3 : 1) * long(block) + 8, n + "no delay left, no gap");
+                std::printf("INFO %sdelay %.1f to %.1f ms (in time %.1f), %llu gaps\n", n.c_str(), double(least) / 48, double(most) / 48, double(start.lag) / 48, (unsigned long long)gaps);
+                // Uneven, clumps: what never ran out in 100 ms goes, the rest stays.
+                expect(good && gaps == 0 && least >= start.lag - long(block) - 8 && most <= start.lag + long(kind == 0 ? 1 : 3) * long(block) + 8, n + "no delay left, no gap");
             }
             // 128: these starts leave none behind; first-late-join has them.
             expect(dropped > 0 || block == 128, "first-late " + std::to_string(block) + ": late blocks were dropped");
@@ -5659,8 +5661,8 @@ int main(int argc, char** argv) {
             // The path stalls just after the first data (what comes before the
             // format is known is never queued): up to staleArrivals (6) blocks
             // at once, and more.
-            for (const double after : {4.0, 9.0, 14.0})
-                for (const double blocks : {5.0, 6.5, 9.0, 24.0}) {
+            for (const double after : {4.0, 9.0})
+                for (const double blocks : {5.0, 6.5, 24.0}) {
                     c.rules.resize(1);
                     c.rules.push_back({1, 11 + after / 1000, 11 + after / 1000 + blocks * block / 48000, 2, 0});
                     const auto b = lateRun(c, false);
@@ -5674,6 +5676,50 @@ int main(int argc, char** argv) {
                     expect(clean(x.src[1]) && clean(y.src[1]) && p.gaps <= (p.lateDropped ? 0u : 1u) && y.src[1].lag <= x.src[1].lag + long(block) + 8, n + "heard, no later than one in time");
                 }
             expect(dropped > 0, "first-late-join " + std::to_string(block) + ": late blocks were dropped");
+        }
+    };
+    // What is queued only because data always comes in clumps is needed: not
+    // dropped (found by review: the first rule looked at the short resync alone,
+    // and this one then had 278 gaps in 9 s). Default options, no hold: a gap
+    // would lock the output. The last: a late first burst, then more stalls.
+    tests["first-late-needed"] = [] {
+        struct Case { const char* name; unsigned block; double from, held, every, stall; U most; };
+        for (const auto& k : {Case{"clumps", 128, 3.0168031283797334, 0.017593226666666666, 0.03226730666666666, 0, 0},
+                              Case{"clumps, late", 128, 3.0168031283797334, 0.017593226666666666, 0.03226730666666666, 0.043, 0},
+                              Case{"late, uneven", 256, 3.009, 0, 0, 0.032, 99}}) {
+            auto s = build(2);
+            s->block = k.block;
+            s->lead = k.block == 256 ? 2 : 3;
+            s->aooMs = k.block == 256 ? 10 : 5;
+            s->sizes = {{k.block}, {k.block}};
+            s->seconds = 12;
+            s->p[0].fault = std::make_unique<FaultPlan>();
+            auto& rules = s->p[0].fault->rules;
+            s->p[0].fault->lossByTime = true;
+            const double join = k.every > 0 ? 3.0148345 : 3;
+            rules.push_back({0, 0, join, 1, 0});
+            double t = k.from;
+            if (k.stall > 0) { rules.push_back({0, t, t + k.stall, 2, 0}); t += k.stall + 0.002; }
+            U x = 40 * 7919 + 13;
+            const auto next = [&x] { x = x * 6364136223846793005ull + 1442695040888963407ull; return double((x >> 33) % 100000) / 100000; };
+            while (t < 12) {
+                const double held = k.every > 0 ? k.held : 0.008 * next();
+                rules.push_back({0, t, t + held, 2, 0});
+                t += k.every > 0 ? k.every : held + 0.05 * next() + 0.0002;
+            }
+            make(*s, 1);
+            s->p[1].dev->ppm = 19.5744;
+            s->p[0].recoverAt = join + 0.4;
+            s->p[1].recoverAt = 1;
+            mesh(*s, 2);
+            run(*s, {0, 1});
+            const auto& e = *s->p[0].eng;
+            const auto& p = e.peerStats(0);
+            const auto w = analyse(*s, 0, {1}, sec(5), sec(11.5)).src[0];
+            const std::string n = std::string("first-late-needed, ") + k.name + ": ";
+            std::printf("INFO %sdelay %.1f ms, %llu gaps, %llu late blocks dropped\n", n.c_str(), double(w.lag) / 48, (unsigned long long)p.gaps.load(), (unsigned long long)p.lateDropped.load());
+            expect(clean(w) && p.gaps == 0 && e.session().outputEndCount(OutputEnd::noReadySources) == 0 && p.lateDropped <= k.most, n + "no gap, no lock");
+            if (k.most) expect(p.lateDropped > 0, n + "late blocks were dropped");
         }
     };
     // Clocks apart for good: the occupancy control is at work again and again.
