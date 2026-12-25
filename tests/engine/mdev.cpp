@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -316,11 +317,72 @@ struct FaultPlan {
     }
 };
 
+// BL-024: every fault of a line at once, one line per sender at a listener.
+// All of it follows from the seed and the times, so a run repeats exactly.
+struct Path {
+    U seed{1};
+    double from{11}, to{21};
+    double jitterMs{};              // each datagram up to this late, order kept
+    double loss{};                  // fraction lost, one by one
+    double aside{}, asideMs{};      // fraction set aside for so long: later ones overtake it
+    std::vector<std::pair<double, double>> lost, paused;  // windows (s): nothing arrives; all of it arrives at the end
+    U dropped{}, late{}, overtaken{};
+    U n{}, ownDue{};                // ownDue: the one set aside, alone in the queue
+    std::deque<U> due;
+    double draw() {
+        U z = (seed * 1000003 + ++n) * 0x9E3779B97F4A7C15ull;  // splitmix64
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        return double((z ^ (z >> 31)) % 1000000) * 1e-6;
+    }
+    // Windows of `ms` * (0.3 to 1), `every` seconds apart on average.
+    std::vector<std::pair<double, double>> windows(double every, double ms) {
+        std::vector<std::pair<double, double>> v;
+        if (every <= 0 || ms <= 0) return v;
+        for (double t = from + every * draw(); t < to; t += every * (0.5 + draw())) v.push_back({t, t + ms * (0.3 + 0.7 * draw()) / 1000});
+        return v;
+    }
+    int pass(U now) {
+        const double t = double(now - g_t0) / 1e6;
+        const double a = draw(), b = draw(), c = draw();  // always as many
+        const bool on = t >= from && t < to;
+        for (const auto& w : lost) if (t >= w.first && t < w.second) { ++dropped; return 1; }
+        if (on && a < loss) { ++dropped; return 1; }
+        U at = now;
+        for (const auto& w : paused) if (t >= w.first && t < w.second) at = std::max(at, g_t0 + U(w.second * 1e6));
+        if (on) at = std::max(at, now + U(jitterMs * 1000 * b));
+        if (due.empty() && at == now) {
+            if (!on || c >= aside) return 0;
+            due.push_back(ownDue = now + U(asideMs * 1000));
+            ++overtaken;
+            return 2;
+        }
+        if (ownDue && at == now) return 0;  // overtakes the one set aside
+        ownDue = 0;
+        due.push_back(due.empty() ? at : std::max(at, due.back()));
+        ++late;
+        return 2;
+    }
+    bool release(U now) {
+        if (due.empty()) return true;
+        if (now < due.front()) return false;
+        due.pop_front();
+        ownDue = 0;
+        return true;
+    }
+};
+struct Paths {
+    std::vector<Path> at;  // by slot
+    static int verdict(void* d, unsigned slot, U now) { auto& v = static_cast<Paths*>(d)->at; return slot < v.size() ? v[slot].pass(now) : 0; }
+    static bool release(void* d, unsigned slot, U now) { auto& v = static_cast<Paths*>(d)->at; return slot >= v.size() || v[slot].release(now); }
+};
+
 struct Part {
     std::unique_ptr<ManualDevice> dev;
     std::unique_ptr<P2Engine> eng;
     P2Config::Recovery rec{};            // 4.5.5e recovery settings of this participant
     std::unique_ptr<FaultPlan> fault;    // 4.5.5e faults at this listener (set before make)
+    std::unique_ptr<Paths> paths;        // BL-024: or these (set before make)
     std::unique_ptr<trace::Trace> tr;    // 4.5.5e per-callback play mask (set `traced` before make)
     bool traced{};
     Owner own;
@@ -449,6 +511,7 @@ static void make(Sim& s, unsigned slots) {
         q.own.e = q.eng.get();
         if (q.fault) q.fault->eng = q.eng.get();
         if (q.fault) q.eng->setRxFault({q.fault.get(), &FaultPlan::verdict, &FaultPlan::isBehind, &FaultPlan::release});
+        if (q.paths) q.eng->setRxFault({q.paths.get(), &Paths::verdict, nullptr, &Paths::release});
         if (q.traced) {
             q.tr = std::make_unique<trace::Trace>();
             q.tr->reserve(s.seconds + 2, 64);
@@ -6590,6 +6653,214 @@ int main(int argc, char** argv) {
                 goalLine("sweep " + std::to_string(block) + " mode " + std::to_string(occ) + " apart " + std::to_string(int(apart)) + " ms " + std::to_string(int(ms)) + ": ",
                          goalRun(block, occ, {20, 20 + apart}, 150 + apart, 0, 0, 0, phase, ms));
             }
+    };
+
+    // BL-024: jitter, loss, order, pauses, workers held up, a device that
+    // stops and clocks apart, all at the same time and in both directions,
+    // for 10 s; then nothing more. With the hold on, whatever happened must be
+    // over by itself, and the sound whole again at about the delay before.
+    struct Trouble {
+        const char* name{};
+        double jitterMs{}, loss{}, aside{}, asideMs{};
+        double burstEvery{}, burstMs{};    // nothing arrives
+        double pauseEvery{}, pauseMs{};    // it arrives late, together
+        double txEvery{}, txMs{};          // each sender's worker
+        double rxEvery{}, rxMs{};          // each listener's worker
+        double devEvery{}, devMs{};        // each device
+        double ppm{}, hostPpm{};           // participant 1's device and engine clock
+    };
+    struct TroubleSide {
+        U ends{}, lasting{}, times{}, out{}, longest{}, falseGaps{}, missing{}, played{}, silent{}, concealed{}, zeroed{}, all{}, extra{}, lost{}, over{};
+        long lag0{}, lag1{};
+        bool clean{}, open{}, counted{};
+    };
+    struct TroubleRun { std::unique_ptr<Sim> s; std::vector<TroubleSide> side; std::size_t hash{}; };
+    // `all`: every option on (reserve, concealment, headroom); else the defaults and the hold.
+    const auto troubleRun = [](unsigned block, unsigned n, const Trouble& f, U seed, bool all, bool oneLine = false) {
+        TroubleRun r;
+        r.s = build(n);
+        auto& s = *r.s;
+        s.block = block; s.lead = block == 256 ? 2 : block == 128 ? 3 : 4; s.aooMs = block == 256 ? 10 : 5;
+        s.seconds = 25;
+        s.wakeTimes = true;
+        s.adapt = all;
+        s.perPeer = all;
+        if (all) s.occ = 5;
+        s.sizes.assign(n, {block});
+        std::vector<std::vector<ManualDevice::Stall>> stalls(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            auto& q = s.p[i];
+            q.rec.supplyHoldMs = 500;
+            q.rec.conceal = all;
+            q.paths = std::make_unique<Paths>();
+            q.paths->at.resize(n - 1);
+            Path own;  // draws the windows of the workers and the device
+            own.seed = seed * 100 + 90 + i;
+            const bool struck = !oneLine || i == 1;  // oneLine: only participant 1's own trouble and its line to 0
+            if (struck) {
+                q.txStalls = own.windows(f.txEvery, f.txMs);
+                if (!oneLine) q.rxStalls = own.windows(f.rxEvery, f.rxMs);
+                for (const auto& w : own.windows(f.devEvery, f.devMs)) stalls[i].push_back({w.first, (w.second - w.first) * 1000});
+            }
+            for (std::size_t k = 0; k + 1 < n; ++k) {
+                auto& l = q.paths->at[k];
+                l.seed = seed * 100 + i * 10 + k;
+                if (oneLine && (i != 0 || k != 0)) continue;
+                l.jitterMs = f.jitterMs; l.loss = f.loss; l.aside = f.aside; l.asideMs = f.asideMs;
+                l.lost = l.windows(f.burstEvery, f.burstMs);
+                l.paused = l.windows(f.pauseEvery, f.pauseMs);
+            }
+        }
+        s.p[1].hostPpm = f.hostPpm;
+        make(s, n - 1);
+        s.p[1].dev->ppm = f.ppm;
+        for (std::size_t i = 0; i < n; ++i) s.p[i].dev->stalls = stalls[i];
+        mesh(s, n);
+        struct At { U frames, played, silent, concealed, zeroed, lost; };
+        std::vector<At> base;
+        s.event = [&](double t, Sim& m) {
+            if (!base.empty() || t < 10.5) return;
+            for (auto& q : m.p)
+                for (unsigned k = 0; k + 1 < n; ++k) {
+                    const auto& p = q.eng->peerStats(k);
+                    base.push_back({q.dev->left.size(), p.framesPlayed, p.framesSilent, p.framesConcealed, p.framesZeroed, p.aooLost});
+                }
+        };
+        std::vector<std::size_t> ids(n);
+        for (std::size_t i = 0; i < n; ++i) ids[i] = i;
+        run(s, ids);
+        r.hash = hashOut(s);
+        for (std::size_t i = 0; i < n; ++i) {
+            auto& q = s.p[i];
+            auto& e = *q.eng;
+            const U ends = e.session().outputEndCount(OutputEnd::noReadySources);
+            const bool open = e.session().lastOutputEnd() == OutputEnd::none || ends == 0;
+            std::vector<TroubleSide> v(n - 1);
+            for (unsigned k = 0; k + 1 < n; ++k) {
+                const auto& p = e.peerStats(k);
+                const auto& b = base[i * (n - 1) + k];
+                auto& x = v[k];
+                x.ends = ends; x.open = open;
+                x.falseGaps = p.falseGaps; x.extra = p.extraNow; x.lost = p.aooLost - b.lost;
+                x.played = p.framesPlayed - b.played; x.silent = p.framesSilent - b.silent; x.concealed = p.framesConcealed - b.concealed; x.zeroed = p.framesZeroed - b.zeroed;
+                x.all = q.dev->left.size() - b.frames;
+                x.over = q.dev->overCeiling + q.dev->nonFinite;
+            }
+            e.close();
+            q.own.tick();
+            for (const auto& o : q.own.outages)
+                if (o.heard && o.from >= sec(10.5)) {
+                    auto& x = v[o.slot];
+                    ++x.times; x.out += o.frames; x.longest = std::max(x.longest, o.frames); x.lasting += o.lasting();
+                }
+            // Zeros are counted by whole blocks, once half of one is due
+            // (slotBlock): each interruption, and the end, may leave up to half
+            // a block on either side. Lost blocks: a frame more at both ends.
+            for (auto& x : v) {
+                const long long off = (long long)(x.played + x.silent + x.concealed) - (long long)x.all;
+                x.counted = std::llabs(off) <= (long long)(2 * x.lost + 2 + (x.times + 1) * block / 2);
+            }
+            const auto who = others(n, i);
+            const auto was = analyse(s, i, who, sec(9), sec(10.9)), now = analyse(s, i, who, sec(22.5), sec(24.5));
+            for (std::size_t k = 0; k < who.size(); ++k) { v[k].lag0 = was.src[k].lag; v[k].lag1 = now.src[k].lag; v[k].clean = clean(now.src[k]); }
+            r.side.insert(r.side.end(), v.begin(), v.end());
+        }
+        return r;
+    };
+    const auto troubleLine = [](const std::string& n, const TroubleSide& x) {
+        std::printf("INFO %sout %llu times, %.1f ms in all, longest %.1f, lasting %llu, ends %llu, false %llu; lost %llu; ms: played %.0f silent %.1f concealed %.1f zeroed %.1f of %.0f%s; delay %.1f -> %.1f ms (reserve %llu)%s\n", n.c_str(),
+                    (unsigned long long)x.times, double(x.out) / 48, double(x.longest) / 48, (unsigned long long)x.lasting, (unsigned long long)x.ends, (unsigned long long)x.falseGaps, (unsigned long long)x.lost,
+                    double(x.played) / 48, double(x.silent) / 48, double(x.concealed) / 48, double(x.zeroed) / 48, double(x.all) / 48, x.counted ? "" : (" NOT COUNTED by " + std::to_string((long long)(x.played + x.silent + x.concealed) - (long long)x.all)).c_str(), double(x.lag0) / 48, double(x.lag1) / 48, (unsigned long long)x.extra, x.clean ? "" : " NOT CLEAN");
+    };
+    static constexpr Trouble mixes[]{
+        {"wireless", 6, 0.02, 0.03, 4, 0, 0, 1.5, 25, 0, 0, 0, 0, 0, 0, 60, 0},
+        {"lossy", 2, 0.01, 0.05, 6, 0.8, 30, 0, 0, 0, 0, 0, 0, 0, 0, -60, -40},
+        {"busy", 1, 0, 0, 0, 0, 0, 0, 0, 0.7, 15, 0.7, 15, 1.5, 15, 80, -50},
+        {"everything", 5, 0.02, 0.03, 5, 2, 40, 2, 30, 1.5, 15, 1.5, 15, 3, 20, 100, -60}};
+    // What AOO writes to stderr, it writes from the workers: a console that
+    // does not take it would stop them (docs/MIXED_BL024.md). Nothing may come.
+    struct Quiet final : std::streambuf {
+        std::size_t n{};
+        std::streambuf* was;
+        Quiet() : was(std::cerr.rdbuf(this)) {}
+        ~Quiet() override { std::cerr.rdbuf(was); }
+        int_type overflow(int_type c) override { ++n; return traits_type::not_eof(c); }
+    };
+    const auto troubleJudge = [](const std::string& n, const Trouble& f, unsigned block, const TroubleSide& x) {
+        expect(x.ends == 0 && x.lasting == 0 && x.clean && x.over == 0, n + "never locked, heard whole afterwards, within the ceiling");
+        expect(x.falseGaps == 0 && x.counted, n + "no interruption with data at hand; original, filled and silent frames add up");
+        const double most = std::max({f.pauseMs, f.txMs, f.rxMs, f.devMs}) + f.jitterMs + f.asideMs + 2 * block / 48.0;
+        expect(double(x.lag1 - x.lag0) / 48 <= most, n + "later by no more than what was late, and two blocks");
+    };
+    for (std::size_t k = 0; k < std::size(mixes); ++k)
+        for (const unsigned block : {256u, 128u, 64u})
+            tests[std::string("mixed-") + mixes[k].name + "-" + std::to_string(block)] = [troubleRun, troubleLine, troubleJudge, k, block] {
+                const Quiet quiet;
+                U out[2]{}, times[2]{};
+                for (U seed = 1; seed <= 4; ++seed)
+                    for (const bool all : {false, true}) {
+                        const auto r = troubleRun(block, 2, mixes[k], seed, all);
+                        for (std::size_t i = 0; i < r.side.size(); ++i) {
+                            const std::string n = std::string("mixed-") + mixes[k].name + " " + std::to_string(block) + ", " + std::to_string(seed) + (all ? ", all options, p" : ", defaults and hold, p") + std::to_string(i) + ": ";
+                            troubleLine(n, r.side[i]);
+                            troubleJudge(n, mixes[k], block, r.side[i]);
+                            out[all] += r.side[i].out;
+                            times[all] += r.side[i].times;
+                        }
+                    }
+                const std::string n = std::string("mixed-") + mixes[k].name + " " + std::to_string(block) + ": ";
+                std::printf("INFO %sout %.1f ms (%llu times) with the defaults and hold, %.1f ms (%llu) with all options\n", n.c_str(), double(out[0]) / 48, (unsigned long long)times[0], double(out[1]) / 48, (unsigned long long)times[1]);
+                expect(times[0] >= 5, n + "the faults do interrupt the sound");
+                // Lost bursts are longer than any reserve: there it only must not be worse (10 %).
+                expect(k == 1 ? out[1] * 10 <= out[0] * 11 : k == 3 ? out[1] < out[0] : out[1] * 2 < out[0], n + (k == 1 ? "all options: not longer without sound" : k == 3 ? "all options: less without sound" : "all options: less than half the time without sound"));
+                expect(quiet.n == 0, n + "nothing written to stderr by the workers");
+            };
+    // With the defaults every tick waits for the late one, and occupancy mode 3
+    // takes the other's queue for too full: 15 frames less at 256 (known; not
+    // with mode 4 or 5, nor with slackPerPeer).
+    // Three participants, all of it at one of them and on its line to 0: 0 hears the third whole.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["mixed-other-" + std::to_string(block)] = [troubleRun, troubleLine, troubleJudge, block] {
+            for (const bool all : {false, true}) {
+                const auto r = troubleRun(block, 3, mixes[3], 5, all, true);
+                const auto calm = troubleRun(block, 3, {}, 5, all);
+                const std::string n = "mixed-other " + std::to_string(block) + (all ? ", all options: " : ", defaults and hold: ");
+                troubleLine(n + "the one: ", r.side[0]);
+                troubleLine(n + "the other: ", r.side[1]);
+                troubleLine(n + "the other without trouble: ", calm.side[1]);
+                troubleJudge(n + "the one: ", mixes[3], block, r.side[0]);
+                expect(r.side[0].times >= 2, n + "the one is interrupted");
+                const auto& x = r.side[1];
+                expect(x.times == 0 && x.played == x.all && x.lost == 0 && x.clean && std::labs(x.lag1 - calm.side[1].lag1) <= (all ? 2 : 16), n + "the other is heard whole, at the delay it has without any trouble");
+            }
+        };
+    // Research, not in CTest: B block, N seeds; how far the other's delay moves with the defaults.
+    tests["mixed-other-sweep"] = [troubleRun] {
+        const unsigned block = unsigned(std::atoi(std::getenv("B")));
+        const auto calm = troubleRun(block, 3, {}, 1, false);
+        std::printf("INFO mixed-other-sweep %u:", block);
+        for (U seed = 1; seed <= U(std::atoi(std::getenv("N"))); ++seed) {
+            const auto r = troubleRun(block, 3, mixes[3], seed, false, true);
+            std::printf(" %ld (out %llu)", r.side[1].lag1 - calm.side[1].lag1, (unsigned long long)r.side[1].times);
+        }
+        std::printf("\n");
+    };
+    tests["mixed-repeat"] = [troubleRun] {  // the same again: a failure can be looked into
+        const auto a = troubleRun(128, 2, mixes[3], 1, true), b = troubleRun(128, 2, mixes[3], 1, true), c = troubleRun(128, 2, mixes[3], 2, true);
+        expect(a.hash == b.hash && a.hash != c.hash, "mixed-repeat: the same samples for the same seed, others for another");
+    };
+    // Research, not in CTest: B block, N seeds, K the mix (none: all).
+    tests["mixed-sweep"] = [troubleRun, troubleLine] {
+        const unsigned block = unsigned(std::atoi(std::getenv("B")));
+        const int seeds = std::getenv("N") ? std::atoi(std::getenv("N")) : 4;
+        for (int k = 0; k < 4; ++k) {
+            if (std::getenv("K") && std::atoi(std::getenv("K")) != k) continue;
+            for (U seed = 1; seed <= U(seeds); ++seed)
+                for (const bool all : {false, true}) {
+                    const auto r = troubleRun(block, 2, mixes[k], seed, all);
+                    for (std::size_t i = 0; i < r.side.size(); ++i) troubleLine(std::string(mixes[k].name) + " " + std::to_string(block) + " " + std::to_string(seed) + (all ? " all" : " def") + " p" + std::to_string(i) + ": ", r.side[i]);
+                }
+        }
     };
 
     std::vector<std::string> names;

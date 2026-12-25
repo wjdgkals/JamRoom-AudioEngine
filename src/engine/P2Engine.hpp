@@ -127,6 +127,10 @@ public:
             BOOL report = FALSE;
             DWORD got = 0;
             (void)WSAIoctl(fd_, SIO_UDP_CONNRESET, &report, sizeof report, nullptr, 0, &got, nullptr, nullptr);
+            // Else a port that another program holds on one address opens here on
+            // every interface, and part of the datagrams go to that program.
+            const BOOL alone = TRUE;
+            if (::setsockopt(fd_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&alone), sizeof alone) != 0) return false;
         }
 #else
         const int fl = fcntl(fd_, F_GETFL, 0);

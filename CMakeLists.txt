@@ -12,6 +12,7 @@ option(JAE_ASIO "JUCE ASIO in the Windows adapter (needs a local official ASIO S
 set(JAE_ASIO_SDK "" CACHE PATH "Official Steinberg ASIO SDK root (local copy, never committed)")
 option(JAE_BRIDGE_PLUGIN "Stage 4.5.5j: build the JamRoom Bridge VST3 plugin (JUCE, VST3 SDK under GPLv3)" OFF)
 option(JAE_AOO_OFFICIAL "Stage 4.5.5h research: also build aoobench_official on official AOO v2.0-pre4 (fetched; engine unchanged)" OFF)
+option(JAE_AOO_LOG "Debugging only: let AOO write its warnings to stderr, from the engine's workers" OFF)
 set(JAE_SANITIZE "" CACHE STRING "GCC/Clang sanitizers, e.g. address,undefined or thread")
 
 set(CMAKE_CXX_STANDARD 17)
@@ -67,6 +68,11 @@ add_library(jae_aoo STATIC
     ${JAE_AOO_DIR}/deps/oscpack/osc/OscReceivedElements.cpp
     ${JAE_AOO_DIR}/deps/oscpack/osc/OscTypes.cpp)
 target_compile_definitions(jae_aoo PUBLIC AOO_STATIC AOO_TIMEFILTER_CHECK=0 USE_CODEC_OPUS=0)
+# AOO writes to stderr from the RX and TX workers, a line or more per lost
+# datagram; a console or pipe that does not take it stops the worker for good.
+if(NOT JAE_AOO_LOG)
+    target_compile_definitions(jae_aoo PUBLIC LOGLEVEL=-1)
+endif()
 target_include_directories(jae_aoo SYSTEM PUBLIC
     ${JAE_AOO_DIR}/lib/src ${JAE_AOO_DIR}/lib ${JAE_AOO_DIR}/deps ${JAE_AOO_DIR}/deps/oscpack)
 target_include_directories(jae_aoo PUBLIC src/engine)  # JamroomAoo.hpp: what the patched sink.cpp shares with the engine
@@ -162,6 +168,11 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         set_tests_properties(bridge_realtime_128_${w} PROPERTIES LABELS realtime)
     endforeach()
 
+    # A hang ends here; under ThreadSanitizer some take 15 minutes on a CI runner.
+    set(jae_engine_limit 900)
+    if(JAE_SANITIZE MATCHES "thread")
+        set(jae_engine_limit 2400)
+    endif()
     # P2 engine: deterministic virtual-time suite (real AOO over loopback UDP).
     add_executable(vdev tests/engine/vdev.cpp)
     target_link_libraries(vdev PRIVATE jae_engine)
@@ -181,7 +192,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     endif()
     foreach(s n2 n3 n4 n6 n8 mix leave burst allgone reuse stop restart variable ceiling tx-cadence)
         add_test(NAME engine_multi_${s} COMMAND mdev ${s})
-        set_tests_properties(engine_multi_${s} PROPERTIES TIMEOUT 900 LABELS engine)
+        set_tests_properties(engine_multi_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()
     # BL-014: the concealer alone (docs/CONCEAL_BL014.md).
     add_executable(conceal_test tests/engine/conceal_test.cpp)
@@ -196,7 +207,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     target_compile_options(remote_test PRIVATE ${jae_warnings})
     foreach(s late restart strangers ports clock messages)
         add_test(NAME engine_remote_${s} COMMAND remote_test ${s})
-        set_tests_properties(engine_remote_${s} PROPERTIES TIMEOUT 900 LABELS engine)
+        set_tests_properties(engine_remote_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()
     # Stage 4.5.5e: per-participant faults, resync and concealment (docs/RECOVERY_455E.md).
     foreach(s gap1 gap2 gap5 gap10 gap50ms gap100ms gap500ms gap3s conceal1 conceal10 conceal500ms conceal-shape loss5
@@ -240,9 +251,12 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               resend-loss-256-10 resend-loss-128-5 resend-loss-128-10 resend-loss-64-5 resend-loss-64-10
               resend-order resend-two resend-mix-256-10 resend-mix-128-5 resend-mix-64-5 resend-mix-64-10 resend-same resend-three  # BL-029
               resend-load-256-10 resend-load-128-10 resend-load-64-5 resend-load-64-10 resend-follows resend-zeros resend-spell resend-again resend-needless
-              resend-options-256 resend-options-128 resend-options-64 resend-buffer)  # APR-005
+              resend-options-256 resend-options-128 resend-options-64 resend-buffer  # APR-005
+              mixed-wireless-256 mixed-wireless-128 mixed-wireless-64 mixed-lossy-256 mixed-lossy-128 mixed-lossy-64  # BL-024
+              mixed-busy-256 mixed-busy-128 mixed-busy-64 mixed-everything-256 mixed-everything-128 mixed-everything-64
+              mixed-other-256 mixed-other-128 mixed-other-64 mixed-repeat)
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
-        set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT 900 LABELS engine)
+        set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()
     # Stage 4.5.5f: device clock deviation, stalls and re-anchor (docs/CLOCK_455F.md).
     foreach(s clock-fixed clock-variable-same clock-variable clock-ppm25 clock-ppm50 clock-ppm100 clock-ppm200 clock-slow clock-host clock-jitter clock-stall

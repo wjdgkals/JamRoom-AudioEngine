@@ -89,10 +89,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each half of the tests is a job of its own: all of them under
-        # ThreadSanitizer took the whole 120 minutes (330 of 336).
+        # Each third of the tests is a job of its own: all of them under
+        # ThreadSanitizer took the whole 120 minutes (330 of 336), half of them 107.
         sanitize: [ "address,undefined", "thread" ]
-        half: [ 1, 2 ]
+        part: [ 1, 2, 3 ]
     env:
       UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
     steps:
@@ -102,7 +102,7 @@ jobs:
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJAE_SANITIZE=${{ matrix.sanitize }}
       - run: cmake --build build --parallel 4
       - name: Device-free tests under the sanitizer
-        run: ctest --test-dir build -LE "realtime|long" -I ${{ matrix.half }},,2 -V --parallel 4 --timeout 3000 2>&1 | tee san.log; exit ${PIPESTATUS[0]}
+        run: ctest --test-dir build -LE "realtime|long" -I ${{ matrix.part }},,3 -V --parallel 4 --timeout 3000 2>&1 | tee san.log; exit ${PIPESTATUS[0]}
       - name: No sanitizer report in the output
         run: "! grep -E 'runtime error|ERROR: AddressSanitizer|ERROR: LeakSanitizer|WARNING: ThreadSanitizer' san.log"
 
