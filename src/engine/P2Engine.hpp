@@ -781,7 +781,7 @@ struct P2Config {
     // as with slackPerPeer. Nothing late: the same output as without it.
     struct Adaptive {
         bool on{false};
-        unsigned maxExtra{0};  // blocks; 0: 20 ms. At most what the frame queue holds
+        unsigned maxExtra{0};  // blocks; 0: 20 ms, rounded up. At most what the frame queue holds
         double reserveMs{1.0};
         double calmSec{20}, calmMaxSec{160};
     } adaptive{};
@@ -1528,6 +1528,7 @@ private:
         unsigned kept{};      // the extra when the wait going on (or the outage it became) began
         unsigned owed{};      // blocks waited for that may turn out to be lost ones
         unsigned back{};      // blocks being handed back to AOO's queue: ticks to leave out
+        bool silent{};        // since the last wait nothing but lost blocks has come
         bool waiting{};       // tick k has waited past its limit
         bool again{};         // tick k was tried and had too little: its tag is tagUs
         double tagUs{};
@@ -1602,11 +1603,15 @@ private:
         bool settledBefore{};  // 4.5.5f: the guard reference had settled before the current outage
         double fillWas{-1}, came{};      // BL-010 R2: frames queued after the last tick (-1: not playing); frames that came while it plays
         U cameTicks{};                   // in how many ticks
-        double refBefore{-1};            // BL-010 R2: occRef when the last outage began
-        U staleAt{};     // BL-030: tick in which the backlog dropped last had come (0: none since the stream last played)
+        double refBefore{};              // mean queue (occF) when the last outage began (0: not known)
+        double lowest{-1};               // least frames queued in this resync, before it was ever heard
+        // BL-030: ticks in a row with 3 or more datagrams, each after as many ticks
+        // of silence and at most three smaller ones between; how many the last of
+        // them had; ticks with fewer since; the last tick with any
+        U bursts{}, burstSize{}, between{}, arrivedAt{};
         U usual{};       // BL-010: most datagrams in one RX tick while playing, since the last return
         bool dropped{};  // BL-010: the early drop was used in this outage
-        U burst{}, burstAt{};  // 4.5.5f: most datagrams in one RX tick since the outage began, and the last such tick
+        U burst{};       // 4.5.5f: most datagrams in one RX tick since the outage began
         // published: epoch << 8 | StreamState (RX writes, anyone reads)
         std::atomic<U> stream{0};
         // 4.5.5e device thread: fade-in / concealment across callbacks
@@ -1630,6 +1635,7 @@ private:
     };
     static constexpr std::size_t heldCapacity = 1024;
     static constexpr U slackPollUs = 200;
+    static constexpr double followSec = 20;  // AOO's time filter after a change of the tag rate (Occupancy)
 
     // Tag rate: the fitted device rate, or the nominal one (comparison mode).
     double tagRate(const StreamClock& c) const noexcept { return cfg_.nominalTags ? rate_ : c.rate(); }
@@ -1643,7 +1649,7 @@ private:
     // samples, AooPatch.cmake; + 1: the resampler rounds down).
     bool dry(Slot& sl) const noexcept {
         float fill = 0.f;
-        return sl.rxOn && sl.st == StreamState::playing && sl.srcId >= 0 &&
+        return sl.rxOn && (sl.st == StreamState::playing || (adaptive_ && sl.down && sl.st == StreamState::resync)) && sl.srcId >= 0 &&
                aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_buffer_fill_ratio, &fill, sizeof(fill)) &&
                double(fill) * double(aooCapacity_) < double(cfg_.block + 1);
     }
@@ -1684,6 +1690,7 @@ private:
             // counted by calls), so all that is queued lasts as long as before.
             --sl.back;
             setExtra(sl, sl.extra - 1);
+            ++sl.marginExtra;  // queued more, until the occupancy control is done
             sl.stats.extraBack.fetch_add(1, std::memory_order_relaxed);
             sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
             ++sl.k;
@@ -1693,6 +1700,8 @@ private:
             const bool none = dry(sl);
             if (const U look = waitUntil(none, slackLimit(sl.k + sl.extra), now, sl.slackSince)) return look;
             sl.slackSince = 0;
+            // Also while it comes back after an outage (dry): silent anyway, and
+            // better than to begin the resync anew.
             if (slotTick(i, sl, due, rate, now, wakeLate, none && adaptive_ && sl.extra < maxExtra())) return 0;
             if (!std::exchange(sl.waiting, true)) {
                 sl.kept = sl.extra;
@@ -1784,7 +1793,7 @@ private:
                 fill = -1.f;
             }
         }
-        if (adaptive_ && playable && sl.down) dropLate(sl, out, rate, fill);
+        if (adaptive_ && sl.st != StreamState::playing) dropLate(sl, playable, out, rate, fill);
         // 4.5.5e: the stream state decides whether this block plays.
         const StreamState before = sl.st;
         const unsigned arrivedNow = unsigned(sl.arrived);
@@ -1816,11 +1825,17 @@ private:
         sl.stats.playing.fetch_add(playing, std::memory_order_relaxed);
         if (trace_ && i == 0) trace_->log[trace::produced].add(trace::nowNs(), sl.k, trace_->produced.add(pcm, cfg_.block));
         U ahead = 0;
-        if (adaptive_ && !endWait(sl, playing, holes)) {
-            aoo_sink_send(sl.sink);
-            return playing;
+        bool heard = playing;
+        if (adaptive_) {
+            const auto part = endWait(sl, holes);
+            if (part != Part::sound) sl.zeros = holesDue(sl);  // this block's share goes with it
+            if (part == Part::skipped) {
+                aoo_sink_send(sl.sink);
+                return playing;
+            }
+            heard = playing && part == Part::sound;
         }
-        const auto w = sl.queue.write(sl.k + cfg_.lead + sl.extra, pcm, playing, sl.rxSeen, &ahead, why, zeroed, holes, sl.streams);
+        const auto w = sl.queue.write(sl.k + cfg_.lead + sl.extra, pcm, heard, sl.rxSeen, &ahead, why, zeroed && heard, heard ? holes : Holes{}, sl.streams);
         if (w == FrameQueue::Write::ok) {
             sl.stats.aheadSum.fetch_add(ahead, std::memory_order_relaxed);
             sl.stats.aheadN.fetch_add(1, std::memory_order_relaxed);
@@ -1838,15 +1853,26 @@ private:
     }
     // BL-010 R2, adaptive only: what came in a burst after an outage has its
     // time behind it. Taken out of AOO's queue while the participant is still
-    // silent, down to what it held before (never more than the nominal
-    // buffer): the reserve is `extra`, not a backlog. A sender that always
-    // delivers much at once is seen just after it: half of that more.
-    void dropLate(Slot& sl, float** out, double rate, float& fill) noexcept {
-        const double B = double(cfg_.block), atOnce = sl.cameTicks ? std::max(B, sl.came / double(sl.cameTicks)) : B;
-        const double top = (sl.refBefore >= 0 ? sl.refBefore : double(aooCapacity_)) + atOnce / 2;
-        while (fill >= 0.f && double(fill) * double(aooCapacity_) > top) {
+    // silent, down to the mean it held before, from the nominal buffer to half
+    // of what comes at once more: the reserve is `extra`, not a backlog. It is
+    // seen just after a delivery: another half more. At least half a block
+    // stays, so AOO does not run out here.
+    // Before it was ever heard, how much comes at once is not known yet: then
+    // only what stayed queued through the whole resync, if that is more than
+    // the block or so that a normal start leaves.
+    void dropLate(Slot& sl, bool playable, float** out, double rate, float& fill) noexcept {
+        const double B = double(cfg_.block), nominal = double(aooCapacity_), queued = double(fill) * nominal;
+        if (!playable || fill < 0.f) { sl.lowest = -1; return; }
+        const double half = (sl.cameTicks ? std::max(B, sl.came / double(sl.cameTicks)) : B) / 2;
+        double top = std::clamp(sl.refBefore, nominal, nominal + half) + half;
+        if (!sl.down) {
+            sl.lowest = sl.st == StreamState::resync && sl.okRun && sl.lowest >= 0 ? std::min(sl.lowest, queued) : queued;
+            if (sl.okRun + 1 < resyncNeed_ || sl.lowest <= nominal + 1.5 * B || rhythmic(sl, 0)) return;
+            top += queued - sl.lowest;
+        }
+        while (fill >= 0.f && double(fill) * nominal > top) {
             (void)takeHoles(sl);  // of the block dropped now
-            const U tag = oscAt(U(std::llround(sl.axis.tag(0, double(cfg_.block), rate * (1 - sl.u * 1e-6)) * 1000.0)));
+            const U tag = oscAt(U(std::llround(sl.axis.tag(0, B, rate * (1 - sl.u * 1e-6)) * 1000.0)));
             if (aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) <= 0) { fill = -1.f; break; }
             const JamroomHole* lost{};
             for (int j = 0, taken = jamroom_aoo_holes(&lost); j < taken; ++j) addHole(sl, lost[j]);
@@ -1854,37 +1880,49 @@ private:
             if (!aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_buffer_fill_ratio, &fill, sizeof(fill))) fill = -1.f;
         }
     }
-    // BL-013 C2, after a tick ran, before its block is handed on. Returns
-    // whether it is: a lost block whose time went by in the wait is not
-    // played as zeros once more. Nor is what was left before it when the wait
-    // began (less than a block): it would sound alone, in the middle of a gap.
-    bool endWait(Slot& sl, bool playing, const Holes& holes) noexcept {
-        if (!playing) sl.back = 0;
+    // BL-013 C2, after a tick ran, before its block is handed on: what it is
+    // for the interruption that began with a wait.
+    //   skipped  a lost block whose time went by in the wait: not handed on.
+    //            Nor is what was left before it when the wait began (less than
+    //            a block): it would sound alone, in the middle of a gap.
+    //   silence  a lost block after those: the interruption goes on. Handed on
+    //            as a block without an original, so the hold's budget pays for
+    //            it, and not as zeros of a stream that plays.
+    //   sound    everything else.
+    enum class Part { sound, skipped, silence };
+    Part endWait(Slot& sl, const Holes& holes) noexcept {
+        const bool out = sl.st != StreamState::playing && sl.st != StreamState::resync;
+        if (sl.st != StreamState::playing) sl.back = 0;
         const bool first = std::exchange(sl.waiting, false);
         if (first) {
-            if (!playing) setExtra(sl, sl.kept);  // longer than the reserve can grow
+            if (out) setExtra(sl, sl.kept);  // longer than the reserve can grow
             else if (std::exchange(sl.shrunk, false)) sl.calm = std::min(2 * sl.calm, cfg_.adaptive.calmMaxSec);
             sl.owed = sl.extra - sl.kept;
+            sl.silent = !out;
         }
-        if (!sl.owed || !playing) return true;
-        const bool lost = holes.n && holes.at[holes.n - 1].to == cfg_.block && (first || holes.at[0].from == 0);
-        if (!lost || holes.n > 1) {
-            if (!holes.n) sl.owed = 0;
-            return true;
+        if (!sl.silent || out) return Part::sound;
+        const bool lost = holes.n == 1 && holes.at[0].to == cfg_.block && (first || holes.at[0].from == 0);
+        if (!lost) {
+            sl.owed = 0;
+            sl.silent = false;
+            return Part::sound;
         }
+        if (!sl.owed) return Part::silence;
         --sl.owed;
         sl.needUs -= double(periodUs());
         setExtra(sl, sl.extra - 1);
         sl.stats.waitLost.fetch_add(1, std::memory_order_relaxed);
-        return false;
+        return Part::skipped;
     }
     // Once a second of playing, `left`: the least time any block had to spare.
     // Whole blocks not needed go back to AOO's queue, and the occupancy
-    // control is told how much that is. While it works (and AOO still follows,
-    // doseWaitSec) nothing is judged.
+    // control is told how much that is. Not while it drains something else or
+    // AOO still follows that (followSec): the time to spare is still falling.
     void calmSecond(Slot& sl, double left) noexcept {
-        if (sl.occDir || sl.occWait || sl.occRef < 0) { sl.calmN = 0; return; }
+        const double tps = (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
+        const bool settled = sl.occRef >= 0 && !sl.occDir && double(sl.occWait) <= (cfg_.occupancy.doseWaitSec - followSec) * tps;
         if (!sl.extra) {
+            if (sl.shrunk && !settled) return;  // what was handed back is still there
             if (double(++sl.calmN) < sl.calm) return;
             sl.calmN = 0;
             sl.calm = std::max(cfg_.adaptive.calmSec, sl.calm / 2);
@@ -1892,7 +1930,7 @@ private:
             return;
         }
         sl.leastLeft = sl.calmN++ ? std::min(sl.leastLeft, left) : left;
-        if (double(sl.calmN) < sl.calm) return;
+        if (double(sl.calmN) < sl.calm || !settled) return;
         sl.calmN = 0;
         const double period = double(periodUs());
         const double spare = std::floor((sl.leastLeft - cfg_.adaptive.reserveMs * 1000) / period - 0.5);
@@ -2004,11 +2042,12 @@ private:
             sl.zeros = 0;
             sl.holesN = 0;
             sl.came = 0;
-            sl.cameTicks = sl.staleAt = 0;
-            sl.refBefore = sl.fillWas = -1;
+            sl.cameTicks = sl.bursts = sl.burstSize = sl.between = sl.arrivedAt = 0;
+            sl.fillWas = sl.lowest = -1;
+            sl.refBefore = 0;
             setExtra(sl, 0);
             sl.owed = sl.kept = sl.back = 0;
-            sl.again = sl.waiting = sl.shrunk = sl.secondSeen = false;
+            sl.again = sl.waiting = sl.silent = sl.shrunk = sl.secondSeen = false;
             sl.calm = cfg_.adaptive.calmSec;
             sl.needSet = sl.marginSeen = sl.marginSkip = false;
             sl.marginTicks = 0;
@@ -2170,12 +2209,15 @@ private:
         if (rxClock_.steps() != sl.needSteps) return;  // another time axis: known again at the next playing tick
         const double left = sl.needUs + double(seq - sl.needSeq) * period - double(lookUs_);
         m.blocks.fetch_add(1, std::memory_order_relaxed);
-        m.tooLate.fetch_add(left < 0, std::memory_order_relaxed);
+        // Against the configured buffer, without what adaptive has added: what
+        // the C1 report means stays the same, and a wait is a late block.
+        const double added = double(sl.extra) * period;
+        m.tooLate.fetch_add(left < added, std::memory_order_relaxed);
         if (adaptive_) {
             sl.secondLeft = sl.secondSeen ? std::min(sl.secondLeft, left) : left;
             sl.secondSeen = true;
         }
-        const double us = left - double(sl.marginExtra) * period;
+        const double us = left - added - double(sl.marginExtra) * period;
         sl.marginMin = sl.marginSeen ? std::min(sl.marginMin, us) : us;
         sl.marginSeen = true;
     }
@@ -2297,12 +2339,12 @@ private:
         const auto& R = cfg_.recovery;
         const unsigned need = resyncNeed_;
         const U arrived = sl.arrived;
-        // A backlog is delivered faster than real time. BL-030: a sender whose
-        // callbacks span many blocks delivers as many at once, but only after
-        // as much time has gone by since the last ones. (adaptive: dropLate)
-        const bool stale = !adaptive_ && arrived > R.staleArrivals && !(sl.staleAt && arrived <= sl.k + 1 - sl.staleAt);
+        if (arrived) burstRhythm(sl, arrived);
+        // A backlog, delivered faster than real time (adaptive, after an
+        // outage: dropLate). Not what a sender with large callbacks always does.
+        const bool stale = (!adaptive_ || !sl.down) && arrived > R.staleArrivals && !rhythmic(sl, arrived);
         sl.arrived = 0;
-        if (sl.down && arrived && arrived >= sl.burst) { sl.burst = arrived; sl.burstAt = sl.k; }
+        if (sl.down && arrived > sl.burst) sl.burst = arrived;
         if (sl.st == StreamState::playing && playable && arrived > sl.usual) sl.usual = arrived;
         auto& st = sl.stats;
         auto outageEnd = [&] {
@@ -2320,7 +2362,6 @@ private:
             }
             sl.down = false;
             sl.resetDone = false;
-            sl.staleAt = 0;
             sl.usual = 0;
             publish(sl, StreamState::playing);
         };
@@ -2333,7 +2374,6 @@ private:
                 sl.okRun = 0;  // the queue was just cleared: this block was the old queue's
             } else if (stale) {
                 resetSource(sl);
-                sl.staleAt = sl.k;
                 st.staleResets.fetch_add(1, std::memory_order_relaxed);
                 sl.okRun = 0;
             }
@@ -2343,7 +2383,6 @@ private:
                     resetSource(sl);
                     st.staleResets.fetch_add(1, std::memory_order_relaxed);
                     st.excessDrops.fetch_add(1, std::memory_order_relaxed);
-                    sl.staleAt = sl.burstAt;
                     sl.burst = 0;
                     sl.okRun = 0;
                 } else {
@@ -2360,7 +2399,7 @@ private:
                 sl.burst = 0;
                 sl.dropped = false;
                 sl.settledBefore = sl.occRef >= 0;
-                sl.refBefore = sl.occRef;
+                sl.refBefore = sl.settledBefore ? sl.occF : 0;
                 sl.down = true;
                 if (sl.wasOut && double(sl.k - sl.backAt) * double(cfg_.block) < cfg_.trimRepeatSec * (rate_ > 0 ? rate_ : 48000.0)) sl.keepSurplus = true;
                 sl.wasOut = true;
@@ -2381,7 +2420,6 @@ private:
             }
             if (stale) {  // 4.5.5f: a backlog that came in a tick still unplayable
                 resetSource(sl);
-                sl.staleAt = sl.k;
                 st.staleResets.fetch_add(1, std::memory_order_relaxed);
             }
             if (sl.st == StreamState::gap && sl.k + 1 - sl.downSince >= R.starveBlocks) {
@@ -2396,7 +2434,6 @@ private:
                 publish(sl, sl.k + 1 - sl.downSince >= R.starveBlocks ? StreamState::starved : StreamState::gap);
             } else if (stale) {  // a backlog delivered faster than real time: drop it
                 resetSource(sl);
-                sl.staleAt = sl.k;
                 st.staleResets.fetch_add(1, std::memory_order_relaxed);
                 sl.okRun = 0;
             } else if (++sl.okRun >= need || dropNow(sl, fill)) {
@@ -2404,7 +2441,6 @@ private:
                     resetSource(sl);
                     st.staleResets.fetch_add(1, std::memory_order_relaxed);
                     st.excessDrops.fetch_add(1, std::memory_order_relaxed);
-                    sl.staleAt = sl.burstAt;
                     sl.burst = 0;
                     sl.okRun = 0;
                 } else {
@@ -2444,10 +2480,24 @@ private:
         sl.dropped = true;
         return true;
     }
+    // BL-030: a sender whose device callback spans several blocks delivers as
+    // many at once, every time. One such burst looks like the end of a network
+    // stall; three, with hardly anything between, are its rhythm. More at once
+    // than that is a backlog for it, too.
+    void burstRhythm(Slot& sl, U arrived) noexcept {
+        const U since = sl.k - std::min(sl.k, std::exchange(sl.arrivedAt, sl.k));
+        if (arrived >= 3) {  // as in excessAfterBurst
+            sl.bursts = arrived <= since + 1 && arrived <= 2 * sl.burstSize ? sl.bursts + 1 : 1;
+            sl.burstSize = arrived;
+            sl.between = 0;
+        } else if (++sl.between > 3) {
+            sl.bursts = 0;
+        }
+    }
+    bool rhythmic(const Slot& sl, U arrived) const noexcept { return sl.bursts >= 3 && arrived <= sl.burstSize + 1; }
     bool excessAfterBurst(const Slot& sl, float fill) const noexcept {
         const auto& O = cfg_.occupancy;
-        const bool again = sl.staleAt && sl.burst > cfg_.recovery.staleArrivals && sl.burst <= sl.burstAt + 1 - sl.staleAt;  // BL-030: its rhythm
-        return !adaptive_ && O.mode && O.dropExcess && sl.down && sl.settledBefore && sl.burst >= 3 && !again && fill >= 0.f &&
+        return !adaptive_ && O.mode && O.dropExcess && sl.down && sl.settledBefore && sl.burst >= 3 && !rhythmic(sl, sl.burst) && fill >= 0.f &&
                double(fill) * double(aooCapacity_) > double(aooCapacity_) + 1.5 * double(cfg_.block);
     }
     // 4.5.5f occupancy control of one slot, once per RX tick (RX worker).
@@ -2470,11 +2520,13 @@ private:
         const double tps = (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
         // BL-013 C2: after a wait several ticks run at once; what they will
         // take is no excess.
-        const double occ = double(fill) * double(aooCapacity_) - (adaptive_ && rxK_ > sl.k ? double((rxK_ - sl.k) * cfg_.block) : 0.0);
+        const double occ = double(fill) * double(aooCapacity_) - (adaptive_ && rxK_ > sl.k + 1 ? double((rxK_ - sl.k - 1) * cfg_.block) : 0.0);
         sl.occF = sl.occN++ ? sl.occF + (occ - sl.occF) / std::max(1.0, O.filterSec * tps) : occ;
         if (sl.occRef < 0) {
             if (double(sl.occN) < O.settleSec * tps) return;
-            sl.occRef = std::min(sl.occF, double(aooCapacity_));  // never hold a backlog
+            // Never hold a backlog. BL-030: half of what always comes at once is none.
+            const double atOnce = rhythmic(sl, 0) ? double((sl.burstSize - 1) * cfg_.block) / 2 : 0;
+            sl.occRef = std::max(0.0, std::min(sl.occF, double(aooCapacity_) + atOnce));
             sl.stats.occRef.store(U(std::lround(sl.occRef)), std::memory_order_relaxed);
         }
         const double B = double(cfg_.block);

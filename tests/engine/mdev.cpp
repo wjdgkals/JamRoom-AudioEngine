@@ -5030,6 +5030,8 @@ int main(int argc, char** argv) {
         std::vector<std::pair<double, double>> rx{};
         double jitterMs{};
         bool noise{};       // identification noise instead of the chord
+        bool conceal{true};
+        bool wake{};        // the RX step runs only when it asked to, as the real worker does
         Event fine{};
         std::function<void(Sim&)> more{};
     };
@@ -5042,7 +5044,8 @@ int main(int argc, char** argv) {
         s.sizes.assign(c.n, {c.block});
         if (!c.sizes.empty()) s.sizes[0] = c.sizes;
         s.p[0].rec.supplyHoldMs = c.hold;
-        s.p[0].rec.conceal = true;
+        s.p[0].rec.conceal = c.conceal;
+        s.wakeTimes = c.wake;
         s.p[0].fault = std::make_unique<FaultPlan>();
         s.p[0].fault->lossByTime = true;
         s.p[0].fault->rules = c.rules;
@@ -5101,7 +5104,7 @@ int main(int argc, char** argv) {
         const U sum = r.played + r.silent + r.concealed, all = r.z().size() - r.from;
         if (sum != all) std::printf("INFO not accounted: %lld of %llu\n", (long long)(all - sum), (unsigned long long)all);
         // Lost blocks are counted a frame wider on either side (addHole).
-        return sum == all || (sum > all && sum - all <= 4 * r.lost);
+        return sum == all || (sum > all && sum - all <= 2 * r.lost + 2);
     };
     const auto uneven = [](U seed, double ms, double until = 21) {  // up to `ms` late, 0.1 to 1 s apart
         std::vector<Rule> v;
@@ -5126,6 +5129,19 @@ int main(int argc, char** argv) {
                 off += a.out; on += b.out; offN += a.outages.size(); onN += b.outages.size();
                 expect(b.ends == 0 && b.lasting == 0 && b.gaps == 0 && smooth(b), n + "the stream never stops, no step");
                 expect(allAccounted(b), n + "original, blended in, filled and silent frames add up");
+            }
+            for (const bool wake : {false, true}) {  // without concealment; the worker wakes only when it asked to
+                LateCase c;
+                c.block = block;
+                c.rules = uneven(5, ms);
+                c.seconds = 24;
+                c.conceal = wake;
+                c.wake = wake;
+                const auto a = lateRun(c, false), b = lateRun(c, true);
+                const std::string n = "adapt-late " + std::to_string(block) + (wake ? ", worker wakes when asked: " : ", no concealment: ");
+                lateLine(n + "off: ", a);
+                lateLine(n + "on: ", b);
+                expect(b.ends == 0 && b.lasting == 0 && b.gaps == 0 && b.out * 3 < a.out && allAccounted(b) && (wake || b.concealed == 0), n + "the stream never stops, less than a third of the time out");
             }
             std::printf("INFO adapt-late %u: out %.1f -> %.1f ms, %llu -> %llu times\n", block, double(off) / 48, double(on) / 48, (unsigned long long)offN, (unsigned long long)onN);
             expect(offN >= 5 && on * 4 < off && onN <= offN, "adapt-late " + std::to_string(block) + ": less than a quarter of the time without sound");
@@ -5152,6 +5168,9 @@ int main(int argc, char** argv) {
             std::printf("INFO %sdelay %.1f, %.1f, %.1f ms\n", n.c_str(), double(was.lag) / 48, double(held.lag) / 48, double(end.lag) / 48);
             expect(a.outages.size() == 1 && b.outages.size() == 1 && b.waits == 1 && b.gaps == 0 && b.out * 3 < a.out * 2 && b.out == b.most * block, n + "out only for the blocks that were too late");
             expect(clean(was) && clean(held) && std::labs(held.lag - was.lag - long(b.most * block)) <= 8, n + "later by just that, whole");
+            double first = 0;
+            for (std::size_t i = 1; i < b.extra.size() && !first; ++i) if (b.extra[i].second < b.extra[i - 1].second) first = b.extra[i].first;
+            expect(first >= 31, n + "kept for 20 s at least");
             expect(b.now == 0 && b.back == b.most && b.s->p[0].eng->peerStats(0).guardActs == 1 && clean(end) && std::labs(end.lag - was.lag) <= long(block) + 8, n + "back at the delay before, by one dose");
         };
     // Longer than the reserve can grow, or simply lost: out no longer than
@@ -5171,10 +5190,91 @@ int main(int argc, char** argv) {
             const auto lag = [](const Late& x, double from, double to) { return analyse(*x.s, 0, {1}, sec(from), sec(to)).src[0]; };
             const auto was = lag(b, 9, 10.9), is = lag(b, 11.8, 15.5), other = lag(a, 11.8, 15.5);
             std::printf("INFO %sdelay before %.1f, after %.1f (without: %.1f) ms\n", n.c_str(), double(was.lag) / 48, double(is.lag) / 48, double(other.lag) / 48);
-            expect(b.gaps == 1 && b.now == 0 && b.out <= a.out && clean(is) && is.lag <= was.lag + 8 && is.lag >= other.lag - long(block) - 8, n + "not out for longer, then no later than before");
+            expect(b.most * block < 960 + block && (mode == 1 || b.late > 0), n + "the reserve grows by 20 ms at most (whole blocks), what came late is dropped");
+            expect(b.gaps == 1 && b.now == 0 && b.out <= a.out && clean(is) && is.lag <= was.lag + 8 && is.lag >= other.lag - 8, n + "not out for longer, then the delay as without it, no longer than before");
         }
     };
-    tests["adapt-lost"] = [lateRun, lateLine, smooth] {  // a short pause of which nothing ever comes: not played as zeros once more
+    // Late once, then a long stall: what was learned before the stall is kept,
+    // for 20 s from the last change on.
+    tests["adapt-kept"] = [lateRun, lateLine] {
+        for (const auto& [block, ms] : {std::pair<unsigned, double>{256, 25}, {128, 20}, {64, 14}}) {
+            LateCase c;
+            c.block = block;
+            c.rules = {{0, 11.003, 11.003 + ms / 1000, 2, 0}, {0, 20.003, 20.15, 2, 0}, {0, 29.003, 29.013 + ms / 1000, 2, 0}};
+            c.seconds = 120;
+            const auto b = lateRun(c, true);
+            const std::string n = "adapt-kept " + std::to_string(block) + ": ";
+            lateLine(n, b);
+            U learned = 0, stalled = 0, grown = 0;
+            double grew = 0, back = 0;
+            for (const auto& [t, x] : b.extra) {
+                if (t < 19) learned = x;
+                if (t < 28) stalled = x;
+                if (t > 29 && x > grown && !back) { grown = x; grew = t; }
+                if (t > 29 && x < grown && !back) back = t;
+            }
+            std::printf("INFO %slearned %llu, after the stall %llu, grown again to %llu at %.2f s, handed back from %.2f s on\n", n.c_str(), (unsigned long long)learned, (unsigned long long)stalled, (unsigned long long)grown, grew, back);
+            expect(learned > 0 && stalled == learned && grown > learned && back >= grew + 19.9, n + "as learned, also after the stall, and 20 s from the last change on");
+        }
+    };
+    // The next participant in the slot starts without the last one's reserve.
+    tests["adapt-reuse"] = [lateRun, lateLine] {
+        LateCase c;
+        c.rules = {{0, 11.003, 11.025, 2, 0}, {0, 16.003, 16.025, 2, 0}};  // the second one: the next participant's
+        c.seconds = 18;
+        U before = 0, after = 99;
+        int slot = -1;
+        c.fine = [&](double t, Sim& m) {
+            auto& e = *m.p[0].eng;
+            if (t < 13 || slot >= 0) return;
+            if (!before) { before = e.peerStats(0).extraNow; e.removePeer(0); return; }
+            e.reap();
+            if ((slot = e.addPeer(*m.p[1].eng, 9)) >= 0) after = ~U(0);
+        };
+        const auto b = lateRun(c, true);
+        after = b.s->p[0].eng->peerStats(0).extraMax;
+        std::printf("INFO adapt-reuse: %llu blocks before, at most %llu after the same lateness, in slot %d, played %.1f ms\n", (unsigned long long)before, (unsigned long long)after, slot, double(b.s->p[0].eng->peerStats(0).framesPlayed) / 48);
+        expect(before > 0 && slot == 0 && after > 0 && b.s->p[0].eng->peerStats(0).waitBlocks == after && b.s->p[0].eng->peerStats(0).framesPlayed > sec(3), "adapt-reuse: a new participant starts without a reserve");
+    };
+    // The report of C1 is against the configured buffer, as without the option.
+    tests["adapt-margin"] = [lateRun] {
+        for (const unsigned block : {256u, 128u, 64u}) {
+            LateCase c;
+            c.block = block;
+            c.rules = {{0, 11.003, 11.028, 2, 0}};
+            c.seconds = 16;
+            const auto a = lateRun(c, false), b = lateRun(c, true);
+            const auto &x = a.s->p[0].eng->peerStats(0).margin, &y = b.s->p[0].eng->peerStats(0).margin;
+            const auto p = a.s->p[0].eng->advisedBlocks(0), q = b.s->p[0].eng->advisedBlocks(0);
+            std::printf("INFO adapt-margin %u: too late %llu, %llu; worst %.1f, %.1f ms; advised %d, %d blocks\n", block, (unsigned long long)x.tooLate, (unsigned long long)y.tooLate, double(x.worstUs) / 1000, double(y.worstUs) / 1000, int(p), int(q));
+            expect(x.tooLate > 0 && y.tooLate > 0 && std::abs(double(x.worstUs) - double(y.worstUs)) <= 1500 && std::abs(int(p) - int(q)) <= 1, "adapt-margin " + std::to_string(block) + ": the same report as without it");
+        }
+    };
+    // Again and again nothing for a while: the only sender's silence is paid from
+    // the 500 ms, waited for or lost, and the output locks (S7, APR-002, APR-006).
+    tests["adapt-budget"] = [lateRun, lateLine] {
+        for (const auto& [block, ms] : {std::pair<unsigned, double>{256, 24}, {128, 14}, {64, 14}}) {
+            LateCase c;
+            c.block = block;
+            for (double t = 11; t < 26; t += 0.06) c.rules.push_back({0, t, t + ms / 1000, 1, 0});
+            c.seconds = 26;
+            U at = 0, held = 0, filled = 0, played = 0;
+            c.fine = [&](double, Sim& m) {
+                const auto& e = *m.p[0].eng;
+                if (at || !e.session().outputEndCount(OutputEnd::noReadySources)) return;
+                at = m.p[0].dev->left.size(); held = e.session().supplyHeldFrames(); filled = e.peerStats(0).framesConcealed; played = e.peerStats(0).framesPlayed;
+            };
+            const auto a = lateRun(c, false);
+            const U off = std::exchange(at, 0);
+            const auto b = lateRun(c, true);
+            const std::string n = "adapt-budget " + std::to_string(block) + ": ";
+            lateLine(n + "off: ", a);
+            lateLine(n + "on: ", b);
+            std::printf("INFO %slocked at %.2f s without, %.2f s with; held %.1f ms, filled %.1f ms\n", n.c_str(), double(off) / 48000, double(at) / 48000, double(held) / 48, double(filled) / 48);
+            expect(off && at && at - sec(11) <= (off - sec(11)) * 3 / 2 && held <= sec(0.5) + (at - sec(8)) / 10 && filled <= held, n + "locks when the budget is spent");
+        }
+    };
+    tests["adapt-lost"] = [lateRun, lateLine, smooth, allAccounted] {  // a short pause of which nothing ever comes: not played as zeros once more
         for (const auto& [block, ms] : {std::pair<unsigned, double>{256, 25}, {128, 20}, {64, 15}}) {
             LateCase c;
             c.block = block;
@@ -5187,6 +5287,28 @@ int main(int argc, char** argv) {
             const auto missing = [](const Late& r) { return r.silent + r.concealed; };
             std::printf("INFO %swithout an original %.1f -> %.1f ms\n", n.c_str(), double(missing(a)) / 48, double(missing(b)) / 48);
             expect(b.gaps == 0 && b.now == 0 && smooth(b) && missing(b) < missing(a) && double(missing(b)) / 48 <= ms + 2 * block / 48.0, n + "no longer than the pause, no delay left");
+            expect(b.outages.size() == 1 && b.out + 2 * block >= missing(b) && allAccounted(b), n + "one interruption, all of it recorded");
+        }
+    };
+    // Late and partly lost, again and again: no block counts as an original that
+    // was none (found by review: up to a block for each wait that ended in loss).
+    tests["adapt-account"] = [lateRun, lateLine, uneven, allAccounted] {
+        for (const unsigned block : {256u, 128u, 64u}) {
+            U lost = 0;
+            for (U seed = 1; seed <= 3; ++seed) {
+                LateCase c;
+                c.block = block;
+                c.rules = uneven(seed, 30);
+                for (std::size_t i = 0; i < c.rules.size(); ++i) if (i % 3) c.rules[i].mode = 1, c.rules[i].loss = i % 3 == 1 ? 0 : 0.5;
+                c.seconds = 23;
+                const auto b = lateRun(c, true);
+                const std::string n = "adapt-account " + std::to_string(block) + ", " + std::to_string(seed) + ": ";
+                lateLine(n, b);
+                lost += b.s->p[0].eng->peerStats(0).waitLost;
+                std::printf("INFO %swaited for in vain %llu\n", n.c_str(), (unsigned long long)b.s->p[0].eng->peerStats(0).waitLost);
+                expect(allAccounted(b), n + "original, filled and silent frames add up");
+            }
+            expect(lost > 0, "adapt-account " + std::to_string(block) + ": there were waits that ended in loss");
         }
     };
     // Nothing late: nothing changes, also with loss, another clock, uneven
@@ -5344,7 +5466,7 @@ int main(int argc, char** argv) {
     // BL-030: a sender whose device callback spans many network blocks: they
     // come at once, every time. That is no backlog: it is heard, also after an
     // outage. Listener 0 has small callbacks and a lead that covers the bursts.
-    for (const auto& [block, size] : {std::pair<unsigned, unsigned>{128, 1024}, {64, 512}, {64, 1024}, {128, 512}})
+    for (const auto& [block, size] : {std::pair<unsigned, unsigned>{128, 1024}, {64, 512}, {64, 1024}, {128, 512}, {128, 384}, {256, 768}, {128, 768}, {64, 192}})
         for (const bool on : {false, true}) {
             if (size / block > 12 && !on) continue;  // more at once than AOO's queue holds
             tests["resync-bursts-" + std::to_string(size) + "-" + std::to_string(block) + (on ? "-adapt" : "")] = [lateRun, lateLine, block, size, on] {
@@ -5364,9 +5486,112 @@ int main(int argc, char** argv) {
                 const auto& p = b.s->p[0].eng->peerStats(0);
                 const auto x = analyse(*b.s, 0, {1}, sec(19), sec(23.5)).src[0], w = analyse(*b.s, 0, {1}, sec(9), sec(11.9)).src[0];
                 std::printf("INFO %sstale resets %llu, delay %.1f, %.1f ms\n", n.c_str(), (unsigned long long)p.staleResets, double(w.lag) / 48, double(x.lag) / 48);
-                expect(b.outages.size() >= 1 && b.outages.size() <= 3 && b.lasting == 0 && clean(w) && clean(x) && x.lag <= w.lag + long(size), n + "heard, and again after an outage");
+                expect(b.outages.size() >= 1 && b.outages.size() <= 3 && b.lasting == 0 && clean(w) && clean(x) && b.out < sec(0.3) && x.lag <= w.lag + 2 * long(block) + 8 && x.lag >= w.lag - 2 * long(block) - 8, n + "heard, and again after an outage, at the delay before");
             };
         }
+    // Data that always comes in bursts, which the stream plays through, and an
+    // outage: it comes back (found by review: never, with the option on).
+    tests["adapt-return"] = [lateRun, lateLine] {
+        for (const auto& [block, held, every] : {std::tuple<unsigned, double, double>{128, 8, 11.8}, {128, 8, 13}, {128, 9, 13.9}, {256, 15, 21}, {256, 18, 24}, {64, 6, 10}}) {
+            LateCase c;
+            c.block = block;
+            for (double t = 9; t < 11; t += every / 1000) c.rules.push_back({0, t, t + held / 1000, 2, 0});
+            c.rules.push_back({0, 11, 11.1, 1, 0});
+            for (double t = 11.1; t < 15; t += every / 1000) c.rules.push_back({0, t, t + held / 1000, 2, 0});
+            c.seconds = 15;
+            const auto a = lateRun(c, false), b = lateRun(c, true);
+            const std::string n = "adapt-return " + std::to_string(block) + ", " + std::to_string(held).substr(0, 4) + " of " + std::to_string(every).substr(0, 4) + " ms: ";
+            lateLine(n + "off: ", a);
+            lateLine(n + "on: ", b);
+            expect(b.lasting == 0 && b.ends == 0 && b.longest <= a.longest + 4 * block, n + "back as soon as without it");
+        }
+    };
+    // What is not such a rhythm: two ordinary stalls in a row, the second one
+    // before the stream is back. Their backlog must not stay as a delay (found
+    // by review: +48 ms for minutes).
+    tests["resync-twice"] = [lateRun, lateLine] {
+        for (const auto& [block, a, b, c0, d] : {std::tuple<unsigned, double, double, double, double>{256, 11.003, 11.04193, 11.05367, 11.10433},
+                                                 {128, 11.003, 11.02247, 11.02567, 11.04833}, {64, 11.003, 11.01273, 11.01433, 11.03100}})
+            for (const bool on : {false, true}) {
+                LateCase c;
+                c.block = block;
+                c.noise = true;
+                c.ppm = 0;
+                c.seconds = 17;
+                c.rules = {{0, a, b, 2, 0}, {0, c0, d, 2, 0}};
+                const auto x = lateRun(c, on);
+                const std::string n = "resync-twice " + std::to_string(block) + (on ? ", adaptive: " : ": ");
+                lateLine(n, x);
+                const auto w = analyse(*x.s, 0, {1}, sec(9), sec(10.9)).src[0], e = analyse(*x.s, 0, {1}, sec(12), sec(16.5)).src[0];
+                std::printf("INFO %sdelay %.1f, %.1f ms\n", n.c_str(), double(w.lag) / 48, double(e.lag) / 48);
+                expect(!x.outages.empty() && x.lasting == 0 && clean(w) && clean(e) && e.lag <= w.lag + long(x.now * block) + 8, n + "no backlog left as a delay");
+            }
+    };
+    // The rhythm for long: the occupancy control must not take it for an excess
+    // and drain it until the stream breaks (found by review, after 6 minutes).
+    tests["resync-bursts-long"] = [lateRun, lateLine] {
+        LateCase c;
+        c.noise = true;
+        c.ppm = 0;
+        c.seconds = 450;
+        c.more = [](Sim& s) { s.sizes[1] = {1024}; s.lead = 10; s.noRef = true; };
+        const auto b = lateRun(c, false);
+        lateLine("resync-bursts-long: ", b);
+        const auto& p = b.s->p[0].eng->peerStats(0);
+        std::printf("INFO resync-bursts-long: occupancy control %llu times\n", (unsigned long long)p.guardActs);
+        expect(b.gaps == 0 && b.outages.empty() && b.ends == 0 && b.played > sec(439), "resync-bursts-long: heard all the time");
+    };
+    // Uneven callbacks and an outage every 3.3 s: each is over as soon as without
+    // the option, the 20th like the first (found by review: AOO's queue was cut
+    // a little shorter each time, until it ran out by itself).
+    tests["adapt-often"] = [lateRun, lateLine] {
+        for (const auto& [block, jitter, ms] : {std::tuple<unsigned, double, double>{64, 5, 60}, {64, 3, 60}, {128, 3, 60}, {256, 2, 80}}) {
+            LateCase c;
+            c.block = block;
+            c.jitterMs = jitter;
+            for (int i = 0; i < 20; ++i) c.rules.push_back({0, 11 + 3.31 * i, 11 + 3.31 * i + ms / 1000, 2, 0});
+            c.seconds = 80;
+            const auto a = lateRun(c, false), b = lateRun(c, true);
+            const std::string n = "adapt-often " + std::to_string(block) + ", " + std::to_string(int(jitter)) + " ms: ";
+            lateLine(n + "off: ", a);
+            lateLine(n + "on: ", b);
+            expect(b.lasting == 0 && b.ends == 0 && b.out <= a.out && b.longest <= a.longest + 2 * block, n + "each as short as without it");
+        }
+    };
+    // The participant's very first data comes late in a burst: that is no reserve.
+    tests["adapt-first"] = [lateRun, lateLine] {
+        for (const unsigned block : {256u, 128u, 64u})
+            for (const double ms : {50.0, 100.0, 200.0}) {
+                LateCase c;
+                c.block = block;
+                c.noise = true;
+                c.ppm = 0;
+                c.rules = {{0, 0, 1 + ms / 1000, 2, 0}};
+                c.seconds = 12;
+                const auto a = lateRun(c, false), b = lateRun(c, true);
+                const std::string n = "adapt-first " + std::to_string(block) + ", " + std::to_string(int(ms)) + " ms: ";
+                const auto x = analyse(*a.s, 0, {1}, sec(9), sec(11.5)).src[0], y = analyse(*b.s, 0, {1}, sec(9), sec(11.5)).src[0];
+                std::printf("INFO %sdelay without %.1f, with %.1f ms\n", n.c_str(), double(x.lag) / 48, double(y.lag) / 48);
+                expect(clean(y) && y.lag <= x.lag + 8, n + "no later than without it");
+            }
+    };
+    // Clocks apart for good: the occupancy control is at work again and again.
+    // The reserve is handed back all the same.
+    tests["adapt-drift"] = [lateRun, lateLine] {
+        for (const double ppm : {50.0, -50.0}) {
+            LateCase c;
+            c.rules = {{0, 11.003, 11.025, 2, 0}};
+            c.seconds = 300;
+            c.more = [ppm](Sim& s) { s.p[1].hostPpm = ppm; };
+            const auto b = lateRun(c, true);
+            const std::string n = "adapt-drift " + std::to_string(int(ppm)) + " ppm: ";
+            lateLine(n, b);
+            U most = 0;
+            for (const auto& [t, x] : b.extra) if (t > 200) most = std::max(most, x);
+            std::printf("INFO %soccupancy control %llu times, at most %llu blocks after 200 s\n", n.c_str(), (unsigned long long)b.s->p[0].eng->peerStats(0).guardActs, (unsigned long long)most);
+            expect(b.back > 0 && (ppm < 0 || (b.now == 0 && most == 0)), n + "the reserve is handed back");
+        }
+    };
     // Without a hold a wait is still an output without a source: it locks (S7).
     tests["adapt-hold-off"] = [lateRun, lateLine] {
         LateCase c;

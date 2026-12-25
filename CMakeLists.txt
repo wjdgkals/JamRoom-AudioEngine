@@ -201,9 +201,12 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               fill-takeover fill-budget fill-account
               adapt-late-256 adapt-late-128 adapt-late-64 adapt-once-256-25 adapt-once-128-20 adapt-once-128-30  # BL-013 C2, BL-010 R2
               adapt-once-64-14 adapt-once-64-20 adapt-long adapt-lost adapt-same adapt-ramp adapt-again adapt-three
-              adapt-trouble adapt-stop adapt-mixed adapt-hold-off
-              resync-bursts-1024-128 resync-bursts-512-64 resync-bursts-512-128  # BL-030
+              adapt-trouble adapt-stop adapt-mixed adapt-hold-off adapt-often adapt-first adapt-drift
+              adapt-kept adapt-reuse adapt-account adapt-margin adapt-budget adapt-return
+              resync-bursts-1024-128 resync-bursts-512-64 resync-bursts-512-128 resync-bursts-384-128  # BL-030
+              resync-bursts-768-256 resync-bursts-768-128 resync-bursts-192-64 resync-bursts-long resync-twice
               resync-bursts-1024-128-adapt resync-bursts-512-64-adapt resync-bursts-1024-64-adapt resync-bursts-512-128-adapt
+              resync-bursts-384-128-adapt resync-bursts-768-256-adapt resync-bursts-768-128-adapt resync-bursts-192-64-adapt
               backlog multi lastone variable-gap allout silence silence-all reuse-gap stop-resync restart-gap
               lastone-plain pair-gap pair-stall pair-hold slack-hold slack-stall slack-limit slack-other guard-dose  # BL-001
               guard-step defaults  # APR-003
