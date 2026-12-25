@@ -10,7 +10,7 @@
 |---|---|---|---|
 | 슬롯 상태기계(`P2Engine::advance`) | RX 작업자 | 참가자 스트림의 끊김, 밀린 데이터 폐기, 재동기 완료 | 출력 잠금 |
 | `P2Engine::fill`의 `supplyOut` | 장치 콜백 | "재생하던 참가자가 잠깐 비었다" | 얼마나 기다릴지 |
-| Audio Core의 유지 판정(`BlockStatus::held`) | 장치 콜백 | 예산 안이면 0을 내며 유지, 아니면 잠금 | 스트림의 상태 |
+| Audio Core의 유지 판정(`BlockStatus::held`) | 장치 콜백 | 예산 안이면 유지, 아니면 잠금. 유지 중에는 0을 내고, `conceal`도 켰으면 처음 최대 10 ms만 보완 소리(APR-006) | 스트림의 상태 |
 
 | 사건 | 슬롯 상태 | 출력(유지 끔) | 출력(유지 켬) | 끊김 기록 |
 |---|---|---|---|---|
@@ -37,7 +37,8 @@
 | `who`, `slot` | 참가자(이름이 아닌 엔진 내부 번호) |
 | `why` | 끊기기 시작할 때 없던 것: `data_short`(데이터 부족), `missing_block`(잃은 블록 대기), `false_underrun`(엔진 결함), `not_written`(내 RX 작업자 지연) |
 | `from`, `frames` | 장치 출력 위치와 길이 |
-| `silent` | 그 가운데 아무 참가자도 재생하지 않은 시간 |
+| `filled` | 그 가운데 보완 소리로 채운 시간(`conceal`) |
+| `silent` | 그 가운데 아무 참가자도 재생하지 않고 보완 소리도 없던 시간 |
 | `result`, `end` | `resumed`/`locked`/`left`/`closed`, 잠긴 이유 |
 
 - `recovered()`는 **짧은 끊김**(사용자 조작 없이 돌아옴), `lasting()`은 **지속 무음**(명시적 Recover 전까지 무음)이다. 도구는 `outages` 줄에 둘을 따로 적고 합하지 않는다(`ACCEPTANCE.md` 3.2절). 판정에는 쓰지 않는다.

@@ -69,11 +69,11 @@
 | 클록 보정과 버퍼 변경 동시 | C | 없음(구현과 함께) |
 | 점유 보정 과다 배출 | A, C | `guard-dose` |
 | 장치를 연 직후(1 s) Recover | A | `early-recover`, 두 장치 동시 시작은 `refill-start` |
-| 짧은 통신 장애 | A, D | `pair-gap`, `pair-stall`, `hold-return`, `recover-256/128/64`, `engine_recovery_*` |
-| 장시간 통신 장애 | A, D | `hold-timeout`, `engine_recovery_*`(3 s) |
-| 복구 중 추가 장애 | A, D | `hold-repeat`, `recover-irregular-*`, `conceal-resync-*` |
-| 복구 중 사용자 Stop | A, D | `hold-stop`, `engine_recovery_*`(재동기 중 정지) |
-| 참가자 입장·퇴장 | 전체 | `engine_multi_*`, `hold-leave` |
+| 짧은 통신 장애 | A, D | `pair-gap`, `pair-stall`, `hold-return`, `fill-return-*`, `fill-variable`, `fill-rate`, `recover-256/128/64`, `engine_recovery_*` |
+| 장시간 통신 장애 | A, D | `hold-timeout`, `fill-long`, `fill-budget`, `engine_recovery_*`(3 s) |
+| 복구 중 추가 장애 | A, D | `hold-repeat`, `fill-repeat`, `fill-flap`, `fill-fault`, `recover-irregular-*`, `conceal-resync-*` |
+| 복구 중 사용자 Stop | A, D | `hold-stop`, `fill-stop`, `fill-revoke`, `engine_recovery_*`(재동기 중 정지) |
+| 참가자 입장·퇴장, 스트림 교체 | 전체 | `engine_multi_*`, `hold-leave`, `fill-leave`, `fill-restart`, `fill-takeover` |
 | 다른 참가자 장애가 정상 참가자에 미치는 영향 | A, D | `engine_recovery_*`, `slack-other`, `slot-wait`, `slot-limit` |
 | 가변 DAW 콜백 | F | `bridge_*`(가변 블록), `engine_clock_clock-variable*` |
 | 모노·스테레오 혼합 | E | 없음(구현과 함께) |
