@@ -467,7 +467,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     if (const auto& q = queue.longest(); q.valid())
         log.line("PAIR summary queue over_s=%.0f first_ms=%.2f last_ms=%.2f lowest_ms=%.2f highest_ms=%.2f trend_ms_per_min=%.3f mean_correction_ppm=%.1f (longest time without a break, from its second minute on)\n",
                  q.span(), q.first, q.last, q.low, q.high, q.perMinute(), q.corr / q.n);
-    else log.line("PAIR summary queue unknown (needs more than a minute without a break)\n");
+    else log.line("PAIR summary queue unknown (never two minutes without a break)\n");
     log.line("PAIR summary sound lost_blocks=%llu zeroed_ms=%.1f late_blocks=%llu asked_again=%llu resent=%llu stream_breaks=%llu (in counted_s)\n", ull(total.lost),
              double(total.zeroed) * toMs, ull(total.late), ull(total.asked), ull(total.resent), ull(total.breaks));
     log.line("PAIR summary interruptions resumed=%llu locked=%llu other=%llu longest_ms=%.1f total_ms=%.1f why data_short=%llu false_underrun=%llu missing_block=%llu not_written=%llu on_purpose=%llu "
