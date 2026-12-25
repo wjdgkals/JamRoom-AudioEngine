@@ -30,6 +30,7 @@
 
 #include <aoo/aoo.h>
 #include <aoo/aoo_pcm.h>
+#include "JamroomAoo.hpp"
 #include "device/DeviceSession.hpp"
 #include "device/InputPath.hpp"
 
@@ -208,6 +209,7 @@ public:
         // playable: resync or AOO not playing). concealed: gap frames that
         // carry the hold-and-fade (not stream PCM). ramps: fade-ins started.
         std::size_t played{}, held{}, concealed{}, ramps{};
+        std::size_t zeroed{};  // APR-005: of `played`, frames of lost blocks: zeros, not the sender's sound
         // BL-010 (report only, with a tail): where a stream that has played
         // stopped (first time in this read) and why, and where it last came back.
         static constexpr U none = ~U(0);
@@ -241,7 +243,7 @@ public:
     // Writer: PCM for output frames [b*B, (b+1)*B).
     // `ahead`: frames between the device's read position and this block's
     // start (queue occupancy at write time; 0 if late).
-    Write write(U b, const float* pcm, bool playing, U inc = 0, U* ahead = nullptr, Shortage why = Shortage::data) noexcept {
+    Write write(U b, const float* pcm, bool playing, U inc = 0, U* ahead = nullptr, Shortage why = Shortage::data, bool zeroed = false) noexcept {
         const U pos = b * block_;
         const U consumed = consumed_.load(std::memory_order_acquire);
         if (ahead) *ahead = pos > consumed ? pos - consumed : 0;
@@ -254,6 +256,7 @@ public:
         std::memcpy(s.pcm.data(), pcm, block_ * sizeof(float));
         s.playing = playing;
         s.why = why;
+        s.zeroed = zeroed;
         s.word.store(word(b, inc, ready), std::memory_order_release);
         return Write::ok;
     }
@@ -279,6 +282,7 @@ public:
             if (s.word.compare_exchange_strong(w, word(b, inc, reading), std::memory_order_acq_rel)) {
                 play = s.playing;
                 why = s.why;
+                r.zeroed += play && s.zeroed ? take : 0;
                 if (play) std::memcpy(out + done, s.pcm.data() + off, take * sizeof(float));
                 else std::fill(out + done, out + done + take, 0.f);
                 s.word.store(word(b, inc, ready), std::memory_order_release);
@@ -332,6 +336,7 @@ private:
         std::array<float, maxFrames> pcm{};
         bool playing{};  // written before the release store of `ready`
         Shortage why{};  // !playing: what the stream lacked
+        bool zeroed{};   // a lost block
     };
     std::array<Slot, slots> slot_{};
     std::size_t block_{256};
@@ -507,14 +512,15 @@ struct P2Config {
     // While a missing block is still resendable AOO waits for it, the buffer
     // runs dry, and its underrun recovery then drops the blocks queued behind
     // it; with 0 the missing block becomes one zero block (counted as lost).
-    // -2 (BL-029, research, docs/RESEND_BL029.md): AOO's default (5) for every
+    // -2 (default, APR-005, docs/RESEND_BL029.md; before: -1): AOO's default (5) for every
     // buffer, but a missing block with later ones queued behind it is waited
     // for only until the RX tick that needs it (not into the lead as leadSlack
     // does). Then it becomes one zero block (counted as lost) and the blocks
     // behind it play on time; a resent or reordered block that comes before
     // that is played. The delay is that of 0 and no round-trip time has to be
     // known. A run of losses longer than the buffer still interrupts, as with 0.
-    int aooResendLimit{-1};
+    // A block is asked for again only while an answer can still come in time.
+    int aooResendLimit{-2};
     // BL-001 (default on, APR-003): let the lead absorb late data too.
     // RX tick k produces the block the device needs `lead` blocks later, but
     // the tick runs early in that time, so a sender or network stall longer
@@ -638,13 +644,14 @@ struct P2Config {
         // in a burst is dropped while still silent (late burst; it resyncs).
         bool dropExcess{true};
     } occupancy{};
-    // The behaviour before APR-003 and APR-004 (D-032, D-037): all four off. Kept
+    // The behaviour before APR-003, APR-004 and APR-005 (D-032, D-037, D-046). Kept
     // for comparison and as the way back until Phase H decides.
     void previousDefaults() noexcept {
         leadSlack = false;
         occupancy.mode = 1;
         txLateBlocks = 0;
         steadyRefill = false;
+        aooResendLimit = -1;
     }
 };
 
@@ -653,7 +660,7 @@ inline std::string optionsText(const P2Config& c) {
     return "slack=" + std::to_string(int(c.leadSlack)) + " occ=" + std::to_string(c.occupancy.mode) + " txlate=" +
            std::to_string(std::min(c.txLateBlocks, c.lead)) + " hold_ms=" + std::to_string(c.recovery.supplyHoldMs) +
            " trim=" + std::to_string(int(c.trimStart)) + " refill=" + std::to_string(int(c.steadyRefill)) +
-           " slack_peer=" + std::to_string(int(c.slackPerPeer));
+           " slack_peer=" + std::to_string(int(c.slackPerPeer)) + " resend=" + std::to_string(c.aooResendLimit);
 }
 
 // Lock-free counters: one writer each, read by the owner.
@@ -733,9 +740,12 @@ struct PeerStats {
     MarginStats margin;  // BL-013 C1, RX worker
     // device thread
     std::atomic<U> callbacks{}, notReady{}, framesPresent{}, framesMissing{};
-    // 4.5.5e device thread: present = played + held; concealed frames are
+    // 4.5.5e device thread: present = played + zeroed + held; concealed frames are
     // gap frames (never counted as played); ramps = fade-ins started
     std::atomic<U> framesPlayed{}, framesHeld{}, framesConcealed{}, ramps{};
+    // APR-005: frames of lost blocks, heard as zeros while the stream goes on.
+    // No interruption, and not the sender's sound either: not in framesPlayed.
+    std::atomic<U> framesZeroed{};
     // RX worker
     std::atomic<U> ticks{}, playing{}, late{}, busy{}, overflow{}, aheadSum{}, aheadMin{~U(0)}, aheadMax{}, aheadN{};
     // 4.5.5e RX worker. arrivals: datagrams handed to the slot's sink.
@@ -759,6 +769,10 @@ struct PeerStats {
     std::atomic<U> startTrims{};  // BL-012 B3: blocks removed while the output was locked
     std::atomic<U> refills{};     // BL-027: ticks saved from a false underrun by taking the next block
     std::atomic<U> givenUp{};     // BL-029: blocks (of aooLost) still waited for when they had to play
+    // APR-005: blocks asked for again (each request); blocks that came behind
+    // later ones, resent or out of order, in time or not (aooResent and
+    // aooReordered: those of them still of use).
+    std::atomic<U> resendAsked{}, resendCame{};
     std::atomic<U> falseGaps{};   // interruptions (of `gaps`) with a playable block still queued (Shortage::falseUnderrun)
     void reset() {
         for (auto* a : {&callbacks, &notReady, &framesPresent, &framesMissing, &framesPlayed, &framesHeld, &framesConcealed, &ramps,
@@ -777,6 +791,9 @@ struct PeerStats {
         refills.store(0);
         falseGaps.store(0);
         givenUp.store(0);
+        framesZeroed.store(0);
+        resendAsked.store(0);
+        resendCame.store(0);
         margin.reset();
         aheadMin.store(~U(0));
     }
@@ -799,6 +816,9 @@ struct RxFault {
     void* data{};
     // Per datagram from slot `slot`'s peer: 0 deliver, 1 drop, 2 hold.
     int (*verdict)(void* data, unsigned slot, U nowUs){};
+    // Optional, before verdict: whether the datagram is a block behind later ones
+    // (an answer to a request, or out of order).
+    void (*behind)(void* data, bool yes){};
     // Each RX step, per held datagram (in arrival order): deliver it now?
     bool (*release)(void* data, unsigned slot, U nowUs){};
 };
@@ -1250,6 +1270,10 @@ public:
                 auto& sl = (*slots_)[i];
                 if (sl.rxOn && Port::same(sl.rxEp.to, from)) {
                     if (fault_.verdict) {
+                        if (fault_.behind) {
+                            const int32_t seq = dataSequence(x, l);
+                            fault_.behind(fault_.data, seq >= 0 && seq <= sl.newest);
+                        }
                         const int v = fault_.verdict(fault_.data, i, clock_.now(clock_.data));
                         if (v == 1) { sl.stats.faultDropped.fetch_add(1, std::memory_order_relaxed); return; }
                         if (v == 2) { hold(i, sl, x, l); return; }
@@ -1260,6 +1284,10 @@ public:
             }
             stats_.rxUnknown.fetch_add(1, std::memory_order_relaxed);  // not an approved peer: dropped
         });
+        // APR-005: a request goes out now, not after the next tick: that can be
+        // the block of time its answer needs.
+        for (unsigned i = 0; toDeadline_ && i < cfg_.peers; ++i)
+            if (auto& sl = (*slots_)[i]; std::exchange(sl.askNow, false) && sl.sink) aoo_sink_send(sl.sink);
         if (!observe(rxClock_)) {
             stats_.rxNoClock.fetch_add(1, std::memory_order_relaxed);
             return 1;
@@ -1322,6 +1350,7 @@ public:
     U periodUs() const noexcept { return U(double(cfg_.block) * 1e6 / (rate_ > 0 ? rate_ : 48000.0)); }
 
 private:
+    static constexpr unsigned askBurst = 8;  // APR-005
     struct Slot {
         // Control word: epoch << 2 | PeerState. Owner writes, release.
         std::atomic<U> ctl{0};
@@ -1364,6 +1393,16 @@ private:
         // needSteps: the axis that was computed on. The worst margin and the
         // ticks of the current second; marginSkip: that second is not counted.
         bool needSet{}, marginSeen{}, marginSkip{};
+        // APR-005: the latest requests with the time (us) left until the block
+        // was to play, the time that must be left for one to be of use (as
+        // learned), requests that may be made, when to try a hopeless one again.
+        // done: the block has come.
+        struct Ask { int32_t seq{-1}; U n{}; bool known{}; double left{}; bool done{}; };
+        std::array<Ask, 32> asks{};
+        U askN{};
+        double askNeed{-1e9}, askCredit{askBurst}, probeAt{};
+        bool askNow{};  // a request waits to be sent
+        U zeros{};      // lost blocks taken from AOO, not yet handed on
         int32_t needSeq{};
         double needUs{}, marginMin{};
         U needSteps{}, marginTicks{};
@@ -1372,6 +1411,7 @@ private:
         // of delay outages left on top (until the occupancy guard has drained
         // them): not counted as margin.
         std::int64_t shift{}, shiftBefore{}, marginExtra{};
+        std::int64_t plays{}, playsBefore{};  // APR-005: the same for playAt()
         bool marginOut{};  // an outage since the last playing tick
         bool guarding{};   // the occupancy guard was at work (or resting after it) at the last tick
         // 4.5.5f occupancy control: tag axis of this participant's sink, queue
@@ -1491,7 +1531,9 @@ private:
         sl.trimDue = false;
         if (trim) jamroom_aoo_discard(true);
         if (toDeadline_) jamroom_aoo_deadline(true);
+        (void)jamroom_aoo_zeroed();  // another slot's
         const bool playable = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
+        sl.zeros += U(jamroom_aoo_zeroed());  // two can be taken in one tick: the second is heard in the next
         if (toDeadline_) sl.stats.givenUp.fetch_add(U(jamroom_aoo_deadline(false)), std::memory_order_relaxed);
         const auto why = playable ? Shortage::data : Shortage(jamroom_aoo_shortage());
         sl.stats.refills.fetch_add(jamroom_aoo_ratio_refill(false), std::memory_order_relaxed);
@@ -1523,11 +1565,13 @@ private:
         occupancy(sl, playing && playable, fill);
         if (cfg_.trimStart) watchSurplus(sl, playing && playable, fill);
         if (!playing) std::fill(pcm, pcm + cfg_.block, 0.f);
+        const bool zeroed = playing && sl.zeros;
+        sl.zeros = playing ? sl.zeros - zeroed : 0;
         sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
         sl.stats.playing.fetch_add(playing, std::memory_order_relaxed);
         if (trace_ && i == 0) trace_->log[trace::produced].add(trace::nowNs(), sl.k, trace_->produced.add(pcm, cfg_.block));
         U ahead = 0;
-        const auto w = sl.queue.write(sl.k + cfg_.lead, pcm, playing, sl.rxSeen, &ahead, why);
+        const auto w = sl.queue.write(sl.k + cfg_.lead, pcm, playing, sl.rxSeen, &ahead, why, zeroed);
         if (w == FrameQueue::Write::ok) {
             sl.stats.aheadSum.fetch_add(ahead, std::memory_order_relaxed);
             sl.stats.aheadN.fetch_add(1, std::memory_order_relaxed);
@@ -1607,6 +1651,12 @@ private:
             sl.okRun = 0;
             sl.srcId = -1;
             sl.newest = -1;
+            sl.asks.fill({});
+            sl.askNeed = -1e9;
+            sl.askCredit = askBurst;
+            sl.probeAt = 0;
+            sl.askNow = false;
+            sl.zeros = 0;
             sl.needSet = sl.marginSeen = sl.marginSkip = false;
             sl.marginTicks = 0;
             sl.marginExtra = 0;
@@ -1655,6 +1705,7 @@ private:
     }
     void deliver(Slot& sl, const char* x, int l) {
         const int32_t seq = dataSequence(x, l);
+        bool behind = false;
         if (seq >= 0) {
             // 4.5.5f fast resync: the first data after an outage, while the
             // device axis is the one the outage began on.
@@ -1664,14 +1715,83 @@ private:
                 resetSource(sl);
                 sl.stats.arrivalResets.fetch_add(1, std::memory_order_relaxed);
             }
+            sl.stats.resendCame.fetch_add(seq <= sl.newest, std::memory_order_relaxed);
+            behind = seq <= sl.newest;
+            if (!behind) sl.askCredit = std::min(double(askBurst), sl.askCredit + 1.0 / 16);
             measure(sl, seq);
             if (seq > sl.newest) sl.newest = seq;
         }
-        if (!aoo_sink_handle_message(sl.sink, x, l, &sl.rxEp, Port::reply))
-            sl.stats.aooRejected.fetch_add(1, std::memory_order_relaxed);
+        struct Ctx { P2Engine* e; Slot* sl; } ctx{this, &sl};
+        const JamroomResend hooks{&ctx, [](void* d, int32_t q) noexcept { auto& c = *static_cast<Ctx*>(d); return c.e->mayAsk(*c.sl, q); },
+                                  [](void* d, int32_t q) noexcept { auto& c = *static_cast<Ctx*>(d); c.e->asked(*c.sl, q); }};
+        jamroom_aoo_resend(&hooks);
+        const bool taken = aoo_sink_handle_message(sl.sink, x, l, &sl.rxEp, Port::reply);
+        if (!taken) sl.stats.aooRejected.fetch_add(1, std::memory_order_relaxed);
+        jamroom_aoo_resend(nullptr);
+        if (behind) answered(sl, seq, taken);
         ++sl.arrived;
         if (streamLog_) sl.lastArrivalUs = clock_.now(clock_.data);
         sl.stats.arrivals.fetch_add(1, std::memory_order_relaxed);
+    }
+    // ---- APR-005 (docs/RESEND_BL029.md 6): when to ask for a missing block
+    // again (RX worker, aooResendLimit -2 only). How long it is waited for does
+    // not depend on this: a wrong guess costs one repair, never an interruption.
+    // The time (us) the tick runs that plays block `seq`, from the margin
+    // measurement; < 0: unknown. A queue of whole blocks lasts for as many
+    // ticks here; the margin takes one less (a sample can be short).
+    double playAt(const Slot& sl, int32_t seq) const noexcept {
+        const auto shift = std::max(sl.plays, sl.playsBefore);
+        return sl.needSet && std::int64_t(seq) + shift > 0 ? tickDue(U(std::int64_t(seq) + shift)) : -1;
+    }
+    // The time left until a block plays decides, against what the answers
+    // taught: one that came too late although `left` was left, that this is not
+    // enough; one that was played, that it is. Once a second a hopeless one is
+    // asked for all the same, to see whether the line has become faster.
+    bool mayAsk(Slot& sl, int32_t seq) noexcept {
+        if (!toDeadline_) return true;
+        const double at = playAt(sl, seq), now = double(lookUs_);
+        if (at >= 0 && at - now < sl.askNeed && now < sl.probeAt) return false;
+        return sl.askCredit >= 1;
+    }
+    void asked(Slot& sl, int32_t seq) noexcept {
+        sl.stats.resendAsked.fetch_add(1, std::memory_order_relaxed);
+        const double at = playAt(sl, seq), left = at - double(lookUs_);
+        sl.asks[sl.askN++ % sl.asks.size()] = {seq, sl.askN, at >= 0, left};
+        sl.askCredit -= 1;
+        sl.askNow = true;
+        // Only a hopeless one counts as the probe: requests with more time left
+        // say nothing about whether less would do by now.
+        if (at >= 0 && left < sl.askNeed) sl.probeAt = double(lookUs_) + 1e6;
+    }
+    // Every new block earns 1/16 request, an answer that is played gives its
+    // request back, one for a block that had come after all takes it again: what
+    // helps is not limited, what does not (a line without room, a sender that
+    // does not answer, blocks merely out of order) stays under 1/16 of the stream.
+    void answered(Slot& sl, int32_t seq, bool taken) noexcept {
+        Slot::Ask *first = nullptr, *last = nullptr;  // the requests for this block, by age
+        for (auto& a : sl.asks) {
+            if (a.seq != seq) continue;
+            if (a.done) { sl.askCredit = std::max(-double(askBurst), sl.askCredit - 1); return; }  // it was there already
+            if (!first || a.n < first->n) first = &a;
+            if (!last || a.n > last->n) last = &a;
+        }
+        if (!first) return;
+        // Which request this answers is not known. Played: with the time the first
+        // one had it works. Too late: the time the last one had is not enough.
+        const Slot::Ask by = taken ? *first : *last;
+        for (auto& a : sl.asks) if (a.seq == seq) a.seq = -1;
+        if (taken) {
+            *last = by;
+            last->done = true;
+            sl.askCredit = std::min(double(askBurst), sl.askCredit + 1);
+            if (by.known && by.left < sl.askNeed) {
+                sl.askNeed = by.left;
+                sl.probeAt = 0;  // still less may do: try that at once
+            }
+        } else if (by.known && by.left + 100 > sl.askNeed) {
+            sl.askNeed = by.left + 100;
+            sl.probeAt = double(lookUs_) + 1e6;
+        }
     }
     // ---- BL-013 C1: the margin of the data (RX worker, no effect on the audio)
     void measure(Slot& sl, int32_t seq) noexcept {
@@ -1716,10 +1836,14 @@ private:
             if (std::exchange(sl.marginOut, false)) {
                 sl.marginExtra = std::max<std::int64_t>(0, sl.marginExtra + shift - std::max(sl.shift, sl.shiftBefore));
                 sl.shift = sl.shiftBefore = shift;
+                sl.plays = sl.playsBefore = INT64_MIN;
             } else {
                 sl.shift = sl.needSet ? std::max(sl.shift, shift) : shift;
                 if (!sl.needSet) sl.shiftBefore = shift;
             }
+            const auto playShift = std::int64_t(sl.k + 1 + U(queued + 2) / cfg_.block) - std::int64_t(sl.needSeq);  // APR-005
+            if (!sl.needSet) sl.plays = sl.playsBefore = playShift;
+            sl.plays = std::max(sl.plays, playShift);
             sl.needSteps = rxClock_.steps();
             sl.needSet = true;
         }
@@ -1730,6 +1854,7 @@ private:
         if (sl.shift == INT64_MIN) return;  // nothing played in this second: the last one that did stays
         sl.shiftBefore = sl.shift;
         sl.shift = INT64_MIN;
+        sl.playsBefore = std::exchange(sl.plays, INT64_MIN);
     }
     void hold(unsigned i, Slot& sl, const char* x, int l) noexcept {
         for (auto& h : held_) {
@@ -2261,7 +2386,8 @@ private:
             sl.stats.notReady.fetch_add(!packet.ready[i], std::memory_order_relaxed);
             sl.stats.framesPresent.fetch_add(r.present, std::memory_order_relaxed);
             sl.stats.framesMissing.fetch_add(r.missing, std::memory_order_relaxed);
-            sl.stats.framesPlayed.fetch_add(r.played, std::memory_order_relaxed);
+            sl.stats.framesPlayed.fetch_add(r.played - r.zeroed, std::memory_order_relaxed);
+            sl.stats.framesZeroed.fetch_add(r.zeroed, std::memory_order_relaxed);
             sl.stats.framesHeld.fetch_add(r.held, std::memory_order_relaxed);
             sl.stats.framesConcealed.fetch_add(r.concealed, std::memory_order_relaxed);
             sl.stats.ramps.fetch_add(r.ramps, std::memory_order_relaxed);

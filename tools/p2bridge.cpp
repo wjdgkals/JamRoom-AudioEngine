@@ -210,7 +210,7 @@ struct Side {
     std::unique_ptr<StreamLog> streamLog;  // BL-001
     silence::Ends ends;
     silence::Outages outages;  // BL-010
-    U silencedAtOpen{}, silencedAtStop{}, notReadyAtOpen{}, notReadyAtStop{}, missingAtOpen{}, missingAtStop{};
+    U silencedAtOpen{}, silencedAtStop{}, notReadyAtOpen{}, notReadyAtStop{}, missingAtOpen{}, missingAtStop{}, zeroedAtOpen{}, zeroedAtStop{};
 };
 
 // 4.5.5j.1 CP2: the Recover sequence as timed events. abs_us is the
@@ -476,7 +476,7 @@ int main(int argc, char** argv) {
         else if (k == "refill") cfg.steadyRefill = v == "1";  // BL-027 (default 1, APR-004): no false underrun while playing
         else if (k == "trim") cfg.trimStart = v == "1";  // BL-012 B3 research: drop a start surplus block while the output is locked
         else if (k == "legacy") {}  // 1: the defaults before APR-003 and APR-004 (applied above)
-        else if (k == "resend") cfg.aooResendLimit = std::atoi(v.c_str());  // BL-029 research: -2 = wait for a lost block until it must play (default -1)
+        else if (k == "resend") cfg.aooResendLimit = std::atoi(v.c_str());  // -2 (default, APR-005): wait for a lost block until it must play; -1: the rule before
         else if (k == "slack_peer") cfg.slackPerPeer = v == "1";  // BL-012 B2 research: only the late participant waits
         else if (k == "slack") cfg.leadSlack = v == "1";  // BL-001 research: wait for late data inside the lead
         else if (k == "txlate") cfg.txLateBlocks = unsigned(std::atoi(v.c_str()));  // BL-019 research: periods past the deadline that keep their PCM
@@ -579,6 +579,7 @@ int main(int argc, char** argv) {
                 if (r.command.id == 1 && r.outcome == Outcome::applied && !s->applied) {
                     s->applied = s->eng->enableSend();
                     s->silencedAtOpen = s->eng->session().silenced();
+                    s->zeroedAtOpen = s->eng->peerStats(0).framesZeroed;
                     s->notReadyAtOpen = s->eng->stats().notReady;
                     s->missingAtOpen = s->eng->stats().framesMissing;
                 }
@@ -589,6 +590,7 @@ int main(int argc, char** argv) {
                 s->ends = silence::ends(*s->eng);
                 s->outages = silence::outages(*s->eng);
                 s->silencedAtStop = s->eng->session().silenced();
+                s->zeroedAtStop = s->eng->peerStats(0).framesZeroed;
                 s->notReadyAtStop = s->eng->stats().notReady;
                 s->missingAtStop = s->eng->stats().framesMissing;
                 s->stopAck = s->eng->emergencyStop();
@@ -704,6 +706,8 @@ int main(int argc, char** argv) {
     silence::print("b", B.outages);
     silence::margins("a", *A.eng);
     silence::margins("b", *B.eng);
+    silence::losses("a", *A.eng);
+    silence::losses("b", *B.eng);
     if (bridge) {
         // The same two directions at the body's device (HostBackend callbacks):
         // the engine's own result; the difference to the lines above is the bridge.
@@ -756,9 +760,11 @@ int main(int argc, char** argv) {
     // Underruns fail the run (ACCEPTANCE.md 4): the identification blocks do not
     // cover every frame, so a silent block can leave identified at 100 %.
     const bool bridgeOk = !bridge || (!hostFaulted && underruns == 0 && overflows == 0 && dawSide.overCeiling.load() == 0 && dawSide.tr.lost() == 0);
-    std::printf("verdict e2e=%s self=%s bridge=%s (underruns counted: %llu)\n", e2eOk ? "PASS" : "FAIL", selfOk ? "PASS" : "FAIL",
-                bridgeOk ? "PASS" : "FAIL", (unsigned long long)underruns);
-    ok &= e2eOk && selfOk && bridgeOk;
+    // APR-005: nor is a lost block played as zeros the sender's sound.
+    const U zeroed = A.zeroedAtStop - A.zeroedAtOpen + B.zeroedAtStop - B.zeroedAtOpen;
+    std::printf("verdict e2e=%s self=%s bridge=%s (underruns counted: %llu) original=%s (frames of lost blocks: %llu)\n", e2eOk ? "PASS" : "FAIL", selfOk ? "PASS" : "FAIL",
+                bridgeOk ? "PASS" : "FAIL", (unsigned long long)underruns, zeroed ? "FAIL" : "PASS", (unsigned long long)zeroed);
+    ok &= e2eOk && selfOk && bridgeOk && !zeroed;
     std::printf("verdict %s\n", ok ? "PASS" : "FAIL");
     if (bridge) br::SharedRegion::unlink(shm);
     return ok ? 0 : 3;

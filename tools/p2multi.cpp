@@ -106,6 +106,7 @@ struct Snap {  // engine counters at Recover applied / at Stop
 };
 struct SlotSnap {
     U notReady{}, missing{}, late{}, busy{}, overflow{}, aheadSum{}, aheadN{};
+    U zeroed{}, played{};  // APR-005: frames of lost blocks played as zeros / of the sender's sound
 };
 
 // 4.5.5e: scheduled faults at one listener's RX socket boundary. Filled
@@ -168,7 +169,8 @@ static Snap snap(const Side& s) {
 }
 static SlotSnap snapSlot(const Side& s, int slot) {
     const auto& p = s.eng->peerStats(unsigned(slot));
-    return {p.notReady.load(), p.framesMissing.load(), p.late.load(), p.busy.load(), p.overflow.load(), p.aheadSum.load(), p.aheadN.load()};
+    return {p.notReady.load(), p.framesMissing.load(), p.late.load(), p.busy.load(), p.overflow.load(), p.aheadSum.load(), p.aheadN.load(),
+            p.framesZeroed.load(), p.framesPlayed.load()};
 }
 #ifdef _WIN32
 static int joinMmcss() {
@@ -269,7 +271,7 @@ int main(int argc, char** argv) {
         else if (k == "refill") cfg.steadyRefill = v == "1";  // BL-027 (default 1, APR-004): no false underrun while playing
         else if (k == "trim") cfg.trimStart = v == "1";  // BL-012 B3 research: drop a start surplus block while the output is locked
         else if (k == "legacy") {}  // 1: the defaults before APR-003 and APR-004 (applied above)
-        else if (k == "resend") cfg.aooResendLimit = std::atoi(v.c_str());  // BL-029 research: -2 = wait for a lost block until it must play (default -1)
+        else if (k == "resend") cfg.aooResendLimit = std::atoi(v.c_str());  // -2 (default, APR-005): wait for a lost block until it must play; -1: the rule before
         else if (k == "slack_peer") cfg.slackPerPeer = v == "1";  // BL-012 B2 research: only the late participant waits
         else if (k == "slack") cfg.leadSlack = v == "1";  // BL-001 research: wait for late data inside the lead
         else if (k == "txlate") cfg.txLateBlocks = unsigned(std::atoi(v.c_str()));  // BL-019 research: periods past the deadline that keep their PCM
@@ -330,7 +332,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         if (mmcss) s.eng->setThreadInit(joinMmcss);
 #endif
-        if (faultMode) s.eng->setRxFault({&s.plan, &Plan::verdict, &Plan::release});
+        if (faultMode) s.eng->setRxFault({&s.plan, &Plan::verdict, nullptr, &Plan::release});
         s.slotOf.assign(std::size_t(engines), -1);
         s.slotOpen.resize(std::size_t(engines));
         s.slotStop.resize(std::size_t(engines));
@@ -663,7 +665,18 @@ int main(int argc, char** argv) {
             diagInterfered += interfered;
             diagSilenced += silencedOut;
             diagFailed += normal - normalOk; diagUnplayed += unplayed; diagPlayed += playedFail; diagWide += wide; diagStall += stall; diagRxLate += rxl;
-            const double delivery = normal ? 100.0 * double(normalOk) / double(normal) : 0.0;
+            // APR-005: zeros in place of a lost block are not the sender's sound,
+            // even where the 256 frames around them are still identified.
+            // Counted from Recover to Stop: with injected faults or a participant
+            // changed on the way they do not belong to this window, and the
+            // delivery is that of the identified blocks alone (`loss` lines: all).
+            const bool counted = countsStrict && !faultMode;
+            const U zeroed = counted ? o1.zeroed - o0.zeroed : 0, sound = counted ? o1.played - o0.played : 0;
+            const double original = zeroed + sound ? 100.0 * double(sound) / double(zeroed + sound) : 0.0;
+            const double identified = normal ? 100.0 * double(normalOk) / double(normal) : 0.0;
+            const double delivery = counted ? std::min(identified, original) : identified;
+            if (counted) std::printf("original%s %s->%s identified_pct=%.3f original_pct=%.3f zeroed_ms=%.1f\n", label, S[std::size_t(j)].name.c_str(), s.name.c_str(), identified, original, double(zeroed) / 48);
+            else std::printf("original%s %s->%s identified_pct=%.3f original_pct=NA\n", label, S[std::size_t(j)].name.c_str(), s.name.c_str(), identified);
             const double raw = normal + interfered ? 100.0 * double(normalOk) / double(normal + interfered) : 0;
             worstRaw = std::min(worstRaw, raw);
             auto& L = lat[q];
@@ -742,7 +755,7 @@ int main(int argc, char** argv) {
             worstDelivery = std::min(worstDelivery, delivery);
             if (!L.empty()) latMaxAll = std::max(latMaxAll, L.back());
             peerOk &= normal > 0 && delivery >= 99.9 && !L.empty();
-            peerStrict &= normal > 0 && normalOk == normal;
+            peerStrict &= normal > 0 && normalOk == normal && !zeroed;
             if (countsStrict) peerStrict &= o1.notReady == o0.notReady && o1.missing == o0.missing && o1.late == o0.late;
         }
     };
@@ -776,6 +789,7 @@ int main(int argc, char** argv) {
                        engines == 2 ? &S[std::size_t(1 - i)].tr : nullptr, t0);
         silence::print(s.name.c_str(), s.outages);
         silence::margins(s.name.c_str(), *s.eng);
+        silence::losses(s.name.c_str(), *s.eng);
         // 4.5.5f CP8: the virtual device's own wake (entry after its due time)
         // apart from the engine's time in render.
         const U cb = s.dev->callbacks.load();

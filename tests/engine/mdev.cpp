@@ -248,9 +248,26 @@ struct FaultPlan {
     U delayUs{}, swapEvery{}, swapUs{}, passed{}, cutAt{};
     unsigned cutN{};
     bool cutFirst{};
+    // APR-005: a bottleneck that lets through this many datagrams a second,
+    // `room` at once, and drops the rest: resent blocks take room from others.
+    double perSecond{}, room{8}, level{8};
+    U levelAt{}, squeezed{};
+    // The round trip of a request alone: answers arrive this much later, the stream does not.
+    U answerUs{};
+    bool answer{};
+    static void isBehind(void* d, bool yes) { static_cast<FaultPlan*>(d)->answer = yes; }
     bool lossByTime{};  // Rule::loss drawn by arrival time: the same blocks whatever else was resent
     std::deque<U> due;
     int pass(U now) {
+        if (answerUs && answer) {
+            due.push_back(now + answerUs);
+            return 2;
+        }
+        if (perSecond > 0) {
+            level = std::min(room, level + double(now - std::exchange(levelAt, now)) * perSecond / 1e6);
+            if (level < 1) { ++squeezed; return 1; }
+            level -= 1;
+        }
         if (cutAt && now >= g_t0 + cutAt && cutN < 2) {
             if (++cutN == 1) return cutFirst ? 1 : 0;
             if (!swapUs) return 0;
@@ -332,7 +349,8 @@ struct Sim {
     bool trim{false};                          // BL-012 B3: P2Config::trimStart
     double trimWindow{1.0};                    // P2Config::trimWindowSec
     int refill{-1};                            // BL-027: P2Config::steadyRefill (-1: default)
-    int resend{-1};                            // BL-029: P2Config::aooResendLimit
+    static constexpr int unset = -100;
+    int resend{unset};                         // BL-029: P2Config::aooResendLimit (unset: default)
     bool perPeer{false};                       // BL-012 B2: P2Config::slackPerPeer
     bool wakeTimes{false};                     // the RX step runs only when it asked to (rxWorker), not at every 50 us
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
@@ -390,7 +408,7 @@ static void make(Sim& s, unsigned slots) {
         c.nominalTags = s.nominal;
         c.peers = slots;
         c.recovery = q.rec;
-        c.aooResendLimit = s.resend;
+        if (s.resend != Sim::unset) c.aooResendLimit = s.resend;
         // Policy comparison only (docs/CLOCK_455F.md); unset in CTest: the defaults.
         //   A: 4.5.5d (no reset, hold 1, no ramp, AOO resend 5); B: 4.5.5e
         //   (reset at the first playable tick, hold, ramp, resend 5); C: 4.5.5f.
@@ -410,7 +428,7 @@ static void make(Sim& s, unsigned slots) {
         q.eng = std::make_unique<P2Engine>(*q.dev, c, MonotonicClock{&q.hostPpm, hclock}, Sleeper{nullptr, vsleep});
         q.own.e = q.eng.get();
         if (q.fault) q.fault->eng = q.eng.get();
-        if (q.fault) q.eng->setRxFault({q.fault.get(), &FaultPlan::verdict, &FaultPlan::release});
+        if (q.fault) q.eng->setRxFault({q.fault.get(), &FaultPlan::verdict, &FaultPlan::isBehind, &FaultPlan::release});
         if (q.traced) {
             q.tr = std::make_unique<trace::Trace>();
             q.tr->reserve(s.seconds + 2, 64);
@@ -2660,7 +2678,7 @@ int main(int argc, char** argv) {
     // an outage with its resync. Listener 0 hears the faults; the sum over
     // every direction of every participant.
     struct Mix { U gaps{}, falseGaps{}, refills{}, ends{}, failed{}, faulted{}; long lag{}, lagEnd{}; bool steady{true}; };
-    const auto mixRun = [](unsigned n, unsigned block, unsigned lead, int aoo, U phase, double ppm, double lateMs, bool outage, int refill, U seed = 0, double loss = 0) {
+    const auto mixRun = [](unsigned n, unsigned block, unsigned lead, int aoo, U phase, double ppm, double lateMs, bool outage, int refill, U seed = 0, double loss = 0, int resend = Sim::unset) {
         Mix r;
         auto s = build(n);
         s->block = block;
@@ -2669,6 +2687,7 @@ int main(int argc, char** argv) {
         s->sizes.assign(n, {block});
         s->seconds = 27;
         s->openGapUs = phase;
+        s->resend = resend;
         s->refill = refill;
         const unsigned slot = n - 2;  // listener 0 hears participant n - 1 there
         auto f = std::make_unique<FaultPlan>();
@@ -2797,15 +2816,17 @@ int main(int argc, char** argv) {
                 expect(r.faulted >= 1 && r.ends >= 1 && (refill == 0 || r.falseGaps == 0), "refill-short: a lack of data is reported as one and ends the output (S7)");
             }
     };
-    // Packet loss with resend on (128 frames, 10 ms): AOO waits for the lost
-    // block with others queued behind it. That is loss, never a false underrun.
+    // Packet loss with resend on (128 frames, 10 ms) and the rule before APR-005:
+    // AOO waits for the lost block with others queued behind it. That is loss,
+    // never a false underrun. With the default nothing is interrupted.
     tests["refill-loss"] = [mixRun] {
         for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{128, 3, 10}, {64, 4, 5}})
             for (const int refill : {0, -1}) {
-                const auto r = mixRun(3, block, lead, aoo, 667, 10, 0, false, refill, 0, 0.03);
+                const auto r = mixRun(3, block, lead, aoo, 667, 10, 0, false, refill, 0, 0.03, -1), now = mixRun(3, block, lead, aoo, 667, 10, 0, false, refill, 0, 0.03);
                 std::printf("INFO refill-loss %u refill=%d: gaps %llu, false %llu, refills %llu\n", block, refill ? 1 : 0, (unsigned long long)r.faulted,
                             (unsigned long long)r.falseGaps, (unsigned long long)r.refills);
                 expect(r.faulted > 0 && (refill == 0 || r.falseGaps == 0) && r.steady, "refill-loss: a lost block interrupts and is not called a false underrun");
+                expect(now.faulted == 0 && now.steady, "refill-loss: not with the default (APR-005)");
             }
     };
     // An output that is already open is never touched, whatever is queued.
@@ -2858,8 +2879,8 @@ int main(int argc, char** argv) {
         expect(removed && kept, "trim-race: the sweep covers both a Recover before and after the removal");
     };
     // BL-029 (docs/RESEND_BL029.md): lost and reordered datagrams on the way
-    // from participant 1 to listener 0. resend 0: never wait; -1: the default;
-    // -2: wait until the block must play.
+    // from participant 1 to listener 0. resend 0: never wait; -1: the rule before APR-005;
+    // -2: wait until the block must play (the default).
     struct Line { unsigned block, lead; int aoo; double rttMs, loss; U swapEvery{}, swapUs{}; double ppm{}; bool together{}; };
     struct Lossy { std::unique_ptr<Sim> s; U gaps{}, held{}, ends{}, lost{}, resent{}, givenUp{}, dropped{}, reordered{}; long lag0{}, lag1{}; bool clean{true}; };
     const auto lossRun = [](const Line& c, int resend, unsigned n = 2) {
@@ -2991,13 +3012,230 @@ int main(int argc, char** argv) {
             expect(clean(a.src[1]) && r.s->p[0].eng->peerStats(1).aooLost == 0 && r.ends == 0 && r.clean, n + "every block of the other participant is heard");
         }
     };
+    // APR-005: what waiting for lost blocks costs the network.
+    struct Load { U lost{}, gaps{}, zeroed{}, asked{}, came{}, used{}, blocks{}, squeezed{}, ends{}; double down{}, up{}; };  // kbit/s to and from listener 0
+    const auto loadRun = [](unsigned block, unsigned lead, int aoo, int resend, double rttMs, double loss, double capacity, double burstMs = 0, unsigned n = 2) {
+        auto s = build(n);
+        s->block = block; s->lead = lead; s->aooMs = aoo; s->resend = resend; s->noRef = true;
+        s->sizes.assign(n, {block});
+        s->seconds = 21;
+        s->p[0].rec.supplyHoldMs = 500;
+        auto f = std::make_unique<FaultPlan>();
+        f->delayUs = U(rttMs * 1000);
+        f->lossByTime = true;
+        for (unsigned j = 0; j + 1 < n; ++j) {
+            if (loss > 0) f->rules.push_back({j, 11.0, 21.0, 1, loss});
+            if (burstMs > 0) for (double t = 11; t < 21; t += 0.5) f->rules.push_back({j, t, t + burstMs / 1000, 1, 0});
+        }
+        auto* plan = f.get();
+        s->p[0].fault = std::move(f);
+        make(*s, n - 1);
+        mesh(*s, n);
+        Load a{}, b{};
+        const auto read = [&](Load& x) {
+            const auto& e = *s->p[0].eng;
+            x = {};
+            for (unsigned i = 0; i + 1 < n; ++i) {
+                const auto& p = e.peerStats(i);
+                x.lost += p.aooLost; x.gaps += p.gaps; x.zeroed += p.framesZeroed; x.asked += p.resendAsked; x.came += p.resendCame;
+                x.used += p.aooResent + p.aooReordered; x.blocks += p.arrivals;
+            }
+            x.down = double(e.rxPort().receivedBytes); x.up = double(e.rxPort().sentBytes);
+        };
+        bool started = false;
+        s->event = [&](double t, Sim&) { if (!started && t >= 11) { started = true; read(a); if (capacity > 0) { plan->perSecond = capacity * (n - 1) * 48000.0 / block; plan->levelAt = vnow; } } };
+        std::vector<std::size_t> all(n);
+        for (std::size_t i = 0; i < n; ++i) all[i] = i;
+        run(*s, all);
+        read(b);
+        Load r{b.lost - a.lost, b.gaps - a.gaps, b.zeroed - a.zeroed, b.asked - a.asked, b.came - a.came, b.used - a.used, b.blocks - a.blocks, plan->squeezed,
+               s->p[0].eng->session().outputEndCount(OutputEnd::noReadySources), (b.down - a.down) * 8 / 10000, (b.up - a.up) * 8 / 10000};
+        return r;
+    };
+    const auto loadLine = [](const std::string& n, const Load& r) {
+        std::printf("INFO %slost %llu (zeros %.1f ms), interruptions %llu, asked %llu, came %llu, of use %llu, squeezed %llu, down %.0f up %.0f kbit/s\n", n.c_str(), (unsigned long long)r.lost,
+                    double(r.zeroed) / 48, (unsigned long long)r.gaps, (unsigned long long)r.asked, (unsigned long long)r.came, (unsigned long long)r.used, (unsigned long long)r.squeezed, r.down, r.up);
+    };
+    // Requests that cannot help are not made, those that can are. `limit`: the
+    // share an unanswered or late request may take (1/16 of the stream, 8 at once,
+    // one probe a second).
+    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 10}, {64, 4, 5}, {64, 4, 10}})
+        tests["resend-load-" + std::to_string(block) + "-" + std::to_string(aoo)] = [loadRun, loadLine, block = block, lead = lead, aoo = aoo] {
+            const std::string n = "resend-load " + std::to_string(block) + ", " + std::to_string(aoo) + " ms, ";
+            struct { const char* name; double rtt, loss, capacity, burst; unsigned peers; } const cases[]{
+                {"answers at once, 5 %: ", 0, 0.05, 0, 0, 2}, {"answers after 5 ms, 5 %: ", 5, 0.05, 0, 0, 2}, {"answers after 20 ms, 1 %: ", 20, 0.01, 0, 0, 2},
+                {"answers after 20 ms, 20 %: ", 20, 0.2, 0, 0, 2}, {"10 ms lost every 0.5 s: ", 20, 0, 0, 10, 2}, {"room for 80 %: ", 20, 0, 0.8, 0, 2},
+                {"four, answers after 20 ms, 5 %: ", 20, 0.05, 0, 0, 4}, {"four, room for 90 %: ", 5, 0, 0.9, 0, 4}};
+            for (const auto& c : cases) {
+                const auto never = loadRun(block, lead, aoo, 0, c.rtt, c.loss, c.capacity, c.burst, c.peers), upTo = loadRun(block, lead, aoo, -2, c.rtt, c.loss, c.capacity, c.burst, c.peers);
+                loadLine(n + c.name + "0: ", never);
+                loadLine(n + c.name + "-2: ", upTo);
+                const U limit = (c.peers - 1) * (U(480000 / block / 16) + 8);
+                expect(upTo.gaps <= never.gaps && upTo.lost <= never.lost + never.lost / 50 && upTo.ends == 0, n + c.name + "no more interrupted or lost than without requests");
+                expect(upTo.asked - std::min(upTo.asked, upTo.used) <= limit, n + c.name + "requests that did not help stay under 1/16 of the stream");
+                if (c.rtt == 20 && !(c.capacity > 0)) expect(upTo.asked <= (c.peers - 1) * 24 && upTo.down < never.down * 1.01, n + c.name + "hopeless ones are only tried once in a while");
+                if (c.rtt == 0 && aoo == 10 && block < 256) expect(upTo.lost * 4 < never.lost && upTo.used * 10 >= upTo.came * 9, n + c.name + "most blocks come back in time");
+            }
+        };
+    // The line becomes faster, then slow again: requests follow within seconds.
+    tests["resend-follows"] = [] {
+        auto s = build(2);
+        s->block = 64; s->lead = 4; s->aooMs = 10; s->noRef = true;
+        s->sizes.assign(2, {64});
+        s->seconds = 36;
+        s->p[0].rec.supplyHoldMs = 500;
+        s->p[0].fault = std::make_unique<FaultPlan>();
+        auto* f = s->p[0].fault.get();
+        f->delayUs = 20000;
+        f->lossByTime = true;
+        f->rules.push_back({0, 11.0, 36.0, 1, 0.05});
+        make(*s, 1);
+        mesh(*s, 2);
+        struct At { double t; U asked, used, gaps; };
+        std::vector<At> at;
+        double next = 12;
+        s->event = [&](double t, Sim& m) {
+            if (t < next) return;
+            const auto& p = m.p[0].eng->peerStats(0);
+            at.push_back({t, p.resendAsked, p.aooResent, p.gaps});
+            next += 4;
+            if (at.size() == 2) f->delayUs = 1000;
+            if (at.size() == 4) f->delayUs = 20000;
+        };
+        run(*s, {0, 1});
+        for (std::size_t i = 1; i < at.size(); ++i) std::printf("INFO resend-follows %.0f-%.0f s: asked %llu, of use %llu\n", at[i - 1].t, at[i].t, (unsigned long long)(at[i].asked - at[i - 1].asked), (unsigned long long)(at[i].used - at[i - 1].used));
+        expect(at.size() == 6 && at[1].asked - at[0].asked <= 8, "resend-follows: slow line: hardly any request");
+        expect(at.size() == 6 && at[3].used - at[2].used > 80, "resend-follows: faster line: blocks are repaired again");
+        expect(at.size() == 6 && at[5].asked - at[4].asked <= 16, "resend-follows: slow again: hardly any request");
+    };
+    // Found by the independent review of APR-005 (only the answers are delayed, not
+    // the stream). What was learned in a short slow spell, or from the answer to
+    // a second request, must not stop the repairs for good.
+    struct Answer { double t, ms; };
+    const auto answerRun = [](unsigned block, unsigned lead, int aoo, int resend, double loss, std::vector<Answer> plan, double seconds, U swapEvery = 0, U swapUs = 0) {
+        auto s = build(2);
+        s->block = block; s->lead = lead; s->aooMs = aoo; s->resend = resend; s->noRef = true;
+        s->sizes.assign(2, {block});
+        s->seconds = seconds;
+        s->p[0].rec.supplyHoldMs = 500;
+        s->p[0].fault = std::make_unique<FaultPlan>();
+        auto* f = s->p[0].fault.get();
+        f->lossByTime = true;
+        f->swapEvery = swapEvery; f->swapUs = swapUs;
+        if (loss > 0) f->rules.push_back({0, 11.0, seconds, 1, loss});
+        make(*s, 1);
+        mesh(*s, 2);
+        std::array<U, 5> a{}, b{};
+        s->event = [&](double t, Sim& m) {
+            for (const auto& x : plan) if (t >= x.t) f->answerUs = U(x.ms * 1000);
+            const auto& p = m.p[0].eng->peerStats(0);
+            if (t < 15) a = {p.aooLost, p.resendAsked, p.resendCame, p.gaps, p.arrivals};
+        };
+        run(*s, {0, 1});
+        const auto& p = s->p[0].eng->peerStats(0);
+        b = {p.aooLost, p.resendAsked, p.resendCame, p.gaps, p.arrivals};
+        for (std::size_t i = 0; i < b.size(); ++i) b[i] -= a[i];
+        return b;  // lost, asked, came, interruptions, arrivals from 15 s on
+    };
+    tests["resend-spell"] = [answerRun] {
+        for (const double loss : {0.05, 0.1}) {
+            const auto even = answerRun(64, 4, 10, -2, loss, {{0, 1}}, 27);
+            for (const double ms : {5.0, 7.0, 8.0}) {
+                const auto r = answerRun(64, 4, 10, -2, loss, {{0, 1}, {12, ms}, {14, 1}}, 27);
+                const std::string n = "resend-spell " + std::to_string(int(loss * 100 + .5)) + " %, " + std::to_string(int(ms)) + " ms for 2 s: ";
+                std::printf("INFO %slost %llu (without it %llu), asked %llu (%llu)\n", n.c_str(), (unsigned long long)r[0], (unsigned long long)even[0], (unsigned long long)r[1], (unsigned long long)even[1]);
+                expect(r[3] == 0 && r[0] * 10 <= even[0] * 13 + 60, n + "afterwards blocks are repaired as before");
+            }
+        }
+    };
+    tests["resend-again"] = [answerRun] {  // buffers with time for a second request
+        for (const int aoo : {20, 30}) {
+            const auto never = answerRun(64, 4, aoo, 0, 0.05, {{0, 1}}, 23);
+            for (const double ms : {4.0, 8.0, 11.0, 14.0}) {
+                const auto r = answerRun(64, 4, aoo, -2, 0.05, {{0, ms}}, 23);
+                const std::string n = "resend-again " + std::to_string(aoo) + " ms, answers after " + std::to_string(int(ms)) + " ms: ";
+                std::printf("INFO %slost %llu of %llu, asked %llu, came %llu\n", n.c_str(), (unsigned long long)r[0], (unsigned long long)never[0], (unsigned long long)r[1], (unsigned long long)r[2]);
+                expect(r[3] <= never[3] && (aoo == 20 && ms > 12 ? r[0] <= never[0] : r[0] * 5 < never[0]), n + "most blocks are repaired");
+            }
+        }
+    };
+    // Out of order, nothing lost: a request then only fetches a duplicate.
+    tests["resend-needless"] = [answerRun] {
+        for (const U every : {U(20), U(10), U(5)}) {
+            const auto r = answerRun(64, 4, 10, -2, 0, {{0, 1}}, 25, every, 5000);
+            const U blocks = 10 * 750, dup = r[4] - std::min(r[4], blocks + 20);
+            std::printf("INFO resend-needless every %llu: asked %llu, duplicates %llu, lost %llu\n", (unsigned long long)every, (unsigned long long)r[1], (unsigned long long)dup, (unsigned long long)r[0]);
+            expect(r[0] == 0 && r[3] == 0 && dup <= blocks / 16 + 20, "resend-needless: requests that fetch only duplicates stay under 1/16 of the stream");
+        }
+    };
+    // No interruption is not no loss: a lost block is counted apart, to the frame.
+    tests["resend-zeros"] = [loadRun] {
+        for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}}) {
+            const auto none = loadRun(block, lead, aoo, -2, 20, 0, 0), some = loadRun(block, lead, aoo, -2, 20, 0.01, 0);
+            std::printf("INFO resend-zeros %u: lost %llu blocks, zeros %.1f blocks, interruptions %llu\n", block, (unsigned long long)some.lost, double(some.zeroed) / block, (unsigned long long)some.gaps);
+            expect(none.lost == 0 && none.zeroed == 0, "resend-zeros " + std::to_string(block) + ": nothing lost, no zeros");
+            expect(some.gaps == 0 && some.lost > 10 && some.zeroed % block == 0 && some.zeroed / block <= some.lost && some.zeroed / block + 1 >= some.lost,
+                   "resend-zeros " + std::to_string(block) + ": not interrupted, and every lost block is counted as zeros, not as played");
+        }
+    };
+    // APR-005 with each option of APR-003 and APR-004 on and off, loss and late
+    // data together: never more interruptions than without waiting. And for
+    // every buffer an adaptive one (BL-013 C2) could choose; the margin
+    // measurement it will go by does not take a resent block for a late one.
+    const auto optionRun = [](unsigned block, unsigned aooBlocks, int resend, int off, double lateMs) {
+        auto s = build(2);
+        s->block = block; s->lead = block == 256 ? 2 : block == 128 ? 3 : 4; s->aooMs = int(aooBlocks * block / 48); s->resend = resend; s->noRef = true;
+        s->sizes.assign(2, {block});
+        s->seconds = 21;
+        if (off == 1) s->slack = 0;
+        if (off == 2) s->occ = 1;
+        if (off == 3) s->txLate = 0;
+        if (off == 4) s->refill = 0;
+        s->p[0].rec.supplyHoldMs = 500;
+        s->p[0].fault = std::make_unique<FaultPlan>();
+        auto& f = *s->p[0].fault;
+        f.lossByTime = true;
+        for (double t = 11.3; lateMs > 0 && t < 21; t += 0.7) f.rules.push_back({0, t, t + lateMs / 1000, 2, 0});
+        f.rules.push_back({0, 11.0, 21.0, 1, 0.05});
+        make(*s, 1);
+        s->p[1].dev->ppm = 60;
+        mesh(*s, 2);
+        run(*s, {0, 1});
+        return s;
+    };
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["resend-options-" + std::to_string(block)] = [optionRun, block] {
+            const unsigned blocks = block == 64 ? 6 : 3;
+            for (int off = 0; off <= 4; ++off) {
+                const char* names[]{"all on", "leadSlack off", "occupancy mode 1", "txLateBlocks 0", "steadyRefill off"};
+                const auto a = optionRun(block, blocks, 0, off, 4), b = optionRun(block, blocks, -2, off, 4);
+                const auto &x = a->p[0].eng->peerStats(0), &y = b->p[0].eng->peerStats(0);
+                const std::string n = "resend-options " + std::to_string(block) + ", " + names[off] + ": ";
+                std::printf("INFO %sinterruptions %llu -> %llu, lost %llu -> %llu, worst margin %.2f -> %.2f ms\n", n.c_str(), (unsigned long long)x.gaps, (unsigned long long)y.gaps,
+                            (unsigned long long)x.aooLost, (unsigned long long)y.aooLost, double(x.margin.worstUs) / 1000, double(y.margin.worstUs) / 1000);
+                expect(y.gaps <= x.gaps && y.aooLost <= x.aooLost, n + "no worse than without waiting");
+            }
+        };
+    tests["resend-buffer"] = [optionRun] {
+        for (const unsigned block : {128u, 64u})
+            for (unsigned blocks = 1; blocks <= 8; ++blocks) {
+                const auto a = optionRun(block, blocks, 0, 0, 0), b = optionRun(block, blocks, -2, 0, 0);
+                const auto &x = a->p[0].eng->peerStats(0), &y = b->p[0].eng->peerStats(0);
+                const std::string n = "resend-buffer " + std::to_string(block) + ", " + std::to_string(blocks) + " blocks: ";
+                std::printf("INFO %sinterruptions %llu -> %llu, lost %llu -> %llu, advised %u -> %u\n", n.c_str(), (unsigned long long)x.gaps, (unsigned long long)y.gaps,
+                            (unsigned long long)x.aooLost, (unsigned long long)y.aooLost, a->p[0].eng->advisedBlocks(0), b->p[0].eng->advisedBlocks(0));
+                expect(y.gaps <= x.gaps && y.aooLost <= x.aooLost && y.margin.tooLate <= x.margin.tooLate && b->p[0].eng->advisedBlocks(0) <= std::max(blocks, a->p[0].eng->advisedBlocks(0)),
+                       n + "no worse than without waiting, no more buffer asked for");
+            }
+    };
     // APR-003 (D-032): the defaults, the way back, and what must stay as it was.
     tests["defaults"] = [] {
         const P2Config d{};
         P2Config o{};
         o.previousDefaults();
         expect(d.leadSlack && d.occupancy.mode == 3 && d.txLateBlocks >= d.lead && d.steadyRefill, "defaults: leadSlack, occupancy mode 3, txLateBlocks up to the lead, steadyRefill (APR-004)");
-        expect(!o.leadSlack && o.occupancy.mode == 1 && o.txLateBlocks == 0 && !o.steadyRefill, "defaults: previousDefaults() turns all four back");
+        expect(d.aooResendLimit == -2 && o.aooResendLimit == -1, "defaults: lost blocks waited for until they must play (APR-005), the rule before it with previousDefaults()");
+        expect(!o.leadSlack && o.occupancy.mode == 1 && o.txLateBlocks == 0 && !o.steadyRefill, "defaults: previousDefaults() turns them back");
         expect(d.block == 256 && d.lead == 2 && d.aooBufferMs == 10 && d.recovery.supplyHoldMs == 0 && !d.recovery.conceal && !d.trimStart && !d.slackPerPeer,
                "defaults: 256 frames, lead 2, AOO 10 ms, supply hold, concealment, trimStart and slackPerPeer off");
     };

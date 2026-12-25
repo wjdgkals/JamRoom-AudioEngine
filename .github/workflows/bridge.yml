@@ -99,7 +99,7 @@ jobs:
             for v in $variants; do
               m=${v%%:*}; extra=""; [ "$v" != "$m" ] && extra=$(echo "${v#*:}" | tr ',' ' ')
               echo "== $v block=$b lead=$lead aoo_ms=$aoo" | tee -a bench.log
-              "$exe" --allow-loopback-and-recover $secs mode=$m daw=$b sizes_b=$b block=$b lead=$lead aoo_ms=$aoo $extra 2>&1 | tee -a bench.log | grep -E '^(options|e2e|body|bridge_cost|bridge |self|outage|peer|stream|clock|deadline|wake|underrun|underrun_causes|growth|silence|silence_gap|margin|verdict)'
+              "$exe" --allow-loopback-and-recover $secs mode=$m daw=$b sizes_b=$b block=$b lead=$lead aoo_ms=$aoo $extra 2>&1 | tee -a bench.log | grep -E '^(options|e2e|body|bridge_cost|bridge |self|outage|peer|stream|clock|deadline|wake|underrun|underrun_causes|growth|silence|silence_gap|margin|loss|verdict)'
               r=${PIPESTATUS[0]}
               echo "run=${v}_$b secs=$secs rc=$r" | tee -a bench.log
               [ $r -eq 0 ] || rc=1

@@ -59,8 +59,9 @@
 | 정상 네트워크 | 전체 | `engine_vdev`, `engine_multi_*`, 실시간 벤치 |
 | 송신 작업자 순간 지연 | A, B | `txlate-stall`, `txlate-limit` |
 | 수신 작업자 순간 지연 | A, B | `slack-hold`, `slack-stall`, `slack-limit`, `slack-other`, `slot-wait`, `recover-*`(own worker) |
-| 패킷 손실 | D | `engine_recovery_*`(5 % 손실), `resend-loss-*`, `resend-three` |
-| 패킷 순서 변경 | C, D | `resend-order` |
+| 패킷 손실 | D | `engine_recovery_*`(5 % 손실), `resend-loss-*`, `resend-three`, `resend-zeros` |
+| 재전송 요청량, 모자란 대역폭 | D | `resend-load-*`, `resend-follows`, `resend-spell`, `resend-again` |
+| 패킷 순서 변경 | C, D | `resend-order`, `resend-needless` |
 | 네트워크 지터 | B, C, D | p2lat WAN 조건(4.5.5i), `recover-irregular-*`, `margin-hold-*`, `margin-advice-*` |
 | 자기 장치 콜백 정지 | A, F | `device-held-*` |
 | 장치 클록 편차 | C, E | `engine_clock_clock-*` |
@@ -96,6 +97,7 @@
 ## 4. 실시간 판정 규칙
 
 - **PASS:** 양방향 식별 100 %, 브릿지 언더런 0, 결함 0, 출력 잠금(`output_locks`) 0, 천장 초과 0, Stop 뒤 무음, 측정 상태 `ok`.
+- **끊김 0회와 손실 0회는 다르다(APR-005 조건 4).** 잃은 블록을 0으로 채운 구간은 원본 재생이 아니다. 도구의 `loss` 줄(`zeroed_ms`, `original_ms`)과 `original` 판정을 함께 본다(`docs/RESEND_BL029.md` 6.4절).
 - 식별률만으로 PCM 무결성을 판단하지 않는다. AOO 손실·gap, 슬롯 상태(`silenced_after_recover`, `not_ready_after`), 지연 성장(`growth`)을 함께 본다.
 - 측정 불가는 0 ms가 아니다.
 - **모든 실행을 기록한다.** 실패한 실행을 빼거나 재실행으로 덮지 않는다. 같은 가설의 재시험은 최대 2회이고, 모든 결과를 함께 적는다.

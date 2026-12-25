@@ -69,6 +69,7 @@ add_library(jae_aoo STATIC
 target_compile_definitions(jae_aoo PUBLIC AOO_STATIC AOO_TIMEFILTER_CHECK=0 USE_CODEC_OPUS=0)
 target_include_directories(jae_aoo SYSTEM PUBLIC
     ${JAE_AOO_DIR}/lib/src ${JAE_AOO_DIR}/lib ${JAE_AOO_DIR}/deps ${JAE_AOO_DIR}/deps/oscpack)
+target_include_directories(jae_aoo PUBLIC src/engine)  # JamroomAoo.hpp: what the patched sink.cpp shares with the engine
 target_link_libraries(jae_aoo PUBLIC Threads::Threads)
 if(WIN32)
     target_link_libraries(jae_aoo PUBLIC ws2_32)
@@ -201,7 +202,9 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               margin-hold-256 margin-hold-128 margin-hold-64 margin-buffer margin-advice-256 margin-advice-128 margin-advice-64
               margin-other-256 margin-other-128 margin-other-64  # BL-013 C1
               resend-loss-256-10 resend-loss-128-5 resend-loss-128-10 resend-loss-64-5 resend-loss-64-10
-              resend-order resend-two resend-mix-256-10 resend-mix-128-5 resend-mix-64-5 resend-mix-64-10 resend-same resend-three)  # BL-029
+              resend-order resend-two resend-mix-256-10 resend-mix-128-5 resend-mix-64-5 resend-mix-64-10 resend-same resend-three  # BL-029
+              resend-load-256-10 resend-load-128-10 resend-load-64-5 resend-load-64-10 resend-follows resend-zeros resend-spell resend-again resend-needless
+              resend-options-256 resend-options-128 resend-options-64 resend-buffer)  # APR-005
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT 900 LABELS engine)
     endforeach()

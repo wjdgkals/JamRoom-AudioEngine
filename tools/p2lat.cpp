@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> kv{{"n", "2"}, {"dev", "128"}, {"block", "128"}, {"lead", "2"}, {"aoo_ms", "10"},
                                           {"seconds", "20"}, {"net_ms", "1"}, {"jitter_ms", "1"}, {"loss", "0"},
                                           {"ppm", "0,30,-20,10,-30,20"}, {"seed", "1"}, {"dev_jitter_us", "0"}, {"verbose", "0"},
-                                          {"resend", "-1"}, {"legacy", "0"}, {"trim", "0"}, {"refill", ""}, {"open_gap_us", "667"}};
+                                          {"resend", ""}, {"legacy", "0"}, {"trim", "0"}, {"refill", ""}, {"open_gap_us", "667"}};
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const auto eq = a.find('=');
@@ -240,8 +240,8 @@ int main(int argc, char** argv) {
     cfg.block = unsigned(std::atoi(kv["block"].c_str()));
     cfg.lead = unsigned(std::atoi(kv["lead"].c_str()));
     cfg.aooBufferMs = std::atoi(kv["aoo_ms"].c_str());
-    cfg.aooResendLimit = std::atoi(kv["resend"].c_str());
     if (kv["legacy"] == "1") cfg.previousDefaults();
+    if (!kv["resend"].empty()) cfg.aooResendLimit = std::atoi(kv["resend"].c_str());
     cfg.trimStart = kv["trim"] == "1";
     if (!kv["refill"].empty()) cfg.steadyRefill = kv["refill"] == "1";  // default: the engine's (on, APR-004)
     std::printf("options %s\n", optionsText(cfg).c_str());
@@ -271,7 +271,7 @@ int main(int argc, char** argv) {
         q.net->fifo.resize(n);
         q.net->lastDue.assign(n, 0);
         q.net->dueAt.resize(n);
-        q.eng->setRxFault({q.net.get(), &Net::verdict, &Net::release});
+        q.eng->setRxFault({q.net.get(), &Net::verdict, nullptr, &Net::release});
     }
     for (unsigned i = 0; i < n; ++i) {
         P[i].slotOf.assign(n, -1);

@@ -92,6 +92,20 @@ inline void margins(const char* name, const P2Engine& e) {
     }
 }
 
+// APR-005: no interruption is not no loss. interruptions: the stream stopped.
+// lost: blocks that never came in time while it went on; they were heard as
+// zeros (zeroed_ms) and are no part of original_ms, the sender's own sound.
+// asked/came: requests, blocks behind later ones; of_use: those still played.
+inline void losses(const char* name, const P2Engine& e) {
+    for (unsigned i = 0; i < e.peerSlots(); ++i) {
+        const auto& p = e.peerStats(i);
+        if (!p.framesPlayed.load()) continue;
+        std::printf("loss peer=%s slot=%u interruptions=%llu lost=%llu given_up=%llu zeroed_ms=%.1f original_ms=%.1f asked=%llu came=%llu of_use=%llu\n", name, i, (ull)p.gaps.load(),
+                    (ull)p.aooLost.load(), (ull)p.givenUp.load(), double(p.framesZeroed.load()) / 48, double(p.framesPlayed.load()) / 48, (ull)p.resendAsked.load(),
+                    (ull)p.resendCame.load(), (ull)(p.aooResent.load() + p.aooReordered.load()));
+    }
+}
+
 // Exactly-zero runs of at least `minRun` frames in the output PCM [from, to).
 struct Runs { U n{}, longest{}, first{~U(0)}, total{}; bool toEnd{}; };
 inline Runs zeroRuns(const tr::Pcm& out, U from, U to, U minRun) {

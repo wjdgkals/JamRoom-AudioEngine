@@ -64,6 +64,15 @@
 # time: it plays as zeros and counts as lost, like any block AOO gives up. The
 # switch returns how many were given up since its last call.
 #
+# APR-005, sink.cpp: (a) a block played as zeros because it never came is marked
+# on its way through the audio queue; jamroom_aoo_zeroed() on the thread returns
+# how many of them process() took since its last call (report only). (b) The
+# caller may set hooks for its thread (jamroom_aoo_resend, none by default) that
+# are asked before a block is requested again and told when it was. A refused
+# request is not counted as an attempt, so the block is still waited for. (c)
+# add_packet() counted the blocks it drops in an overrun after clearing the
+# queue, i.e. none; they are now reported as lost.
+#
 # The fetched tree stays as verified by its manifest; the patched copy of
 # source.cpp is written to the build tree and compiled instead. The
 # configure fails if the original text is not found exactly once.
@@ -83,6 +92,17 @@ function(jae_aoo_patched_source aoo_dir out_var)
     file(WRITE "${dir}/source.cpp.new" "${text}")
     configure_file("${dir}/source.cpp.new" "${dir}/source.cpp" COPYONLY)  # rewritten only when it changes
     set(${out_var} "${dir}/source.cpp" PARENT_SCOPE)
+endfunction()
+
+# Replaces text found exactly once in the caller's `text`.
+function(jae_aoo_replace from to)
+    string(FIND "${text}" "${from}" first)
+    string(FIND "${text}" "${from}" last REVERSE)
+    if(first EQUAL -1 OR NOT first EQUAL last)
+        message(FATAL_ERROR "AOO patch: expected text not found exactly once: ${from}")
+    endif()
+    string(REPLACE "${from}" "${to}" text "${text}")
+    set(text "${text}" PARENT_SCOPE)
 endfunction()
 
 function(jae_aoo_patched_sink aoo_dir out_var)
@@ -110,7 +130,7 @@ function(jae_aoo_patched_sink aoo_dir out_var)
         && (audioqueue_.read_available() || (process_blocks(), audioqueue_.read_available()) || jamroomGiveUp()) && infoqueue_.read_available()){
         block_info info;
         infoqueue_.read(info);
-        channel_ = info.channel;
+        channel_ = jamroomTake(info.channel);
         samplerate_ = info.sr;
         resampler_.write(audioqueue_.read_data(), nsamples);
         audioqueue_.read_commit();
@@ -172,7 +192,24 @@ function(jae_aoo_patched_sink aoo_dir out_var)
         message(FATAL_ERROR "AOO patch: expected text (missing block) not found exactly once in ${src}")
     endif()
     string(REPLACE "${old6}" "${new6}" text "${text}")
+    # APR-005: marks and hooks.
+    jae_aoo_replace("        channel_ = info.channel;\n        samplerate_ = info.sr;\n\n"
+                    "        channel_ = jamroomTake(info.channel);\n        samplerate_ = info.sr;\n\n")
+    jae_aoo_replace("            i.channel = channel_;\n\n            if (b->sequence == next){"
+                    "            i.channel = channel_ + jamroomMark; // JamRoom APR-005\n\n            if (b->sequence == next){")
+    jae_aoo_replace("                    i.channel = channel_;\n                    infoqueue_.write(i);\n                }\n                // record dropped block\n"
+                    "                    i.channel = channel_ + jamroomMark; // JamRoom APR-005\n                    infoqueue_.write(i);\n                }\n                // record dropped block\n")
+    jae_aoo_replace("            if (ack.update(s.elapsed_time(), s.resend_interval())){\n                for"
+                    "            if (jamroomMayAsk(it->sequence) && ack.update(s.elapsed_time(), s.resend_interval())){ // JamRoom APR-005\n                jamroomAsked(it->sequence);\n                for")
+    jae_aoo_replace("                if (ack.update(s.elapsed_time(), s.resend_interval())){\n                    if"
+                    "                if (jamroomMayAsk(next + i) && ack.update(s.elapsed_time(), s.resend_interval())){ // JamRoom APR-005\n                    if")
+    jae_aoo_replace("resendqueue_.write(data_request { next + i, -1 }); // whole block\n"
+                    "resendqueue_.write(data_request { next + i, -1 }); // whole block\n                        jamroomAsked(next + i);\n")
+    # The overrun path counted the queue after emptying it: no loss was reported.
+    jae_aoo_replace("                blockqueue_.clear();\n                ack_list_.clear();\n"
+                    "                streamstate_.add_lost(blockqueue_.size()); // JamRoom APR-005\n                blockqueue_.clear();\n                ack_list_.clear();\n")
     # The switches: before the function that uses them, outside any namespace.
+    string(PREPEND text "#include \"JamroomAoo.hpp\"\nstatic constexpr int32_t jamroomMark = 1 << 20; // JamRoom APR-005\nstatic thread_local int jamroomZeroed = 0;\nstatic int32_t jamroomTake(int32_t channel) noexcept { if (channel < jamroomMark) return channel; ++jamroomZeroed; return channel - jamroomMark; }\nint jamroom_aoo_zeroed() noexcept { const int n = jamroomZeroed; jamroomZeroed = 0; return n; }\nstatic thread_local const JamroomResend* jamroomHooks = nullptr;\nvoid jamroom_aoo_resend(const JamroomResend* h) noexcept { jamroomHooks = h; }\nstatic bool jamroomMayAsk(int32_t seq) noexcept { return !jamroomHooks || jamroomHooks->may(jamroomHooks->data, seq); }\nstatic void jamroomAsked(int32_t seq) noexcept { if (jamroomHooks) jamroomHooks->asked(jamroomHooks->data, seq); }\n")
     string(PREPEND text "static thread_local bool jamroomDiscard = false; // JamRoom BL-012\nbool jamroom_aoo_discard(bool on) noexcept { const bool was = jamroomDiscard; jamroomDiscard = on; return was; }\n")
     string(PREPEND text "static thread_local bool jamroomRatioRefill = false, jamroomRefilled = false; // JamRoom APR-002\nbool jamroom_aoo_ratio_refill(bool on) noexcept { const bool did = jamroomRefilled; jamroomRefilled = false; jamroomRatioRefill = on; return did; }\n")
     string(PREPEND text "static thread_local int jamroomShortage = 0; // JamRoom APR-004\nint jamroom_aoo_shortage() noexcept { return jamroomShortage; }\n")
