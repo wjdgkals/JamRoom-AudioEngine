@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261224-2253 2026-12-25T00:35:42Z APR-004 on by default; CI 51695012338/51695015488 in progress (Windows 4-peer 600 s failure to explain); next BL-013 C1
+state=held
+holder=run-20261225-0043
+started=2026-12-25T00:43:09Z
+heartbeat=2026-12-25T00:43:09Z
+note=-
