@@ -7,7 +7,7 @@
 | 토큰 권한 | `permissions: contents: read`. 체크아웃 자격 증명은 남기지 않는다(`persist-credentials: false`) |
 | 비밀값 | 필요 없다. 어떤 비밀값도 참조하지 않는다 |
 | 외부 Action | 커밋 SHA로 고정한다: `actions/checkout` v4.2.2 `11bd71901bbe5b1630ceea73d27597364c9af683`, `actions/upload-artifact` v4.6.2 `ea165f8d65b6e75b540449e92b4886f43607fa02` |
-| 시간 제한 | Linux 30분(새니타이저 120분, 4개 병렬, 시험을 절반씩 나눈 두 작업), Windows 60분. 시험마다 CTest 제한 시간도 있다 |
+| 시간 제한 | Linux 30분(새니타이저 120분, 4개 병렬, 시험을 셋으로 나눈 작업), Windows 60분. 시험마다 CTest 제한 시간도 있다 |
 | 동시 실행 | 같은 브랜치의 이전 실행은 취소한다 |
 | Artifact | 텍스트 로그만(빌드 로그, CTest 로그), 14일 보존. **실행 파일은 올리지 않는다** |
 | ASIO | CI에서 받거나 빌드하지 않는다(`JAE_ASIO=OFF`) |
