@@ -159,16 +159,16 @@ private:
         float n = 0;
         for (; w < reach / d && n < float(match / d); ++w) n += h[m - 1 - w];
         std::array<float, maxLag / d + 1> s{};
-        const unsigned far = std::min(maxLag / d, m - w);
+        const unsigned longestLag = std::min(maxLag / d, m - w);
         float best = -1;
-        for (unsigned l = minLag / d; l <= far; ++l) best = std::max(best, s[l] = alike(&c[m - w], &h[m - w], &c[m - w - l], &h[m - w - l], w, n));
+        for (unsigned l = minLag / d; l <= longestLag; ++l) best = std::max(best, s[l] = alike(&c[m - w], &h[m - w], &c[m - w - l], &h[m - w - l], w, n));
         // The most recent of (almost) equal ones.
         unsigned l = minLag / d;
-        while (l < far && s[l] < best - 0.005f) ++l;
-        while (l < far && s[l + 1] > s[l]) ++l;
+        while (l < longestLag && s[l] < best - 0.005f) ++l;
+        while (l < longestLag && s[l + 1] > s[l]) ++l;
         unsigned at = l * d;
         float top = -2;
-        for (unsigned k = std::max(minLag, l * d - d); k <= std::min(far * d, l * d + d); ++k) {
+        for (unsigned k = std::max(minLag, l * d - d); k <= std::min(longestLag * d, l * d + d); ++k) {
             const unsigned a = memory - w * d;
             if (const float v = alike(&x[a], &have[a], &x[a - k], &have[a - k], w * d, n * d); v > top) { top = v; at = k; }
         }

@@ -4852,8 +4852,8 @@ int main(int argc, char** argv) {
             const std::string m = "fill-account, " + std::to_string(n) + " participants: ";
             std::printf("INFO %swithout an original %llu frames in the output, %llu counted; silent %llu, %llu counted; filled %llu in all, %llu in %llu gaps\n", m.c_str(), (unsigned long long)zeros, (unsigned long long)(q.framesConcealed + q.framesSilent),
                         (unsigned long long)silent, (unsigned long long)q.framesSilent.load(), (unsigned long long)q.framesConcealed.load(), (unsigned long long)recorded, (unsigned long long)gapFilled);
-            const auto near = [&](U a, U b) { return (a > b ? a - b : b - a) <= slack; };
-            expect(near(zeros, q.framesConcealed + q.framesSilent) && near(zeros, p.framesSilent) && p.framesConcealed == 0 && near(silent, q.framesSilent), m + "as in the output");
+            const auto alike = [&](U a, U b) { return (a > b ? a - b : b - a) <= slack; };
+            expect(alike(zeros, q.framesConcealed + q.framesSilent) && alike(zeros, p.framesSilent) && p.framesConcealed == 0 && alike(silent, q.framesSilent), m + "as in the output");
             expect(gapFilled == 4 && recorded <= gapFilled * 480 && recorded > gapFilled * 300 && recorded < q.framesConcealed, m + "a gap's record holds what filled the gap, not what filled lost blocks");
             expect(p.framesPlayed == q.framesPlayed && p.framesZeroed == q.framesZeroed, m + "no more original with concealment");
             const auto a = playLog(runs[0]->p[0]), b = playLog(runs[1]->p[0]);
