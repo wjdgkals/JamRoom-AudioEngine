@@ -215,6 +215,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               lastone-plain pair-gap pair-stall pair-hold slack-hold slack-stall slack-limit slack-other guard-dose  # BL-001
               guard-step defaults  # APR-003
               goal-256 goal-128 goal-64 goal-drift goal-same goal-adapt goal-bursts goal-rhythm goal-reuse goal-quality  # BL-011
+              headroom-256 headroom-128 headroom-64 headroom-mixed headroom-trouble headroom-idle headroom-quality  # BL-004
               early-recover  # BL-026
               trim-start trim-open trim-race trim-late  # BL-012 B3
               trim-resync-256 trim-resync-128 trim-resync-64 trim-resync-phase trim-resync-repeat trim-resync-burst  # BL-012 B3b

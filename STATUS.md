@@ -24,13 +24,10 @@
 ## 현재 작업
 
 ```
-id: BL-013 C4 재전송 대기(Level 3), 후보 456e2ab(기본 꺼짐)의 CI
-done: 구현, 독립 리뷰 1명의 결함(작업자 정지에 출력 잠김) 재현 뒤 수정, 문서(ADAPTIVE_BL013.md 10절)
-checkpoint: 로컬 결정적 370/370, 실시간 7/7, 새니타이저 보고 0(4개 시나리오씩), 꺼진 경로 186개 시나리오 출력 동일. Windows CI 전체 성공. Linux CI 진행 중
-baseline: 승격 보류. ba0c978은 Windows multi F(churn_n4_r1 1건, 6명). 기본 경로 출력은 1b20a70과 같아 회귀 근거는 없음
-next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51836039787/jobs
-open: 리뷰 뒤 수정분은 다시 독립 리뷰하지 않았다. APR-007 승인 대기
-next_task: BL-004(128 장시간 지연 변화) 또는 BL-024
+id: BL-004 장시간 지연 변화(Level 3, 연구 옵션). 앞 후보 456e2ab의 Linux CI(51836039787)는 build-test와 벤치 8/8 성공, 새니타이저 진행 중
+goal: 두 컴퓨터의 시계 차이로 지연이 천천히 줄다가 새 장애 없이 끊기는 문제를 결정적으로 재현하고, 점유 보정 모드 4(기본 꺼짐) 안에서 부족한 쪽을 다룬다
+done_when: 재현 시험(수정 전 실패, 수정 뒤 통과), 기본 경로 출력 불변, 늘어나는 지연은 처음 지연 이내, 음질 기준 통과, 독립 리뷰, ACCEPTANCE.md 3절 검증
+checkpoints: 재현(host-look) → 설계 → 구현 → 회귀·새니타이저 → 리뷰 → CI
 candidate_commit: 456e2ab
 ```
 

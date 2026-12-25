@@ -756,6 +756,14 @@ struct P2Config {
         // came. It drains until the queue is back at the goal, the mean it
         // held when it first settled, and may act again at once. The goal
         // outlasts an outage: a stream comes back to the delay it had.
+        // 5 (BL-004, off by default; docs/HEADROOM_BL004.md): 4, and what is
+        // missing is refilled. The clocks of two machines differ: the queue of
+        // one of them runs down until the stream breaks, without any fault.
+        // The queue at the ticks cannot show that in time (a block of arrival
+        // phase); the headroom can: how long before its turn the earliest
+        // block of the last seconds came. More than half a block (at least
+        // lowFrames) under what it was at first: the playback is slowed down,
+        // by at most lowMaxPpm, until it is back. Never more than at first.
         int mode{3};
         double doseWaitSec{60};
         // Mode 3: a backlog that arrives as a step (a stalled device, 35 ms)
@@ -773,6 +781,9 @@ struct P2Config {
         // delay of normal links by 3-5 ms. A drift underrun is left to the
         // fast resync (one gap of 1-3 blocks, counted).
         double lowBlocks{0};
+        double lowFrames{64};      // mode 5
+        double lowMaxPpm{150};     // mode 5: bound of the refill. Clocks are less than 100 ppm apart
+        double headSettleSec{10};  // mode 5: playing without a break this long before its goal is taken
         double slewPpmPerSec{20};  // rate of change of the correction
         // The same for mode 4, where AOO's filter does not smooth it: slower, so
         // the pitch glides no faster than `quality` allows (engine_quality).
@@ -1530,6 +1541,8 @@ public:
             }
             stats_.rxUnknown.fetch_add(1, std::memory_order_relaxed);  // not an approved peer: dropped
         });
+        if (cfg_.occupancy.mode == 5)
+            for (unsigned i = 0; i < cfg_.peers; ++i) seeHeadroom((*slots_)[i]);
         // APR-005: a request goes out now, not after the next tick: that can be
         // the block of time its answer needs.
         for (unsigned i = 0; toDeadline_ && i < cfg_.peers; ++i)
@@ -1552,7 +1565,8 @@ public:
         if (perPeer && catchUp(now, again)) return 0;
         if (double(now) < due) {
             slackSince_ = 0;  // the clock fit moved the tick later: not due any more
-            const U next = std::max<U>(2, U(std::ceil(due)));
+            U next = std::max<U>(2, U(std::ceil(due)));
+            if (const U look = headroomLook(due, now)) next = std::max<U>(2, look);
             return again ? std::min(again, next) : next;
         }
         if (cfg_.leadSlack && !perPeer) {
@@ -1690,6 +1704,17 @@ private:
         double occGoal{-1};  // mode 4: queue mean to drain to; kept through outages (-1: not yet)
         double occStop{};    // mode 4: where the drain going on ends (the goal, or what was queued before blocks were handed back)
         unsigned occStreams{};  // mode 4: the sender's stream the goal belongs to
+        // Mode 5, the headroom (frames): when the last block queued after the
+        // last tick will have been played (us; headSeq: which one, headSteps:
+        // the time axis), the best of this second and of the last ones, the
+        // goal (first known: headKnown) and where a drain has to end.
+        double headUs{}, headBest{-1e18};
+        std::array<double, 4> head{};
+        double headGoal{}, headStop{};
+        int32_t headSeq{};
+        U headSteps{}, headTicks{};
+        unsigned headN{};
+        bool headSet{}, headKnown{}, headNew{};  // headNew: a new block has come since the last look
         double occF{}, occRef{-1}, u{};
         U occN{};
         double occDose{};  // mode 3: correction still to apply (ppm x s)
@@ -1925,13 +1950,14 @@ private:
     // The next tag of a participant's sink: its rate carries the correction.
     double nextTag(Slot& sl, double due, double rate) const noexcept {
         double ppm = sl.u;
-        if (cfg_.occupancy.mode == 4)
+        if (goalMode())
             ppm = sl.shaper.tag(sl.u, double(cfg_.block) / (rate_ > 0 ? rate_ : 48000.0),
                                 cfg_.occupancy.sinkDllHz > 0.f ? double(cfg_.occupancy.sinkDllHz) : double(AOO_TIMEFILTER_BANDWIDTH));
         return sl.axis.tag(due, double(cfg_.block), rate * (1 - ppm * 1e-6));
     }
+    bool goalMode() const noexcept { return cfg_.occupancy.mode == 4 || cfg_.occupancy.mode == 5; }
     // The occupancy control is at work, or what it did still reaches the queue.
-    bool draining(const Slot& sl) const noexcept { return sl.occDir || sl.occWait || (cfg_.occupancy.mode == 4 && sl.u != 0); }
+    bool draining(const Slot& sl) const noexcept { return sl.occDir || sl.occWait || (goalMode() && sl.u != 0); }
     // One block of one participant. Returns whether it plays.
     bool slotBlock(unsigned i, Slot& sl, double due, double rate, U now, U wakeLate, bool attempt, bool hold) {
         const bool again = std::exchange(sl.again, false);
@@ -1969,6 +1995,7 @@ private:
             sl.stats.startTrims.fetch_add(1, std::memory_order_relaxed);
             sl.occN = 0;  // the guard's reference is taken again
             sl.occRef = sl.occGoal = -1;
+            forgetHeadroom(sl);
         }
         aoo_sink_handle_events(sl.sink, &P2Engine::sinkEvents, &sl);
         float fill = -1.f;
@@ -2141,7 +2168,7 @@ private:
     // AOO still follows that (followSec): the time to spare is still falling.
     void calmSecond(Slot& sl, double left) noexcept {
         const double tps = (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
-        const bool settled = sl.occRef >= 0 && (cfg_.occupancy.mode == 4 ? !draining(sl) : !sl.occDir && double(sl.occWait) <= (cfg_.occupancy.doseWaitSec - followSec) * tps);
+        const bool settled = sl.occRef >= 0 && (goalMode() ? !draining(sl) : !sl.occDir && double(sl.occWait) <= (cfg_.occupancy.doseWaitSec - followSec) * tps);
         const unsigned floor = floorExtra();
         if (sl.extra <= floor) {
             if (sl.shrunk && !settled) return;  // what was handed back is still there
@@ -2163,7 +2190,8 @@ private:
         sl.occDose = double(sl.back * cfg_.block) / ((rate_ > 0 ? rate_ : 48000.0) * 1e-6);
         sl.occGiven = 0;
         sl.occStop = sl.occF;  // mode 4: back to what is queued now, seen once the blocks are
-        sl.occMeasure = cfg_.occupancy.mode == 4 ? U(cfg_.occupancy.doseMeasureSec * tps) : 0;
+        sl.headStop = headroom(sl);
+        sl.occMeasure = goalMode() ? U(cfg_.occupancy.doseMeasureSec * tps) : 0;
         sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed);
     }
     // BL-014: a lost block is due `h.at` frames into the next output of this
@@ -2287,6 +2315,8 @@ private:
             sl.occDir = 0;
             sl.occWait = 0;
             sl.shaper = TagShaper{};  // a new sink: its filter starts anew
+            forgetHeadroom(sl);
+            sl.headSet = sl.headNew = false;
             sl.trimN = sl.trimSeen = 0;
             sl.trimDue = false;
             sl.keepSurplus = false;
@@ -2342,7 +2372,10 @@ private:
             if (!behind) sl.askCredit = std::min(double(askBurst), sl.askCredit + 1.0 / 16);
             measure(sl, seq);
             if (sl.newest >= 0 && seq > sl.newest + 1) sl.missTo = seq - 1;
-            if (seq > sl.newest) sl.newest = seq;
+            if (seq > sl.newest) {
+                sl.newest = seq;
+                sl.headNew = true;
+            }
         }
         struct Ctx { P2Engine* e; Slot* sl; } ctx{this, &sl};
         const JamroomResend hooks{&ctx, [](void* d, int32_t q) noexcept { auto& c = *static_cast<Ctx*>(d); return c.e->mayAsk(*c.sl, q); },
@@ -2423,6 +2456,7 @@ private:
         auto& m = sl.stats.margin;
         if (seq < sl.newest - 1000) {  // the sender started again
             sl.newest = sl.missTo = -1;
+            sl.headSet = false;
             sl.asks.fill({});  // the old stream's
             sl.needSet = false;
         }
@@ -2737,10 +2771,64 @@ private:
         return !adaptive_ && O.mode && O.dropExcess && sl.down && sl.settledBefore && sl.burst >= 3 && !rhythmic(sl, sl.burst) && fill >= 0.f &&
                double(fill) * double(aooCapacity_) > double(aooCapacity_) + 1.5 * double(cfg_.block);
     }
+    // Mode 5. A look at the socket that found new blocks: how early the newest
+    // is. The clock is read after the socket: never earlier than it was.
+    void seeHeadroom(Slot& sl) noexcept {
+        if (!std::exchange(sl.headNew, false) || !sl.headSet || sl.headSteps != rxClock_.steps()) return;
+        const double period = double(cfg_.block) * 1e6 / rxClock_.rate();
+        const double left = sl.headUs + double(sl.newest - sl.headSeq) * period - double(clock_.now(clock_.data));
+        sl.headBest = std::max(sl.headBest, left * 1e-6 * rxClock_.rate());
+    }
+    // After tick sl.k, `queued` frames in AOO's queue (steady: it plays).
+    void nextHeadroom(Slot& sl, bool steady, double queued) noexcept {
+        if (!steady || sl.newest < 0) {
+            sl.headSet = false;
+            sl.headN = 0;
+            sl.headTicks = 0;
+            sl.headBest = -1e18;
+            return;
+        }
+        sl.headUs = tickDue(sl.k + 1) + queued * 1e6 / rxClock_.rate();
+        sl.headSeq = sl.newest;
+        sl.headSteps = rxClock_.steps();
+        sl.headSet = true;
+        if (double(++sl.headTicks * cfg_.block) < rate_) return;
+        sl.headTicks = 0;
+        // Nothing seen in a whole second of playing: nothing is known.
+        if (sl.headBest < -1e17) sl.headN = 0;
+        else sl.head[sl.headN++ % sl.head.size()] = sl.headBest;
+        sl.headBest = -1e18;
+        // A backlog being drained is not the goal.
+        if (!sl.headKnown && draining(sl)) sl.headN = 0;
+        // Not from the first seconds: the clock fit and AOO's still settle, by
+        // more than a millisecond. The least of the last ones: rather too
+        // little than a refill without need.
+        if (!sl.headKnown && double(sl.headN) >= cfg_.occupancy.headSettleSec + double(sl.head.size())) {
+            sl.headGoal = *std::min_element(sl.head.begin(), sl.head.end());
+            sl.headKnown = true;
+        }
+    }
+    // The best of the last seconds: late blocks do not count, so jitter does not either.
+    static double headroom(const Slot& sl) noexcept { return *std::max_element(sl.head.begin(), sl.head.end()); }
+    bool headroomNow(const Slot& sl) const noexcept { return cfg_.occupancy.mode == 5 && sl.headKnown && sl.headN >= sl.head.size(); }
+    static void forgetHeadroom(Slot& sl) noexcept {
+        sl.headKnown = false;
+        sl.headN = 0;
+    }
+    // Mode 5: between the ticks, too, the worker looks at the socket: before
+    // every fifth, each time at another phase (5 and 17: blocks that come several
+    // at once, every so many ticks, are met at every phase as well). The ticks alone would see a
+    // block up to a period after it came. 0: not before this tick.
+    U headroomLook(double due, U now) const noexcept {
+        if (cfg_.occupancy.mode != 5 || rxK_ % 5) return 0;
+        const U at = U(due - double(periodUs()) * double(rxK_ / 5 % 17 + 1) / 18);
+        return at > now ? at : 0;
+    }
     // 4.5.5f occupancy control of one slot, once per RX tick (RX worker).
     void occupancy(Slot& sl, bool steady, float fill) noexcept {
         const auto& O = cfg_.occupancy;
         if (!O.mode) return;
+        if (O.mode == 5) nextHeadroom(sl, steady && fill >= 0.f, double(fill) * double(aooCapacity_));
         if (!steady || fill < 0.f) {  // not playing: the reference is retaken after the resync
             sl.occN = 0;
             sl.occRef = -1;
@@ -2752,16 +2840,17 @@ private:
                 sl.stats.corrMilliPpm.store(0, std::memory_order_relaxed);
                 sl.occWait = U(O.doseWaitSec * (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block));
             }
-            if (O.mode == 4 && sl.u != 0) correct(sl, 0);  // no jump in the tags; what it still drains is seen after
+            if (goalMode() && sl.u != 0) correct(sl, 0);  // no jump in the tags; what it still drains is seen after
             return;
         }
         const double tps = (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
         // Mode 4: another stream of the sender, taken over without an
         // interruption: how much it needs is not known yet.
-        if (O.mode == 4 && sl.occGoal >= 0 && sl.occStreams != sl.streams) {
+        if (goalMode() && sl.occGoal >= 0 && sl.occStreams != sl.streams) {
             sl.occN = 0;
             sl.occRef = sl.occGoal = -1;
             sl.occDir = 0;
+            forgetHeadroom(sl);
         }
         // BL-013 C2: after a wait several ticks run at once; what they will
         // take is no excess.
@@ -2775,8 +2864,9 @@ private:
             sl.stats.occRef.store(U(std::lround(sl.occRef)), std::memory_order_relaxed);
             // Mode 4: the first mean within the band is the goal, else (it
             // came with a backlog) the reference.
-            if (O.mode == 4 && (sl.occGoal < 0 || sl.occStreams != sl.streams)) {
+            if (goalMode() && (sl.occGoal < 0 || sl.occStreams != sl.streams)) {
                 sl.occGoal = sl.occF > sl.occRef + (1 + O.marginBlocks) * double(cfg_.block) ? sl.occRef : sl.occF;
+                if (sl.occStreams != sl.streams) forgetHeadroom(sl);  // a new stream after an outage
                 sl.occStreams = sl.streams;
             }
         }
@@ -2813,7 +2903,7 @@ private:
                 sl.occWait = U(O.doseWaitSec * tps);
             }
             want = sl.occDir * O.maxPpm;
-        } else if (O.mode == 4) {
+        } else if (goalMode()) {
             if (sl.occMeasure) --sl.occMeasure;
             // The sender's callbacks may have grown since the goal was taken:
             // what always comes at once is needed on top of the buffer.
@@ -2823,21 +2913,31 @@ private:
             }
             // Whatever the reason, less than half a block left after a tick is
             // the end of the drain, and the goal was too low.
-            if (sl.occDir && occ < B / 2) {
+            if (sl.occDir > 0 && occ < B / 2) {
                 sl.occDir = 0;
                 sl.occGoal = std::max(sl.occGoal, sl.occF);
             }
             // The correction, slewing back from here, still drains u^2 / (2 slew).
-            const double queued = sl.occF - sl.u * sl.u / (2 * O.goalSlewPpmPerSec) * (rate_ > 0 ? rate_ : 48000.0) * 1e-6;
+            const double rest = sl.u * std::fabs(sl.u) / (2 * O.goalSlewPpmPerSec) * (rate_ > 0 ? rate_ : 48000.0) * 1e-6;
+            const double queued = sl.occF - rest;
+            // Mode 5: the headroom as well must say that there is too much.
+            const bool known = headroomNow(sl);
+            const double head = known ? headroom(sl) - rest : 0;
             // Half a block at least beyond the goal: not on and off at it.
-            if (!sl.occDir && queued > std::max(sl.occRef + (1 + O.marginBlocks) * B, sl.occGoal + B / 2)) {
+            if (!sl.occDir && queued > std::max(sl.occRef + (1 + O.marginBlocks) * B, sl.occGoal + B / 2) && (!known || head > sl.headGoal + B / 2)) {
                 sl.occDir = 1;
                 sl.occStop = sl.occGoal;
+                sl.headStop = sl.headGoal;
                 sl.occMeasure = 0;
                 sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed);
             }
-            if (sl.occDir && !sl.occMeasure && queued <= sl.occStop) sl.occDir = 0;
-            want = sl.occDir * O.maxPpm;
+            if (sl.occDir > 0 && !sl.occMeasure && (queued <= sl.occStop || (known && head <= sl.headStop))) sl.occDir = 0;
+            if (known && !sl.occDir && head < sl.headGoal - std::max(O.lowFrames, B / 2)) {
+                sl.occDir = -1;
+                sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (sl.occDir < 0 && (!known || head >= sl.headGoal)) sl.occDir = 0;
+            want = sl.occDir < 0 ? -O.lowMaxPpm : sl.occDir * O.maxPpm;
         } else {
             // Excess: beyond the reference by more than the sawtooth band.
             // Shortage (off by default): the mean queue under lowBlocks.
@@ -2855,7 +2955,7 @@ private:
     }
     // Moves the correction towards `want` (ppm) by one tick of its slew.
     void correct(Slot& sl, double want) noexcept {
-        const double step = (cfg_.occupancy.mode == 4 ? cfg_.occupancy.goalSlewPpmPerSec : cfg_.occupancy.slewPpmPerSec) * double(cfg_.block) / (rate_ > 0 ? rate_ : 48000.0);
+        const double step = (goalMode() ? cfg_.occupancy.goalSlewPpmPerSec : cfg_.occupancy.slewPpmPerSec) * double(cfg_.block) / (rate_ > 0 ? rate_ : 48000.0);
         sl.u += std::clamp(want - sl.u, -step, step);
         const auto m = std::int64_t(std::llround(sl.u * 1000.0));
         sl.stats.corrMilliPpm.store(m, std::memory_order_relaxed);
@@ -2890,6 +2990,7 @@ private:
             auto& sl = (*slots_)[i];
             sl.axis = TagAxis{};
             sl.shaper = TagShaper{};
+            sl.headSet = false;
             sl.k = sl.slackSince = sl.lookAt = 0;
         }
         txAxis_ = TagAxis{};

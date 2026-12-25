@@ -354,6 +354,7 @@ struct Sim {
     unsigned block{256};                       // BL-001: network block
     int occ{-1};                               // BL-001: P2Config::Occupancy::mode (-1: default)
     bool dropExcess{true};                     // P2Config::Occupancy::dropExcess
+    double headSettle{-1};                     // BL-004: P2Config::Occupancy::headSettleSec (-1: default)
     U openGapUs{667};                          // BL-001: device start phases
     int slack{-1};                             // BL-001: P2Config::leadSlack (-1: default)
     int txLate{-1};                            // BL-019: P2Config::txLateBlocks (-1: default)
@@ -403,6 +404,7 @@ static void make(Sim& s, unsigned slots) {
         if (s.txLate >= 0) c.txLateBlocks = unsigned(s.txLate);
         if (s.occ >= 0) c.occupancy.mode = s.occ;
         c.occupancy.dropExcess = s.dropExcess;
+        if (s.headSettle >= 0) c.occupancy.headSettleSec = s.headSettle;
         c.trimStart = s.trim || std::getenv("MDEV_TRIM");
         c.trimWindowSec = s.trimWindow;
         if (const char* e = std::getenv("MDEV_REFILL")) c.steadyRefill = std::atoi(e) != 0;
@@ -1348,9 +1350,11 @@ struct Cond {
     double stallMs{};            // listener stall at 8.6 s (SimDevice re-anchor): the guard drains it
     double gapEvery{};           // one block of the stream dropped at the listener every so many s (from 11 s)
     int occ{-1};                 // Sim::occ
+    double senderStallMs{};      // the same for the sender: its blocks come that much later from then on
 };
 struct Stats {
     double ampErrDb{}, pitchCents{}, thdnDb{-300}, thdnGapDb{-300};  // worst over the segments (3.6 s fits: with timing wander)
+    double refill{};             // BL-004: the correction at the end (ppm)
     double thdnShortDb{-300};    // worst 100 ms fit (phase free): distortion without the slow wander
     double clickStartMax{}, clickEndMax{};  // at the gap's start (first 1000 frames) / after (resume)
     double sweepDevDb{}, sweepDevHfDb{};
@@ -1368,6 +1372,7 @@ inline Stats run(const Cond& c, double seconds) {
     s->seconds = seconds;
     s->noRef = true;
     s->occ = c.occ;
+    if (c.senderStallMs > 0) { s->wakeTimes = true; s->lead = 8; s->headSettle = 2; }
     if (c.gapEvery > 0) {
         s->p[0].fault = std::make_unique<FaultPlan>();
         for (double t = 11; t < seconds; t += c.gapEvery) s->p[0].fault->rules.push_back({0, t, t + 256.0 / 48000.0, 1, 0});
@@ -1379,8 +1384,10 @@ inline Stats run(const Cond& c, double seconds) {
     s->p[1].dev->ppm = c.ppmS;
     s->p[0].dev->ppm = c.ppmL;
     if (c.stallMs > 0) { s->p[0].dev->stallMode = 1; s->p[0].dev->stalls.push_back({8.6, c.stallMs}); }
+    if (c.senderStallMs > 0) { s->p[1].dev->stallMode = 1; s->p[1].dev->stalls.push_back({8.6, c.senderStallMs}); }
     mesh(*s, 2);
     run(*s, {0, 1});
+    if (c.senderStallMs > 0) std::printf("INFO %s: correction now %.0f ppm, gaps %llu\n", c.name.c_str(), double(s->p[0].eng->peerStats(0).corrMilliPpm) / 1000, (unsigned long long)s->p[0].eng->peerStats(0).gaps);
     const auto& out = s->p[0].dev->left;
     const long long n = (long long)out.size();
     // Delay (output frame - input frame) on the identification noise.
@@ -1401,6 +1408,7 @@ inline Stats run(const Cond& c, double seconds) {
         if (r > best) { best = r; D = d; }
     }
     Stats st;
+    st.refill = double(s->p[0].eng->peerStats(0).corrMilliPpm) / 1000;
     if (D < 0 || best < 0.9) { std::printf("QUALITY %s no delay found (corr %.3f)\n", c.name.c_str(), best); st.ampErrDb = 1e9; return st; }
     const double ratio = (1 + c.ppmS * 1e-6) / (1 + c.ppmL * 1e-6);  // sender frames per listener frame
     const long long M = 9600;  // 0.2 s margins at each segment edge
@@ -5874,6 +5882,134 @@ int main(int argc, char** argv) {
             goalLine(n, b);
             expect(b.bad == 0 && b.gaps == 0 && b.ends == 0 && b.dry == 0 && b.least >= b.before - long(c.block) && b.end <= b.before + 2 * long(c.block), n + "heard whole, within a block below and two above the delay before");
         }
+    };
+    // BL-004: the two machines' own clocks differ (nothing else is wrong): the
+    // queue of one of them runs down by that much, 128 frames in 133 s at 20 ppm.
+    struct HostRun { std::vector<std::pair<double, long>> lag; std::unique_ptr<Sim> s; U gaps{}, ends{}, bad{}; double first{-1}; long before{}, least{}, most{}, end{}, frames{}; double corr{}; };
+    const auto hostRun = [](unsigned block, int occ, double hostPpm, double seconds, double hold, double jitterMs = 0, double devPpm = 0, std::function<void(Sim&)> more = {}) {
+        HostRun r;
+        r.s = build(2);
+        auto& s = *r.s;
+        s.block = block;
+        s.lead = block == 256 ? 2 : block == 128 ? 3 : 4;
+        s.aooMs = block == 256 ? 10 : 5;
+        s.seconds = seconds;
+        s.occ = occ;
+        s.sizes = {{block}, {block}};
+        if (hold > 0) s.p[0].rec.supplyHoldMs = unsigned(hold);
+        s.wakeTimes = true;  // the worker looks only when it asked to, as the real one
+        s.p[1].hostPpm = hostPpm;  // before make: the engine's clock
+        make(s, 1);
+        s.p[0].dev->ppm = devPpm;
+        for (auto& q : s.p) q.dev->jitterUs = U(jitterMs * 1000);
+        if (more) more(s);
+        mesh(s, 2);
+        s.fine = [&](double t, Sim& m) { if (r.first < 0 && t > 10 && m.p[0].eng->peerStats(0).gaps) r.first = t; };
+        run(s, {0, 1});
+        const auto& p = s.p[0].eng->peerStats(0);
+        r.gaps = p.gaps; r.ends = s.p[0].eng->session().outputEndCount(OutputEnd::noReadySources); r.corr = double(p.corrMaxMilliPpm) / 1000;
+        r.least = std::numeric_limits<long>::max();
+        for (double t = 12; t + 2 <= seconds; t += 5) {
+            const auto x = analyse(s, 0, {1}, sec(t), sec(t + 1)).src[0];
+            r.bad += !clean(x);
+            const long lag = x.lag - std::lround((t - 12) * 48000 * devPpm * 1e-6);
+            if (r.lag.empty()) r.before = lag;
+            r.lag.push_back({t, lag});
+            r.least = std::min(r.least, lag); r.most = std::max(r.most, lag); r.end = lag;
+        }
+        return r;
+    };
+    const auto hostLine = [](const std::string& n, const HostRun& r) {
+        std::printf("INFO %sdelay %ld frames at first, %ld to %ld, at the end %ld; gaps %llu (first at %.0f s), output ends %llu, windows not whole %llu, ticks waited %llu, correction at most %.0f ppm\n", n.c_str(), r.before, r.least, r.most, r.end,
+                    (unsigned long long)r.gaps, r.first, (unsigned long long)r.ends, (unsigned long long)r.bad, (unsigned long long)r.s->p[0].eng->stats().rxSlackTicks.load(), r.corr);
+        if (std::getenv("MDEV_WHERE")) { for (const auto& [t, x] : r.lag) std::printf(" %.0f:%ld", t, x); std::printf("\n"); }
+    };
+    // Without a refill (modes 3, 4) the stream breaks and the output is locked,
+    // with nothing wrong but the clocks (known defect of the defaults, kept as
+    // evidence). Mode 5 holds the delay it began with, either way.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["headroom-" + std::to_string(block)] = [hostRun, hostLine, block] {
+            const std::string n = "headroom " + std::to_string(block);
+            const long B = long(block), low = std::max(64l, B / 2);
+            const double fast = block == 256 ? -100 : -60;
+            const auto a = hostRun(block, 3, fast, 280, 0);
+            hostLine(n + ", mode 3: ", a);
+            expect(a.gaps == 1 && a.ends == 1, n + ": mode 3 runs dry and locks (known defect)");
+            for (const double ppm : {fast, -20.0, 60.0}) {
+                const auto b = hostRun(block, 5, ppm, ppm == fast ? 280 : 180, 0);
+                const std::string m = n + ", " + std::to_string(int(ppm)) + " ppm: ";
+                hostLine(m, b);
+                expect(b.bad == 0 && b.gaps == 0 && b.ends == 0 && b.corr <= (ppm < 0 ? 150.001 : 250.001), m + "heard whole, never locked");
+                // The goal is taken after 14 s; a refill takes seconds to get going.
+                const long lag = std::lround(std::fabs(ppm) * 0.048 * 18) + 24;
+                expect(b.least >= b.before - low - lag && b.most <= b.before + (ppm > 0 ? B + lag : 24), m + "the delay stays near the one at first");
+            }
+        };
+    // The devices differ as well, so the arrivals drift through all phases; the
+    // callbacks are uneven; the sender's callbacks are large.
+    tests["headroom-mixed"] = [hostRun, hostLine] {
+        struct { const char* name; double host, jitter, dev; unsigned size; } const cases[]{{"devices +80", -50, 0, 80, 0}, {"devices -80", -50, 0, -80, 0}, {"uneven", -50, 2, 40, 0}, {"no host drift, uneven", 0, 2, 60, 0}, {"callbacks of 256", -50, 0, 30, 256}};
+        for (const auto& c : cases) {
+            const auto b = hostRun(128, 5, c.host, 180, 0, c.jitter, c.dev, [&c](Sim& s) { if (c.size) { s.p[1].dev->sizes = {c.size}; } });
+            const std::string n = std::string("headroom-mixed, ") + c.name + ": ";
+            hostLine(n, b);
+            expect(b.bad == 0 && b.gaps == 0 && b.ends == 0 && b.least >= b.before - 64 - 68 && b.most <= b.before + 48, n + "heard whole, the delay stays near the one at first");
+        }
+    };
+    // An outage, a pause of the sender and a listener's stall on top of the drift.
+    tests["headroom-trouble"] = [hostRun, hostLine] {
+        for (const unsigned block : {256u, 128u, 64u}) {
+            const auto b = hostRun(block, 5, -60, 220, 500, 0, 0, [](Sim& s) {
+                s.p[0].fault = std::make_unique<FaultPlan>();
+                s.p[0].fault->eng = s.p[0].eng.get();
+                s.p[0].fault->rules = {{0, 50.003, 50.06, 1, 0}, {0, 61.003, 61.008, 1, 0}};
+                s.p[0].eng->setRxFault({s.p[0].fault.get(), &FaultPlan::verdict, &FaultPlan::isBehind, &FaultPlan::release});
+                s.p[1].dev->stallMode = 1;
+                s.p[1].dev->stalls.push_back({100, 30});
+                s.p[0].dev->stallMode = 2;
+                s.p[0].dev->stalls.push_back({150, 35});
+            });
+            const std::string n = "headroom-trouble " + std::to_string(block) + ": ";
+            hostLine(n, b);
+            expect(b.ends == 0 && b.gaps <= 3 && clean(analyse(*b.s, 0, {1}, sec(216), sec(218)).src[0]), n + "comes back by itself, heard at the end");
+        }
+    };
+    // Research: B, O, P (host ppm), S, H, J, D. Not in CTest.
+    tests["host-look"] = [hostRun, hostLine] {
+        const auto num = [](const char* v, double d) { const char* e = std::getenv(v); return e ? std::atof(e) : d; };
+        const auto r = hostRun(unsigned(num("B", 128)), int(num("O", 3)), num("P", -20), num("S", 300), num("H", 0), num("J", 0), num("D", 0), [&](Sim& s) { if (num("Z", 0) > 0) s.p[1].dev->sizes = {unsigned(num("Z", 0))}; });
+        hostLine("host-look: ", r);
+    };
+    // Nothing wrong: nothing is refilled, nor drained. (Mode 4 does drain at
+    // -50 ppm: the arrival phase alone lifts the queue read at the ticks past
+    // its band. Known; the headroom does not take it for an excess. Even so not
+    // the same samples: the clock fit sees the device a little more often.)
+    tests["headroom-idle"] = [hostRun, hostLine] {
+        for (const double jitter : {0.0, 2.0})
+            for (const double dev : {50.0, -50.0}) {
+                const auto a = hostRun(128, 4, 0, 90, 0, jitter, dev), b = hostRun(128, 5, 0, 90, 0, jitter, dev);
+                hostLine("headroom-idle, mode 4: ", a);
+                hostLine("headroom-idle, mode 5: ", b);
+                expect(b.corr == 0 && b.bad == 0 && b.gaps == 0 && b.least >= b.before - 48 && b.most <= b.before + 48, "headroom-idle: nothing refilled or drained");
+            }
+        expect(P2Config{}.occupancy.mode == 3, "headroom-idle: off by default");
+    };
+    // The refill at its fastest: the bounds of `quality`.
+    // Research: Q = clock difference (ppm), no control at work. Not in CTest.
+    tests["quality-look"] = [] {
+        const char* q = std::getenv("Q");
+        (void)quality::run({"clock difference", q ? std::atof(q) : 150, 0, 0, 0}, 10 + 2 * 24 + 1.5);
+    };
+    tests["headroom-quality"] = [] {
+        using namespace quality;
+        const double secs = 10 + 2 * 24 + 1.5;
+        // The response depends on where between two samples AOO reads: 2.1 to 4.3 dB for
+        // plain differences of 100-200 ppm (quality-look). Compared with one of the refill's sign.
+        const auto up = run({"ppm-100", -100, 0, 0, 0}, secs), dn = run({"ppm-200", -100, 100, 0, 0}, secs), gd = run({"refill, mode 5", 0, 0, 0, 0, 5, 35}, secs);
+        expect(gd.refill <= -149, "headroom-quality: refilled at 150 ppm all the time");
+        expect(gd.segs[sine] >= 2 && gd.silencePeak <= 1e-6 && gd.clicks == 0 && gd.ampErrDb <= 0.1 && gd.pitchCents <= 0.5, "headroom-quality: no discontinuity, 1 kHz level within 0.1 dB, pitch within 0.5 cent");
+        expect(gd.thdnShortDb <= -45 && gd.sweepDevDb <= 5 && gd.mtAmpErrDb <= 5 && gd.drumErrDb <= 2 && gd.impEnergyMinDb >= -3.5, "headroom-quality: within AOO's linear interpolation, the bounds of `quality`");
+        expect(gd.thdnShortDb <= std::max(up.thdnShortDb, dn.thdnShortDb) + 3 && gd.sweepDevDb <= std::max(up.sweepDevDb, dn.sweepDevDb) + 0.5, "headroom-quality: no worse than a 100-200 ppm clock difference (within 3 dB THD+N, 0.5 dB response)");
     };
     // Nothing to drain: the output is the one of mode 3.
     tests["goal-same"] = [] {
