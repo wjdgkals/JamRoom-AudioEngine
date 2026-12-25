@@ -6211,13 +6211,12 @@ int main(int argc, char** argv) {
                     double(r.zeroed) / 48, double(r.out) / 48, (unsigned long long)p.resendAsked.load(), (unsigned long long)p.resendCame.load(), (unsigned long long)p.aooResent.load(),
                     (unsigned long long)p.resendWaits.load(), (unsigned long long)p.guardActs.load(), (unsigned long long)r.gaps, (unsigned long long)r.ends);
     };
-    // A lost block may use all the time there is: also the lead, and the reserve
-    // of `stability`. Same delay; a hopeless line is hardly asked or waited for.
+    // A lost block may use the reserve of `stability`, too. Same delay; a hopeless line is hardly asked or waited for.
     for (const unsigned block : {256u, 128u, 64u})
         tests["answer-" + std::to_string(block)] = [lateRun, answerCase, answerLine, allAccounted, lagOf, block] {
-            enum { no, yes, depends };  // 256 without a reserve: on the start phase
+            enum { no, yes, depends };  // without a reserve: on the start phase
             struct { double ms; Policy policy; int helps; } const cases[]{
-                {block == 64 ? 2.0 : 3.0, Policy::lowLatency, block == 256 ? depends : yes}, {10, Policy::stability, yes}, {30, Policy::lowLatency, no}, {30, Policy::stability, no}};
+                {1, Policy::lowLatency, depends}, {block == 64 ? 8.0 : 5.0, Policy::stability, yes}, {30, Policy::lowLatency, no}, {30, Policy::stability, no}};
             for (const auto& x : cases)
                 for (const bool wake : {false, true}) {  // wake: the worker looks only when it asked to
                     auto c = answerCase(block, x.ms, 0.05);
@@ -6234,13 +6233,14 @@ int main(int argc, char** argv) {
                     const long more = long((on.now - (x.policy == Policy::stability ? (480 + block - 1) / block : 0)) * block);  // for a run of losses longer than the buffer
                     expect(on.gaps == 0 && on.ends == 0 && on.out <= off.out && allAccounted(on) && clean(a) && clean(b) && b.lag == a.lag + more, n + "not interrupted more, the delay stays");
                     if (x.helps == yes) expect(on.lost * 5 < off.lost && on.zeroed * 5 < off.zeroed, n + "most blocks come back in time");
-                    else expect(on.zeroed + on.out <= off.zeroed + off.out && (x.helps == depends || (p.resendAsked <= 20 && p.resendWaits <= 60)), n + "no worse, hopeless requests are only tried once in a while");
+                    else  // wake: the losses are drawn when the worker looks, so `off` has others
+                        expect((wake ? on.zeroed <= p.faultDropped * block : on.zeroed + on.out <= off.zeroed + off.out) && (x.helps == depends || (p.resendAsked <= 20 && p.resendWaits <= 60)), n + "no worse, hopeless requests are only tried once in a while");
                 }
         };
     // For a minute, clocks apart: what waits meanwhile is no excess to drain.
     tests["answer-steady"] = [lateRun, answerCase, answerLine] {
         for (const unsigned block : {256u, 128u, 64u}) {
-            auto c = answerCase(block, 10, 0.05);
+            auto c = answerCase(block, 6, 0.05);
             c.rules[0].to = 71;
             c.seconds = 72;
             c.policy = Policy::stability;
@@ -6249,6 +6249,30 @@ int main(int argc, char** argv) {
             const std::string n = "answer-steady " + std::to_string(block) + ": ";
             answerLine(n, b);
             expect(b.gaps == 0 && b.waits == 0 && b.outages.empty() && b.lost * 8 < p.resendAsked && p.guardActs == 0 && b.now == b.most && p.margin.tooLate == 0, n + "repaired all along, the queue is left as it is");
+        }
+    };
+    // Found by the review: its own worker held up for a moment, at other phases,
+    // without the hold (one block missing locks the output). A tick that waits
+    // for a lost block must leave the lead to the worker.
+    tests["answer-held"] = [lateRun, answerCase, noRequests] {
+        for (const auto& [block, k, ms] : {std::tuple<unsigned, int, double>{128, 0, 3}, {128, 0, 5}, {128, 1, 4}, {128, 2, 2}, {128, 2, 5}, {256, 2, 8}, {64, 2, 5}}) {
+            U was = 0, now = 0, late = 0, lateWas = 0, lost = 0, lostWas = 0;
+            for (int phase = 0; phase < 4; ++phase) {
+                auto c = answerCase(block, 5, 0.03);
+                c.policy = policies[k];
+                c.hold = 0;
+                c.conceal = false;
+                c.ppm = 0;
+                c.seconds = 21;
+                for (double t = 11.2 + phase * 0.0011; t < 21; t += 0.0937) c.rx.push_back({t, t + ms / 1000});
+                const auto a = lateRun(noRequests(c), true), b = lateRun(c, true);
+                was += a.ends; now += b.ends; lostWas += a.lost; lost += b.lost;
+                lateWas += a.s->p[0].eng->peerStats(0).late; late += b.s->p[0].eng->peerStats(0).late;
+            }
+            const std::string n = "answer-held " + std::to_string(block) + ", " + policyNames[k] + ", " + std::to_string(int(ms)) + " ms: ";
+            std::printf("INFO %slocked %llu (no requests %llu) of 4, blocks too late %llu (%llu), lost %llu (%llu)\n", n.c_str(), (unsigned long long)now, (unsigned long long)was, (unsigned long long)late, (unsigned long long)lateWas,
+                        (unsigned long long)lost, (unsigned long long)lostWas);
+            expect(now <= was && late <= lateWas && lost <= lostWas, n + "no more locked or late than without requests");
         }
     };
     // Lost and late at once, all policies: compared with the same without requests.
@@ -6270,7 +6294,7 @@ int main(int argc, char** argv) {
                     now += b.zeroed + b.out;
                     expect(b.ends == 0 && b.lasting == 0 && b.gaps <= a.gaps && smooth(b) && allAccounted(b), n + "the stream never stops, no step, all accounted");
                 }
-                expect(now * 3 < was * 2, "answer-late " + std::to_string(block) + ", " + policyNames[k] + ": a third less without the original");
+                expect(k == 2 ? now * 3 < was : now <= was, "answer-late " + std::to_string(block) + ", " + policyNames[k] + (k == 2 ? ": less than a third without the original" : ": no more without the original"));
             }
     };
     // Its own worker held up, three participants, other callbacks and clocks.
@@ -6290,7 +6314,7 @@ int main(int argc, char** argv) {
             const std::string n = std::string("answer-mixed, ") + x.name + ": ";
             answerLine(n + "no requests: ", a);
             answerLine(n, b);
-            expect(b.ends == 0 && b.gaps <= a.gaps && b.out <= a.out && b.lost * 3 < a.lost && (x.block != x.sent || allAccounted(b)), n + "repaired, not interrupted more often");
+            expect(b.ends == 0 && b.gaps <= a.gaps && b.out <= a.out && (x.sent > x.block ? b.lost <= a.lost : b.lost * 3 < a.lost) && (x.block != x.sent || allAccounted(b)), n + (x.sent > x.block ? "a loss shows too late to repair it, no worse" : "repaired, not interrupted more often"));
             if (x.n == 3) {
                 const auto& q = b.s->p[0].eng->peerStats(1);
                 expect(q.aooLost == 0 && q.gaps == 0 && q.framesZeroed == 0 && q.framesSilent == 0 && q.resendWaits == 0, n + "the other participant is heard whole");

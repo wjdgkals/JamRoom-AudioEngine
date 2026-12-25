@@ -813,10 +813,10 @@ struct P2Config {
     //   queue, which the occupancy control (mode 3) drains by resampling. That
     //   stays the only control that takes sound away. calmSec doubles (to
     //   calmMaxSec) each time that turns out to have been too soon.
-    // - With aooResendLimit -2 a lost block may use the same time (C4,
+    // - With aooResendLimit -2 a lost block may use the reserve, too (C4,
     //   docs/ADAPTIVE_BL013.md 10): while an answer to its request can still
-    //   come, its tick waits to the same last moment. Then it is given up as
-    //   before: nothing is added to the reserve for it.
+    //   come, its tick waits, but only for the reserve, not into the lead.
+    //   Then it is given up as before: nothing is added to the reserve for it.
     // Needs leadSlack and occupancy mode 3 or 4; each participant waits for itself,
     // as with slackPerPeer. Nothing late: the same output as without it
     // (`stability`: the same, later by its floor).
@@ -1811,12 +1811,15 @@ private:
             if (!none && sl.waiting && sl.st == StreamState::playing && sl.extra > mayStay(sl) && double(now) < limit && behind(sl, queued(sl), 0))
                 return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(limit))));
             // C4: the block to play is lost, but the answer to its request may
-            // still come in time.
-            if (!none && double(now) < limit && mayMiss(sl)) {
+            // still come in time. Not to the limit: late data has nothing to lose
+            // by that, but this tick could run, and so could those after it. The
+            // lead stays what it is for, this worker's own delays (answer-held).
+            const double until = resendLimit(sl, sl.k);
+            if (!none && double(now) < until && mayMiss(sl)) {
                 if (slotTick(i, sl, due, rate, now, wakeLate, true, true)) return 0;
                 if (sl.held >= 0 && worthWaiting(sl, sl.held)) {
                     if (!std::exchange(sl.holding, true)) sl.stats.resendWaits.fetch_add(1, std::memory_order_relaxed);
-                    return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(limit))));
+                    return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(until))));
                 }
             }
             if (const U look = waitUntil(none, limit, now, sl.slackSince)) return look;
@@ -1839,6 +1842,8 @@ private:
         return adaptive_ && toDeadline_ && sl.rxOn && sl.st == StreamState::playing && !sl.waiting && sl.needSet &&
                std::int64_t(sl.k) - std::max(sl.plays, sl.playsBefore) <= std::int64_t(sl.missTo);
     }
+    // How long tick k waits for a lost block: for the reserve, not into the lead.
+    double resendLimit(const Slot& sl, U k) const noexcept { return tickDue(k + sl.extra); }
     // Asked for and not answered, or it will be once enough blocks wait behind it.
     bool worthWaiting(const Slot& sl, int32_t seq) const noexcept {
         for (const auto& a : sl.asks) if (a.seq == seq && !a.done) return true;
@@ -2361,7 +2366,7 @@ private:
         const auto shift = std::max(sl.plays, sl.playsBefore);
         if (!sl.needSet || std::int64_t(seq) + shift <= 0) return -1;
         const U k = U(std::int64_t(seq) + shift);
-        return adaptive_ ? slackLimit(k + sl.extra) : tickDue(k);  // C4: it is waited for until then
+        return adaptive_ ? resendLimit(sl, k) : tickDue(k);
     }
     // The time left until a block plays decides, against what the answers
     // taught: one that came too late although `left` was left, that this is not
@@ -2418,6 +2423,7 @@ private:
         auto& m = sl.stats.margin;
         if (seq < sl.newest - 1000) {  // the sender started again
             sl.newest = sl.missTo = -1;
+            sl.asks.fill({});  // the old stream's
             sl.needSet = false;
         }
         if (!sl.needSet) return;
