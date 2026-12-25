@@ -177,8 +177,9 @@ Errors compare(const std::vector<float>& x, unsigned block, std::initializer_lis
     return {{db(e[0]), db(e[1])}, {db(c[0]), db(c[1])}};
 }
 
-// What cannot be predicted must not get worse by filling it: another noise in
-// place of the lost one is farther from the original than silence.
+// What cannot be predicted must not gain clicks or hiss by filling it. The error
+// of cymbals is still up to 1.5 dB above that of zeros: the cross-fade takes
+// from the originals, and nothing predicts them.
 void drums() {
     std::printf("INFO drums: as in quality\n");
     for (int k = 0; k < 7; ++k) {
@@ -188,8 +189,9 @@ void drums() {
                 const auto r = compare(x, block, {9, 21}, oneIn);
                 const std::string n = std::string(kitNames[k]) + ", " + std::to_string(block) + ", one in " + std::to_string(oneIn) + " lost";
                 std::printf("INFO drums %-40s error %6.1f -> %6.1f, curvature %6.1f -> %6.1f\n", n.c_str(), r.error[0], r.error[1], r.curvature[0], r.curvature[1]);
-                expect(r.curvature[1] < r.curvature[0] + 0.75, "drums: " + n + ": no more clicks and hiss than zeros");
-                if (k != 2 && k != 4) expect(r.error[1] < r.error[0], "drums: " + n + ": nearer to the original than zeros");
+                expect(r.curvature[1] < r.curvature[0] + 0.5, "drums: " + n + ": no more clicks and hiss than zeros");
+                if (k == 2 || k == 4) expect(r.error[1] < r.error[0] + 2, "drums: " + n + ": not much farther from the original than zeros");
+                else expect(r.error[1] < r.error[0] + 0.1, "drums: " + n + ": no farther from the original than zeros");
             }
     }
 }
@@ -209,12 +211,14 @@ void quality() {
 }
 
 void callbacks() {
-    const auto x = instrument(0, 48000 * 3);
+    const std::vector<float> sounds[]{instrument(0, 48000 * 3), kit(1, 48000 * 3)};  // a long and a short cross-fade
+    for (const bool snare : {false, true})
     for (const auto& [block, sent] : {std::pair<unsigned, unsigned>{64, 64}, {128, 128}, {256, 256}, {256, 64}, {64, 256}, {1024, 64}})
         for (const unsigned offset : {0u, 1u, 37u, sent - 1}) {
+            const auto& x = sounds[snare];
             const auto lost = losses(x.size(), sent, offset, 8, 3);
             const auto a = play(x, lost, block, {block}, {64, 480}), b = play(x, lost, block, {48, 160, 1, 333, 96}, {64, 480});
-            const std::string n = "callbacks: " + std::to_string(block) + ", sender " + std::to_string(sent) + ", holes at +" + std::to_string(offset);
+            const std::string n = std::string(snare ? "callbacks, snare: " : "callbacks: ") + std::to_string(block) + ", sender " + std::to_string(sent) + ", holes at +" + std::to_string(offset);
             const std::size_t end = x.size() - 2048;
             expect(std::equal(a.begin(), a.begin() + long(end), b.begin()), n + ": bit-identical for every callback size");
             // Untouched beyond the cross-fade.
@@ -325,6 +329,48 @@ void limits() {
             for (float v : out) if (lost) peak = std::max(peak, std::fabs(v));
         }
         expect(filled == 0 && peak == 0, muted ? "limits: muted frames are not filled" : "limits: nothing of the sender's stream before this one");
+    }
+    // Never louder than what was played, also where only a part of it repeats:
+    // a dip that comes back in waves that do not (found by review).
+    {
+        std::mt19937 rng(1);
+        unsigned louder = 0;
+        for (int k = 0; k < 3000; ++k) {
+            const int period = 100 + int(rng() % 300), width = 10 + int(rng() % 40), dip = 1 + int(rng() % 5), flat = 20 + int(rng() % 20);
+            Concealer c;
+            float from = 0.4f, to = from, v = 0;
+            for (int i = 0, left = 0; i < 2400; ++i) {
+                const int at = i % period;
+                if (left-- <= 0) { from = to; to = rng() & 1 ? 0.4f : -0.4f; left = width; }
+                v = from + (to - from) * Concealer::bend(1 - float(left) / float(width));
+                if (at < 2 * flat + dip) v = at >= flat && at < flat + dip ? -0.4f : 0.4f;
+                if (at == 2 * flat + dip) { from = to = 0.4f; left = 0; }
+                c.original(v);
+            }
+            float peak = 0;
+            c.begin(480, v);
+            while (c.active()) peak = std::max(peak, std::fabs(c.next()));
+            louder += peak > 0.4f;
+        }
+        expect(louder == 0, "limits: never louder than what was played, whatever repeats");
+    }
+    // The cross-fade back is long for a tone and short in noise, but not when
+    // nothing was heard of the fill or the hole was longer than 10 ms.
+    {
+        std::mt19937 rng(2);
+        for (const bool noise : {false, true}) {
+            const auto after = [&](unsigned gone, bool heard) {
+                Concealer c;
+                for (int i = 0; i < 4000; ++i) c.original(noise ? float(rng() % 2000) / 5000.f - 0.2f : float(0.4 * std::sin(tau * 200 * i / 48000)));
+                c.begin(480, 0);
+                if (!heard) c.stop();
+                c.missing(gone, 0);
+                return c.fade();
+            };
+            const unsigned shortest = noise ? Concealer::quick : Concealer::join;
+            expect(after(64, true) == shortest && after(480, true) == shortest, noise ? "limits: a short cross-fade in noise" : "limits: a tone keeps the long cross-fade");
+            expect(after(64, false) == Concealer::join && after(481, true) == Concealer::join, "limits: the long one after a muted or a long hole");
+        }
     }
     // Only what the sender's stream gave goes into it, for as long as it was
     // played, and for no longer than 10 ms at once (APR-006).

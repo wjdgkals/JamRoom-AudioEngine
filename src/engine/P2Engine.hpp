@@ -404,7 +404,7 @@ private:
         if (!n) return;
         if (t.missing) {
             t.missing = false;
-            t.cross = t.fill.active();  // from silence: the ramp without concealment
+            t.cross = t.fill.active();  // else a plain ramp from silence
             t.ramp = std::min(shape.ramp, t.fill.fade());
             t.rampLeft = t.ramp;
             r.ramps += shape.ramp > 0;

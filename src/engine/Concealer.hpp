@@ -8,7 +8,7 @@
 // follow. Device thread: fixed memory, no allocation, bounded work (one search
 // and one filter, about 70 000 additions at most, when a hole begins).
 //
-// Below and above about 2 kHz, each is repeated only as far as it did repeat:
+// Below and above about 2 kHz (at 48 kHz), each is repeated only as far as it did repeat:
 // a string goes on whole, of a drum its tone goes on and its noise does not.
 // Noise repeated is another noise beside the lost one: worse than none.
 //
@@ -39,7 +39,7 @@ public:
     static constexpr unsigned join = 64;                   // a step into or within the repeated cycle is spread over this many
     static constexpr unsigned quick = 16;                  // the shortest cross-fade into the originals
 
-    void reset() noexcept { known_ = credit_ = 0; fade_ = join; stop(); }
+    void reset() noexcept { known_ = credit_ = 0; stop(); }
     // The fill going on ends here.
     void stop() noexcept { length_ = pos_ = 0; }
     // 0 to 1 without a corner at either end: a change of level or slope made
@@ -102,7 +102,8 @@ public:
                 }
                 y = x[t] + (left ? seam.at(join - left) : 0.f);
                 left -= left > 0;
-                peak_ = std::max(peak_, std::fabs(x[t]) * level_[(at_ + t) % memory]);
+                const unsigned was = (at_ + t) % memory;  // as it was played: a part of a sound can be louder than the sound
+                peak_ = std::max(peak_, std::fabs(past_[was]) * level_[was]);
                 from = t;
             }
             cycle_[j] = y;
@@ -115,8 +116,9 @@ public:
     }
     bool active() const noexcept { return pos_ < length_; }
     // How long the cross-fade into the originals should be. It takes from them,
-    // so it is short where noise hides the seam. After a longer hole nothing does.
-    unsigned fade() const noexcept { return gone_ <= longest ? fade_ : join; }
+    // so it is short where noise hides the seam: not after a long hole, nor where
+    // nothing of the fill was to be heard.
+    unsigned fade() const noexcept { return length_ && gone_ <= longest ? fade_ : join; }
     float next() noexcept {
         if (!active()) return 0.f;
         const unsigned j = pos_ % lag_;
