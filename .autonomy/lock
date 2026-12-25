@@ -1,5 +1,5 @@
-state=held
-holder=run-20261225-1457
-started=2026-12-25T14:57:49Z
-heartbeat=2026-12-25T16:16:34Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261225-1457 2026-12-25T16:20:19Z BL-011 mode 4 (off by default), APR-007 waiting; Linux CI 51813131613 running
