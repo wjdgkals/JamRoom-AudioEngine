@@ -166,7 +166,7 @@ jobs:
           "$bin" --allow-loopback-and-recover 4 "$SECONDS_VERY_LONG" growth_limit_ms=10.7 > logs/n4_very_long.txt 2>&1 || rc=$?
           echo "n=4 run=very_long seconds=$SECONDS_VERY_LONG rc=$rc $(grep '^summary' logs/n4_very_long.txt || true)" | tee -a runs.log
           grep -E '^(process|pairwin|vdev)' logs/n4_very_long.txt || true
-          if [ $rc -ne 0 ]; then grep -E '^(config|peer=|analysis|pair|verdict)' logs/n4_very_long.txt || true; fi
+          if [ $rc -ne 0 ]; then grep -E '^(config|peer=|silence|analysis|pair|verdict)' logs/n4_very_long.txt || true; fi
           exit $rc
       - name: Fault and churn series (Stage 4.5.5e; after the normal series, judged apart)
         if: ${{ !cancelled() && inputs.faults }}

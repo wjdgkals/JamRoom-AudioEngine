@@ -2680,9 +2680,11 @@ int main(int argc, char** argv) {
         return r;
     };
     for (const unsigned n : {2u, 3u, 4u})
-    tests["refill-mix-" + std::to_string(n)] = [mixRun, n] {
+    for (const unsigned only : {256u, 128u})  // one block size per test: the sanitizer runs are slow
+    tests["refill-mix-" + std::to_string(n) + "-" + std::to_string(only)] = [mixRun, n, only] {
         U falseOff = 0, falseOn = 0, gapsOff = 0, gapsOn = 0, refills = 0;
         for (const auto& [block, lead, aoo, late] : {std::tuple<unsigned, unsigned, int, double>{256, 2, 10, n == 2 ? 10.0 : 14.0}, {128, 3, 5, 9}})
+                if (block == only)
                 for (const double ppm : {0.0, 1.0, 80.0})
                     for (const U phase : {U(667), U(2000)}) {
                         const bool outage = n > 2;  // a pair's output ends at an outage (S7)
@@ -2701,7 +2703,7 @@ int main(int argc, char** argv) {
         std::printf("INFO refill-mix total: gaps %llu -> %llu, false %llu -> %llu, refills %llu\n", (unsigned long long)gapsOff, (unsigned long long)gapsOn,
                     (unsigned long long)falseOff, (unsigned long long)falseOn, (unsigned long long)refills);
         // A pair without an outage does not meet it above: irregular late data does.
-        if (n == 2)
+        if (n == 2 && only == 128)
             for (U seed = 1; seed <= 8; ++seed) {
                 const auto off = mixRun(2, 128, 3, 5, 667, 1, 16, false, 0, seed), on = mixRun(2, 128, 3, 5, 667, 1, 16, false, -1, seed);
                 const std::string m = "refill-mix 2 peers 128 irregular " + std::to_string(seed) + ": ";
@@ -2710,7 +2712,8 @@ int main(int argc, char** argv) {
                 falseOff += off.falseGaps; refills += on.refills;
                 expect(on.falseGaps == 0 && on.gaps <= off.gaps && on.ends <= off.ends, m + "on: no false interruption, no more of them than off");
             }
-        expect(falseOff > 0 && refills > 0, "refill-mix: the runs meet the defect");
+        // At 256 frames these runs refill but do not meet a false interruption.
+        if (only == 128) expect(falseOff > 0 && refills > 0, "refill-mix: the runs meet the defect");
     };
     // Measurement, not in CTest (docs/START_TRIM.md 6.5): the delay and the
     // longest single late arrival a steady stream absorbs, off and on, for
