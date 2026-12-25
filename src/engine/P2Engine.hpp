@@ -774,6 +774,9 @@ struct P2Config {
         // fast resync (one gap of 1-3 blocks, counted).
         double lowBlocks{0};
         double slewPpmPerSec{20};  // rate of change of the correction
+        // The same for mode 4, where AOO's filter does not smooth it: slower, so
+        // the pitch glides no faster than `quality` allows (engine_quality).
+        double goalSlewPpmPerSec{12};
         double filterSec{0.25};    // queue mean (exponential)
         double settleSec{1.5};     // playing this long after a resync: reference taken
         double gainPpm{400};       // mode 2 only: per block of queue error
@@ -2666,7 +2669,7 @@ private:
                 sl.occGoal = std::max(sl.occGoal, sl.occF);
             }
             // The correction, slewing back from here, still drains u^2 / (2 slew).
-            const double queued = sl.occF - sl.u * sl.u / (2 * O.slewPpmPerSec) * (rate_ > 0 ? rate_ : 48000.0) * 1e-6;
+            const double queued = sl.occF - sl.u * sl.u / (2 * O.goalSlewPpmPerSec) * (rate_ > 0 ? rate_ : 48000.0) * 1e-6;
             // Half a block at least beyond the goal: not on and off at it.
             if (!sl.occDir && queued > std::max(sl.occRef + (1 + O.marginBlocks) * B, sl.occGoal + B / 2)) {
                 sl.occDir = 1;
@@ -2693,7 +2696,7 @@ private:
     }
     // Moves the correction towards `want` (ppm) by one tick of its slew.
     void correct(Slot& sl, double want) noexcept {
-        const double step = cfg_.occupancy.slewPpmPerSec * double(cfg_.block) / (rate_ > 0 ? rate_ : 48000.0);
+        const double step = (cfg_.occupancy.mode == 4 ? cfg_.occupancy.goalSlewPpmPerSec : cfg_.occupancy.slewPpmPerSec) * double(cfg_.block) / (rate_ > 0 ? rate_ : 48000.0);
         sl.u += std::clamp(want - sl.u, -step, step);
         const auto m = std::int64_t(std::llround(sl.u * 1000.0));
         sl.stats.corrMilliPpm.store(m, std::memory_order_relaxed);

@@ -432,7 +432,7 @@ static void make(Sim& s, unsigned slots) {
         if (const char* e = std::getenv("MDEV_DLL")) c.occupancy.sinkDllHz = float(std::atof(e));
         if (const char* e = std::getenv("MDEV_OCC_FIXED")) c.occupancy.fixedPpm = std::atof(e);
         if (const char* e = std::getenv("MDEV_DROPX")) c.occupancy.dropExcess = std::atoi(e) != 0;
-        if (const char* e = std::getenv("MDEV_OCC_SLEW")) c.occupancy.slewPpmPerSec = std::atof(e);
+        if (const char* e = std::getenv("MDEV_OCC_SLEW")) c.occupancy.slewPpmPerSec = c.occupancy.goalSlewPpmPerSec = std::atof(e);
         q.eng = std::make_unique<P2Engine>(*q.dev, c, MonotonicClock{&q.hostPpm, hclock}, Sleeper{nullptr, vsleep});
         q.own.e = q.eng.get();
         if (q.fault) q.fault->eng = q.eng.get();
@@ -1337,6 +1337,7 @@ struct Cond {
     double ppmS{}, ppmL{};       // sender, listener device clocks
     double stallMs{};            // listener stall at 8.6 s (SimDevice re-anchor): the guard drains it
     double gapEvery{};           // one block of the stream dropped at the listener every so many s (from 11 s)
+    int occ{-1};                 // Sim::occ
 };
 struct Stats {
     double ampErrDb{}, pitchCents{}, thdnDb{-300}, thdnGapDb{-300};  // worst over the segments (3.6 s fits: with timing wander)
@@ -1356,6 +1357,7 @@ inline Stats run(const Cond& c, double seconds) {
     auto s = build(2);
     s->seconds = seconds;
     s->noRef = true;
+    s->occ = c.occ;
     if (c.gapEvery > 0) {
         s->p[0].fault = std::make_unique<FaultPlan>();
         for (double t = 11; t < seconds; t += c.gapEvery) s->p[0].fault->rules.push_back({0, t, t + 256.0 / 48000.0, 1, 0});
@@ -1997,6 +1999,16 @@ int main(int argc, char** argv) {
         expect(gp.clicks == 0 && gp.thdnGapDb <= nom.thdnDb + 3, "quality: between gaps as clean as without them (no click outside a gap)");
         expect(gp.clickEndMax <= 4, "quality: the resume is ramped (curvature at most 4x the sine's own after the gap)");
         std::printf("INFO quality: loss onset step %.1fx the sine's curvature (AOO zero-fills the lost block: an unramped cut, 4.5.5e alike)\n", gp.clickStartMax);
+    };
+
+    // BL-011: the same bounds for the guard in mode 4, measured while it drains.
+    tests["goal-quality"] = [] {
+        using namespace quality;
+        const double secs = 10 + 2 * 24 + 1.5;
+        const auto up = run({"ppm+100", 100, 0, 0, 0}, secs), dn = run({"ppm-200", -100, 100, 0, 0}, secs), gd = run({"guard, mode 4", 0, 0, 35, 0, 4}, secs);
+        expect(gd.segs[sine] >= 2 && gd.silencePeak <= 1e-6 && gd.clicks == 0 && gd.ampErrDb <= 0.1 && gd.pitchCents <= 0.5, "goal-quality: no discontinuity, 1 kHz level within 0.1 dB, pitch within 0.5 cent");
+        expect(gd.thdnShortDb <= -45 && gd.sweepDevDb <= 5 && gd.mtAmpErrDb <= 5 && gd.drumErrDb <= 2 && gd.impEnergyMinDb >= -3.5, "goal-quality: within AOO's linear interpolation, the bounds of `quality`");
+        expect(gd.thdnShortDb <= std::max(up.thdnShortDb, dn.thdnShortDb) + 3 && gd.sweepDevDb <= std::max(up.sweepDevDb, dn.sweepDevDb) + 0.5, "goal-quality: no worse than a 100-200 ppm clock difference (within 3 dB THD+N, 0.5 dB response)");
     };
 
     tests["clock-hour"] = [] {
@@ -5817,7 +5829,7 @@ int main(int argc, char** argv) {
                 if (block == 256 && twice) expect(a.gaps == 1 && a.dry > 0, n + "mode 3 drains the queue dry (known defect)");
                 expect(b.bad == 0 && b.gaps == 0 && b.ends == 0 && b.dry == 0, n + "mode 4: heard whole, never dry");
                 expect(b.least >= b.before - B && b.end <= b.before + B && b.end - b.least <= 8, n + "mode 4: back within a block of the delay before, not past it");
-                expect(b.backAt >= 0 && b.backAt <= 5 + double(b.top - b.before) / 48000 / 250e-6 + 12.5, n + "mode 4: as soon as 250 ppm allow");
+                expect(b.backAt >= 0 && b.backAt <= 5 + double(b.top - b.before) / 48000 / 250e-6 + 21, n + "mode 4: as soon as 250 ppm allow");
             }
         };
     // The clocks of the two machines differ, the devices do, callbacks are uneven.
@@ -5855,18 +5867,23 @@ int main(int argc, char** argv) {
                 LateCase c;
                 c.block = block;
                 c.rules = {{0, 11.003, 11.028, 2, 0}};
-                if (cut) c.rules.push_back({0, 45.003, 45.2, 1, 0});
-                c.seconds = 130;
+                if (cut) c.rules.push_back({0, 60.003, 60.2, 1, 0});
+                c.seconds = 170;
                 c.noise = true;
                 c.ppm = 0;
                 c.more = [](Sim& s) { s.occ = 4; };
+                double at = -1;  // the correction when the stream is cut
+                c.fine = [&](double t, Sim& m) { if (at < 0 && t >= 60) at = double(m.p[0].eng->peerStats(0).corrMilliPpm) / 1000; };
                 const auto b = lateRun(c, true);
                 const std::string n = "goal-adapt " + std::to_string(block) + (cut ? ", cut: " : ": ");
                 lateLine(n, b);
-                const auto was = analyse(*b.s, 0, {1}, sec(9), sec(10.9)).src[0], end = analyse(*b.s, 0, {1}, sec(127), sec(129.5)).src[0];
-                std::printf("INFO %sdelay %ld, %ld frames, doses %llu\n", n.c_str(), was.lag, end.lag, (unsigned long long)b.s->p[0].eng->peerStats(0).guardActs);
-                expect(b.lasting == 0 && b.ends == 0 && b.now == 0 && b.gaps == U(cut) && clean(end) && std::labs(end.lag - was.lag) <= (cut ? 2 * long(block) : 24), n + "back at the delay before");
-                // cut: the stream begins anew; the guard leaves one block, and the arrivals' phase against the ticks is up to one more.
+                const auto was = analyse(*b.s, 0, {1}, sec(9), sec(10.9)).src[0], end = analyse(*b.s, 0, {1}, sec(167), sec(169.5)).src[0];
+                const auto& p = b.s->p[0].eng->peerStats(0);
+                std::printf("INFO %sdelay %ld, %ld frames, %.0f ppm at 60 s, doses %llu\n", n.c_str(), was.lag, end.lag, at, (unsigned long long)p.guardActs);
+                // cut: AOO fills its queue anew, up to a block of phase apart, and
+                // what the correction drains while it slews back comes on top.
+                const double rest = at * at / (2 * P2Config{}.occupancy.goalSlewPpmPerSec) * 0.048;
+                expect(b.lasting == 0 && b.ends == 0 && b.now == 0 && b.gaps == U(cut) && clean(end) && std::labs(end.lag - was.lag) <= (cut ? long(block) + 8 + long(rest) : 24) && at > 50 && p.corrMilliPpm == 0, n + "back at the delay before");
             }
     };
     // A sender whose blocks always come eight at once: no excess.
