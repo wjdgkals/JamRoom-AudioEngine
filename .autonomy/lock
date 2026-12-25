@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261225-0043 2026-12-25T00:45:20Z V3 priority adjustment (D-040/D-041); next BL-010 R1; CI 51695012338/51695015488 in progress, BL-028 open
+state=held
+holder=run-20261225-0057
+started=2026-12-25T00:58:00Z
+heartbeat=2026-12-25T00:58:00Z
+note=-
