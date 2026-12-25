@@ -823,8 +823,9 @@ struct P2Config {
         // ms, rounded up to whole blocks; at most what the frame queue holds.
         struct Budget {
             double floorMs;  // there from the start, never handed back
-            double keepMs;   // what one wait may leave: late sound beyond that is
-                             // dropped before it is heard again, once the data is on time again
+            double keepMs;   // what one wait may add up to: late sound beyond that is dropped
+                             // before it is heard again. More stays if more was there before, if
+                             // the data is still late, or if it was dropped twice in dropSec
             double mostMs;   // how long a wait may last, with what there was
             double spareMs;
             double calmSec, calmMaxSec;
@@ -834,6 +835,7 @@ struct P2Config {
                  : p == Policy::stability  ? Budget{10, 30, 30, 2, 60, 480}
                                            : Budget{0, 20, 20, 1, 20, 160};
         }
+        static constexpr double dropSec{2};
         bool on{false};
         Policy policy{Policy::balanced};
         // The tools' option adapt=0|1|low|balanced|stability (1: balanced).
@@ -1397,8 +1399,8 @@ public:
 
     // BL-013 C4, any thread, also while it plays (only if adaptive is on): the
     // RX worker follows at its next step. No stream restarts and nothing that
-    // plays is cut: a smaller budget is reached by handing back what is not
-    // needed; a larger floor when the participant is next silent.
+    // plays is cut: of a larger reserve what is not needed is handed back, what
+    // still keeps the sound whole stays; a larger floor comes when the participant is next silent.
     void setAdaptivePolicy(P2Config::Adaptive::Policy p) noexcept { policy_.store(int(p), std::memory_order_relaxed); }
     P2Config::Adaptive::Policy adaptivePolicy() const noexcept { return P2Config::Adaptive::Policy(policy_.load(std::memory_order_relaxed)); }
 
@@ -1618,6 +1620,7 @@ private:
         bool shrunk{};        // some was handed back since the last wait
         unsigned shed{};      // C4: late blocks still to drop
         bool shedNow{};       // the last tick dropped one
+        std::array<U, 2> shedAt{};  // ticks of the last two waits after which some were dropped (0: none)
         double secondLeft{};  // measure(): the least time to spare in this second
         bool secondSeen{};
         Port::Endpoint rxEp{};
@@ -1792,7 +1795,7 @@ private:
             const double limit = slackLimit(sl.k + sl.extra);
             // C4: more was waited for than may stay. What came may be the first
             // of a burst: the rest has until the limit to show it.
-            if (!none && sl.waiting && sl.st == StreamState::playing && sl.extra > std::max(sl.kept, keepExtra()) && double(now) < limit && behind(sl, queued(sl), 0))
+            if (!none && sl.waiting && sl.st == StreamState::playing && sl.extra > mayStay(sl) && double(now) < limit && behind(sl, queued(sl), 0))
                 return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(limit))));
             if (const U look = waitUntil(none, limit, now, sl.slackSince)) return look;
             sl.slackSince = 0;
@@ -1826,11 +1829,19 @@ private:
         const double B = double(cfg_.block), due = rxK_ > sl.k + done ? double(rxK_ - sl.k - done) : 0.0;
         return unsigned(std::max(0.0, std::ceil((sl.occF - B - std::max(0.0, frames)) / B + due)));
     }
+    // What stays of the reserve after a wait. A line that is late again and again
+    // (a rhythm, too) needs what it waited for: dropped every time, it would
+    // have to wait every time. Then calmSecond() decides when it goes.
+    unsigned mayStay(const Slot& sl) const noexcept {
+        const double ticks = P2Config::Adaptive::dropSec * (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
+        if (sl.shedAt[0] && double(sl.k - sl.shedAt[0]) < ticks) return sl.extra;
+        return std::max(sl.kept, keepExtra());
+    }
     // After the first tick that ran after a wait: late blocks that need not stay
     // as delay. As many stay as are still behind (it may be late for good), and
     // the next block must be there.
     unsigned beyondBudget(const Slot& sl) const noexcept {
-        const unsigned stays = std::max({sl.kept, keepExtra(), behind(sl, sl.fillWas, 1)});
+        const unsigned stays = std::max(mayStay(sl), behind(sl, sl.fillWas, 1));
         const double next = std::floor((sl.fillWas - 1) / double(cfg_.block));
         return sl.st == StreamState::playing && sl.extra > stays && next > 0 ? std::min(sl.extra - stays, unsigned(next)) : 0;
     }
@@ -2052,6 +2063,7 @@ private:
             if (out) setExtra(sl, sl.kept);  // longer than the reserve can grow
             else if (std::exchange(sl.shrunk, false)) sl.calm = std::min(2 * sl.calm, budget_.calmMaxSec);
             sl.shed = beyondBudget(sl);
+            if (sl.shed) sl.shedAt = {sl.shedAt[1], sl.k};
             sl.owed = sl.extra - sl.kept - sl.shed;
             sl.silent = !out;
         }
@@ -2216,6 +2228,7 @@ private:
             setExtra(sl, 0);
             sl.owed = sl.kept = sl.back = sl.shed = 0;
             sl.shedNow = false;
+            sl.shedAt = {};
             sl.again = sl.waiting = sl.silent = sl.shrunk = sl.secondSeen = false;
             sl.calm = budget_.calmSec;
             sl.needSet = sl.marginSeen = sl.marginSkip = false;

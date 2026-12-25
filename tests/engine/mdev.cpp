@@ -6089,6 +6089,25 @@ int main(int argc, char** argv) {
                 expect(b.ends == 0 && b.lasting == 0 && clean(end) && b.outages.size() <= 3 && b.out < sec(0.1), n + "heard again, whole");
             }
     };
+    // Late in a rhythm (found by review: `low` dropped what each wait had
+    // brought and so had to wait at every one, for good; once it even locked).
+    tests["policy-rhythm"] = [lateRun, lateLine] {
+        for (const auto& [block, held, every] : {std::tuple<unsigned, double, double>{256, 22, 25}, {256, 20, 40}, {128, 20, 40}, {64, 20, 40}, {128, 22, 100}, {128, 22, 400}, {64, 18, 900}}) {
+            LateCase c;
+            c.block = block;
+            c.ppm = 0;
+            c.seconds = 22;
+            for (double t = 11.003; t < 21; t += every / 1000) c.rules.push_back({0, t, t + held / 1000, 2, 0});
+            const auto off = lateRun(c, false);
+            c.policy = Policy::lowLatency;
+            const auto b = lateRun(c, true);
+            const std::string n = "policy-rhythm " + std::to_string(block) + ", " + std::to_string(int(held)) + " of " + std::to_string(int(every)) + " ms: ";
+            lateLine(n + "off: ", off);
+            lateLine(n + "low: ", b);
+            std::printf("INFO %sout %.1f -> %.1f ms, dropped %llu, locks %llu -> %llu\n", n.c_str(), double(off.out) / 48, double(b.out) / 48, (unsigned long long)b.dropped, (unsigned long long)off.ends, (unsigned long long)b.ends);
+            expect(b.ends == 0 && b.gaps == 0 && b.out < sec(0.08) && (off.ends || b.out <= off.out), n + "out a few times, then it stays");
+        }
+    };
     // Changed while it plays, waits, hands back or is out: no stream restarts,
     // nothing is cut, and each budget is reached.
     tests["policy-switch"] = [lateRun, lateLine, lagOf, smooth] {
