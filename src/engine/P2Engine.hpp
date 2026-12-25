@@ -761,6 +761,8 @@ struct P2Config {
         // At the end of the resync after an outage of a steadily playing
         // stream, a queue beyond AOO's nominal buffer + 1.5 blocks that came
         // in a burst is dropped while still silent (late burst; it resyncs).
+        // BL-031: so is what stays queued that far beyond it through the whole
+        // resync of a participant that was never heard (its first data came late).
         bool dropExcess{true};
     } occupancy{};
     // BL-013 C2 and BL-010 R2 (docs/ADAPTIVE_BL013.md 7), off by default: one
@@ -897,7 +899,7 @@ struct PeerStats {
     // stream waited past its limit, for how many blocks, how many of them were
     // lost in the end (not played as zeros on top), and blocks handed back.
     std::atomic<U> extraNow{}, extraMax{}, waits{}, waitBlocks{}, waitLost{}, extraBack{};
-    std::atomic<U> lateDropped{};  // BL-010 R2: blocks that came too late in a burst, taken out while silent
+    std::atomic<U> lateDropped{};  // BL-010 R2, BL-031: blocks that came too late in a burst, taken out while silent
     // RX worker
     std::atomic<U> ticks{}, playing{}, late{}, busy{}, overflow{}, aheadSum{}, aheadMin{~U(0)}, aheadMax{}, aheadN{};
     // 4.5.5e RX worker. arrivals: datagrams handed to the slot's sink.
@@ -1795,7 +1797,9 @@ private:
                 fill = -1.f;
             }
         }
-        if (adaptive_ && sl.st != StreamState::playing) dropLate(sl, playable, out, rate, fill);
+        // BL-031: also without `adaptive`, before the participant is first heard.
+        if ((adaptive_ || (!sl.down && cfg_.occupancy.mode && cfg_.occupancy.dropExcess)) && sl.st != StreamState::playing)
+            dropLate(sl, playable, out, rate, fill);
         // 4.5.5e: the stream state decides whether this block plays.
         const StreamState before = sl.st;
         const unsigned arrivedNow = unsigned(sl.arrived);
@@ -1853,7 +1857,8 @@ private:
         aoo_sink_send(sl.sink);
         return playing;
     }
-    // BL-010 R2, adaptive only: what came in a burst after an outage has its
+    // BL-010 R2 (after an outage: adaptive only) and BL-031 (before it was ever
+    // heard: always). What came in a burst after an outage has its
     // time behind it. Taken out of AOO's queue while the participant is still
     // silent, down to the mean it held before, from the nominal buffer to half
     // of what comes at once more: the reserve is `extra`, not a backlog. It is

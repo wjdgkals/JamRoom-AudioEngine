@@ -5560,7 +5560,14 @@ int main(int argc, char** argv) {
     };
     // The participant's very first data comes late in a burst: that is no reserve.
     tests["adapt-first"] = [lateRun, lateLine] {
-        for (const unsigned block : {256u, 128u, 64u})
+        for (const unsigned block : {256u, 128u, 64u}) {
+            LateCase intime;
+            intime.block = block;
+            intime.noise = true;
+            intime.ppm = 0;
+            intime.seconds = 12;
+            const auto r = lateRun(intime, false);
+            const auto start = analyse(*r.s, 0, {1}, sec(9), sec(11.5)).src[0];
             for (const double ms : {50.0, 100.0, 200.0}) {
                 LateCase c;
                 c.block = block;
@@ -5572,8 +5579,90 @@ int main(int argc, char** argv) {
                 const std::string n = "adapt-first " + std::to_string(block) + ", " + std::to_string(int(ms)) + " ms: ";
                 const auto x = analyse(*a.s, 0, {1}, sec(9), sec(11.5)).src[0], y = analyse(*b.s, 0, {1}, sec(9), sec(11.5)).src[0];
                 std::printf("INFO %sdelay without %.1f, with %.1f ms\n", n.c_str(), double(x.lag) / 48, double(y.lag) / 48);
-                expect(clean(y) && y.lag <= x.lag + 8, n + "no later than without it");
+                // BL-031: without the option neither. A start in time, or the one
+                // block more that some starts leave (docs/START_TRIM.md).
+                expect(clean(x) && clean(y) && x.lag <= start.lag + long(block) + 8 && y.lag <= start.lag + long(block) + 8, n + "as a start in time, with and without it");
             }
+        }
+    };
+    // BL-031, default options: the first data of a participant comes 20-250 ms
+    // late, all at once. Its time is past before it is ever heard: it must not
+    // stay as a delay (before: up to 48 ms more, for minutes). What follows is
+    // even (0), uneven (1), or always in clumps (2).
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["first-late-" + std::to_string(block)] = [lateRun, block] {
+            LateCase intime;
+            intime.block = block;
+            intime.noise = true;
+            intime.ppm = 0;
+            intime.seconds = 12;
+            const auto r = lateRun(intime, false);
+            const auto start = analyse(*r.s, 0, {1}, sec(9), sec(11.5)).src[0];
+            expect(clean(start) && r.late == 0 && r.gaps == 0, "first-late " + std::to_string(block) + ": a start in time loses nothing");
+            U dropped = 0;
+            const double period = double(block) / 48, held = 2 * period;
+            for (int kind = 0; kind < 3; ++kind) {
+                long most = 0;
+                U gaps = 0;
+                bool good = true;
+                for (int seed = 0; seed < 8; ++seed) {
+                    LateCase c = intime;
+                    c.ppm = seed % 3 * 10;
+                    U x = U(seed + 1) * 7919 + 13;
+                    const auto next = [&x] { x = x * 6364136223846793005ull + 1442695040888963407ull; return double((x >> 33) % 100000) / 100000; };
+                    const double from = 1.02 + 0.23 * next();
+                    c.rules = {{0, 0, from, 2, 0}};
+                    if (kind == 1) for (double t = 1.3; t < 12; t += 0.1 + 0.4 * next()) c.rules.push_back({0, t, t + 1.7 * period * next() / 1000, 2, 0});
+                    if (kind == 2) for (double t = from + 0.001; t < 12; t += (held + period * (0.7 + 2 * next())) / 1000) c.rules.push_back({0, t, t + held * (0.6 + 0.4 * next()) / 1000, 2, 0});
+                    const auto a = lateRun(c, false);
+                    const auto w = analyse(*a.s, 0, {1}, sec(9), sec(11.5)).src[0];
+                    good &= clean(w);
+                    most = std::max(most, long(w.lag));
+                    gaps += a.gaps;
+                    dropped += a.late;
+                }
+                const std::string n = "first-late " + std::to_string(block) + ", then " + (kind == 0 ? "even" : kind == 1 ? "uneven" : "in clumps") + ": ";
+                std::printf("INFO %sdelay at most %.1f ms (in time %.1f), %llu gaps\n", n.c_str(), double(most) / 48, double(start.lag) / 48, (unsigned long long)gaps);
+                // Clumps: what always waits between two of them is needed and stays.
+                expect(good && gaps == 0 && most <= start.lag + long(kind == 2 ? 3 : 1) * long(block) + 8, n + "no delay left, no gap");
+            }
+            // 128: these starts leave none behind; first-late-join has them.
+            expect(dropped > 0 || block == 128, "first-late " + std::to_string(block) + ": late blocks were dropped");
+        };
+    // The same for one who joins while the others are heard: nothing of theirs
+    // is touched, and it plays without a gap from its first block on.
+    tests["first-late-join"] = [lateRun] {
+        for (const unsigned block : {256u, 128u, 64u}) {
+            LateCase c;
+            c.block = block;
+            c.noise = true;
+            c.ppm = 0;
+            c.n = 3;
+            c.hold = 0;
+            c.seconds = 14.5;
+            c.rules = {{1, 0, 11, 1, 0}};  // the second slot of listener 0
+            const auto a = lateRun(c, false);  // joins in time
+            const auto x = analyse(*a.s, 0, {1, 2}, sec(12), sec(14));
+            U dropped = 0;
+            // The path stalls just after the first data (what comes before the
+            // format is known is never queued): up to staleArrivals (6) blocks
+            // at once, and more.
+            for (const double after : {4.0, 9.0, 14.0})
+                for (const double blocks : {5.0, 6.5, 9.0, 24.0}) {
+                    c.rules.resize(1);
+                    c.rules.push_back({1, 11 + after / 1000, 11 + after / 1000 + blocks * block / 48000, 2, 0});
+                    const auto b = lateRun(c, false);
+                    const std::string n = "first-late-join " + std::to_string(block) + ", " + std::to_string(int(blocks)) + " blocks after " + std::to_string(int(after)) + " ms: ";
+                    const auto y = analyse(*b.s, 0, {1, 2}, sec(12), sec(14));
+                    const auto& p = b.s->p[0].eng->peerStats(1);
+                    dropped += p.lateDropped;
+                    std::printf("INFO %sdelay of who joins: in time %.1f, late %.1f ms; %llu late blocks dropped\n", n.c_str(), double(x.src[1].lag) / 48, double(y.src[1].lag) / 48, (unsigned long long)p.lateDropped.load());
+                    expect(clean(y.src[0]) && y.src[0].lag == x.src[0].lag && b.gaps == 0 && b.ends == 0, n + "the other goes on as before");
+                    // A stall that begins once it plays is an ordinary outage: one gap.
+                    expect(clean(x.src[1]) && clean(y.src[1]) && p.gaps <= (p.lateDropped ? 0u : 1u) && y.src[1].lag <= x.src[1].lag + long(block) + 8, n + "heard, no later than one in time");
+                }
+            expect(dropped > 0, "first-late-join " + std::to_string(block) + ": late blocks were dropped");
+        }
     };
     // Clocks apart for good: the occupancy control is at work again and again.
     // The reserve is handed back all the same.
