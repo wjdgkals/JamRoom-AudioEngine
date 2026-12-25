@@ -345,6 +345,7 @@ struct Sim {
     int aooMs{10};
     unsigned block{256};                       // BL-001: network block
     int occ{-1};                               // BL-001: P2Config::Occupancy::mode (-1: default)
+    bool dropExcess{true};                     // P2Config::Occupancy::dropExcess
     U openGapUs{667};                          // BL-001: device start phases
     int slack{-1};                             // BL-001: P2Config::leadSlack (-1: default)
     int txLate{-1};                            // BL-019: P2Config::txLateBlocks (-1: default)
@@ -392,6 +393,7 @@ static void make(Sim& s, unsigned slots) {
         if (s.slack >= 0) c.leadSlack = s.slack != 0;
         if (s.txLate >= 0) c.txLateBlocks = unsigned(s.txLate);
         if (s.occ >= 0) c.occupancy.mode = s.occ;
+        c.occupancy.dropExcess = s.dropExcess;
         c.trimStart = s.trim || std::getenv("MDEV_TRIM");
         c.trimWindowSec = s.trimWindow;
         if (const char* e = std::getenv("MDEV_REFILL")) c.steadyRefill = std::atoi(e) != 0;
@@ -2301,9 +2303,13 @@ int main(int argc, char** argv) {
     // of a default). Mode 3 drains the measured excess and stops.
     tests["guard-dose"] = [] {
         // Mode 3 without leadSlack (which would hide a dry queue), then the defaults.
-        struct { int mode, slack; } const runs[]{{1, 0}, {3, 0}, {3, -1}};
-        for (const auto& [mode, slack] : runs) {
+        // BL-031 drops that start's excess before it is heard: kept here (first
+        // three), so that the guard has something to drain. Last: the defaults.
+        struct { int mode, slack; bool kept; } const runs[]{{1, 0, true}, {3, 0, true}, {3, -1, true}, {3, -1, false}};
+        long drained = 0;
+        for (const auto& [mode, slack, kept] : runs) {
             auto s = build(2);
+            s->dropExcess = !kept;
             s->slack = slack;
             s->block = 128;
             s->lead = 3;
@@ -2322,12 +2328,18 @@ int main(int argc, char** argv) {
             const long fell = a.src[0].lag - b.src[0].lag;
             const U ends = e.session().outputEndCount(OutputEnd::noReadySources), gaps = e.peerStats(0).gaps, acts = e.peerStats(0).guardActs;
             const U dry = e.stats().rxSlackTicks;
-            std::printf("INFO guard-dose mode=%d slack=%d ticks waited %llu: lag %ld at 9 s, %ld at 120 s, failed %llu, guard acts %llu, gaps %llu, output ends %llu\n", mode, slack, (unsigned long long)dry,
+            std::printf("INFO guard-dose mode=%d slack=%d excess %s, ticks waited %llu: lag %ld at 9 s, %ld at 120 s, failed %llu, guard acts %llu, gaps %llu, output ends %llu\n", mode, slack, kept ? "kept" : "dropped", (unsigned long long)dry,
                         a.src[0].lag, b.src[0].lag, (unsigned long long)b.src[0].failed, (unsigned long long)acts, (unsigned long long)gaps,
                         (unsigned long long)ends);
             if (mode == 1) expect(acts >= 1 && gaps >= 1 && ends == 1, "guard-dose: mode 1 drains the queue dry without any fault (known defect)");
-            else expect(acts == 1 && gaps == 0 && ends == 0 && dry == 0 && clean(b.src[0]) && fell > 0 && fell <= 384,
-                        "guard-dose: mode 3 removes the excess once and the stream plays on (delay down by at most 3 blocks)");
+            else if (kept) {
+                expect(acts == 1 && gaps == 0 && ends == 0 && dry == 0 && clean(b.src[0]) && fell > 0 && fell <= 384,
+                       "guard-dose: mode 3 removes the excess once and the stream plays on (delay down by at most 3 blocks)");
+                drained = b.src[0].lag;
+            } else {
+                expect(acts == 0 && gaps == 0 && ends == 0 && dry == 0 && clean(a.src[0]) && clean(b.src[0]) && std::labs(a.src[0].lag - drained) <= 8 && std::labs(fell) <= 8,
+                       "guard-dose: with the defaults it starts where the guard would end, and stays there");
+            }
         }
     };
     // APR-003: a device stall of 35 ms at listener 0 (128 frames, re-anchored)
