@@ -6177,6 +6177,32 @@ int main(int argc, char** argv) {
             expect(clean(back.src[0]) && b.waits > 0 && (k != 0 || b.dropped > 0), n + "the late one is heard again");
         }
     };
+    // Lost blocks, the answer to a request one round trip away (the stream is on time).
+    const auto answerCase = [](unsigned block, double ms, double loss) {
+        LateCase c;
+        c.block = block;
+        c.rules = {{0, 11, 21, 1, loss}};
+        c.seconds = 23;
+        c.more = [ms](Sim& s) { s.p[0].fault->answerUs = U(ms * 1000); };
+        return c;
+    };
+    // Research, not in CTest: B block, L loss (%).
+    tests["answer-sweep"] = [lateRun, answerCase] {
+        const unsigned block = unsigned(std::atoi(std::getenv("B")));
+        const double loss = std::atof(std::getenv("L")) / 100;
+        for (const double ms : {1.0, 5.0, 10.0, 15.0, 20.0, 30.0}) {
+            std::printf("INFO answer-sweep %u, %.0f %%, %.0f ms:", block, loss * 100, ms);
+            for (int k = -1; k < 3; ++k) {
+                auto c = answerCase(block, ms, loss);
+                if (k >= 0) c.policy = policies[k];
+                const auto b = lateRun(c, k >= 0);
+                const auto& p = b.s->p[0].eng->peerStats(0);
+                std::printf("  %s lost %llu asked %llu of use %llu out %zu gaps %llu ends %llu reserve %.1f;", k < 0 ? "off" : policyNames[k], (unsigned long long)b.lost, (unsigned long long)p.resendAsked.load(),
+                            (unsigned long long)p.aooResent.load(), b.outages.size(), (unsigned long long)b.gaps, (unsigned long long)b.ends, b.reserve);
+            }
+            std::printf("\n");
+        }
+    };
     // Research, not in CTest: B block, J up to so many ms late, E apart (s).
     tests["policy-sweep"] = [lateRun, lateLine, uneven, smooth, allAccounted] {
         const unsigned block = unsigned(std::atoi(std::getenv("B")));
