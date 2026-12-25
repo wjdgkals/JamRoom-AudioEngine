@@ -35,23 +35,26 @@ public:
     static constexpr unsigned join = 64;                   // a step into or within the repeated cycle is spread over this many
 
     void reset() noexcept { known_ = credit_ = 0; stop(); }
+    // The fill going on ends here.
+    void stop() noexcept { length_ = pos_ = 0; }
+    // 0 to 1 without a corner at either end: a change of level or slope made
+    // along it is no click.
+    static float bend(float x) noexcept { return x * x * (3 - 2 * x); }
     // The stream had stopped and plays again, perhaps from another start of the
     // sender: what it played before serves only the cross-fade going on.
     void returned() noexcept { known_ = 0; }
 
-    // Original frames, played. A sample that is no number must not spread from
-    // here (the core skips it), and one too small to hear would only make the
-    // search slow (denormals).
-    void original(const float* x, std::size_t n) noexcept {
-        for (std::size_t i = 0; i < n; ++i) {
-            const float a = std::fabs(x[i]);
-            put(a > 1e-9f && a <= std::numeric_limits<float>::max() ? x[i] : 0.f, 1.f);
-        }
-        credit_ = unsigned(std::min<std::size_t>(longest, credit_ + n));
+    // An original frame, played at this level (it may be fading in). A sample
+    // that is no number must not spread from here (the core skips it), and one
+    // too small to hear would only make the search slow (denormals).
+    void original(float x, float level = 1.f) noexcept {
+        const float a = std::fabs(x);
+        put(a > 1e-9f && a <= std::numeric_limits<float>::max() ? x : 0.f, 1.f, level);
+        credit_ += credit_ < longest;
     }
     // Frames without an original went by, `filled` of them filled.
     void missing(std::size_t n, std::size_t filled) noexcept {
-        for (std::size_t i = std::min<std::size_t>(n, memory); i; --i) put(0.f, 0.f);
+        for (std::size_t i = std::min<std::size_t>(n, memory); i; --i) put(0.f, 0.f, 0.f);
         credit_ -= unsigned(std::min<std::size_t>(credit_, filled));
     }
 
@@ -75,8 +78,8 @@ public:
         };
         unsigned from = source(memory - 1 - lag_), left = 0;
         const float before = from < memory ? x[from] : 0.f;  // the frame that came before the cycle
-        step_ = last - before;
-        float y = before, spread = 0;
+        float y = before;
+        Joint seam;
         for (unsigned j = 0; j < lag_; ++j) {
             const unsigned t = source(memory - lag_ + j);
             if (t >= memory) {  // never played
@@ -84,17 +87,20 @@ public:
                 from = memory;
             } else {
                 if (t != from + 1) {  // another cycle: no step here either
-                    spread = y - (t && have[t - 1] != 0.f ? x[t - 1] : x[t]);
+                    // The frame before it there; behind a hole, where it would have been.
+                    const float prior = t && have[t - 1] != 0.f ? x[t - 1] : t + 1 < memory && have[t + 1] != 0.f ? 2 * x[t] - x[t + 1] : x[t];
+                    seam = {y - prior};
                     left = join;
                 }
-                y = x[t];
-                if (left) y += spread * float(--left) / float(join);
-                peak_ = std::max(peak_, std::fabs(x[t]));
+                y = x[t] + (left ? seam.at(join - left) : 0.f);
+                left -= left > 0;
+                peak_ = std::max(peak_, std::fabs(x[t]) * level_[(at_ + t) % memory]);
                 from = t;
             }
             cycle_[j] = y;
         }
-        wrap_ = y - before;
+        start_ = {last - before};
+        wrap_ = {y - before};
         // Nothing repeats (a drum hit, noise): only a short fade.
         length_ = std::min({frames, credit_, alike ? longest : 2 * join});
         pos_ = 0;
@@ -104,17 +110,23 @@ public:
         if (!active()) return 0.f;
         const unsigned j = pos_ % lag_;
         float v = cycle_[j];
-        if (pos_ < join) v += step_ * (1.f - float(pos_ + 1) / float(join));
-        else if (j < join) v += wrap_ * (1.f - float(j + 1) / float(join));
+        if (pos_ < join) v += start_.at(pos_);
+        else if (j < join) v += wrap_.at(j);
         ++pos_;
         return std::clamp(v, -peak_, peak_) * (1.f - float(pos_) / float(length_));
     }
 
 private:
     using Past = std::array<float, memory>;
-    void stop() noexcept { length_ = pos_ = 0; }
-    void put(float x, float have) noexcept {
+    // Two pieces of sound that do not fit: the difference between the end of
+    // one and where the other would have begun, given up over its first frames.
+    struct Joint {
+        float level{};
+        float at(unsigned i) const noexcept { return level * bend(1.f - float(i + 1) / float(join)); }
+    };
+    void put(float x, float have, float level) noexcept {
         past_[at_] = x;
+        level_[at_] = level;
         have_[at_] = have;
         at_ = at_ + 1 == memory ? 0 : at_ + 1;
         known_ += known_ < memory;
@@ -163,9 +175,10 @@ private:
         like = top > 0.5f;
         return at;
     }
-    Past past_{}, have_{};                // the last frames; have_: 1 original, 0 a hole
+    Past past_{}, have_{}, level_{};      // the last frames; have_: 1 original, 0 a hole; level_: how loud they were played
     std::array<float, maxLag> cycle_{};   // the cycle being repeated
-    float step_{}, wrap_{}, peak_{};
+    Joint start_{}, wrap_{};
+    float peak_{};
     unsigned at_{}, known_{};             // past_: where the next goes, how many are of this stream
     unsigned lag_{minLag}, length_{}, pos_{}, credit_{};
 };

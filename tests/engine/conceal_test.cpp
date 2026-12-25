@@ -217,6 +217,40 @@ void limits() {
         const auto r = q->read(64, 64, out.data(), 0, &tail, {64, conceal});
         expect(tail.has && r.gapAt == 64, "limits: a gap right after a stream's first, lost block is recorded, conceal " + std::to_string(conceal));
     }
+    // Never louder than it was played: a sound that was over before the fade-in
+    // let it through does not come back in full.
+    {
+        std::vector<float> hit(64 * 40, 0.f);
+        const std::size_t at = 64 * 20;
+        for (std::size_t i = 0; i < 64; ++i) hit[at + i] = float(0.5 * std::exp(-double(i) / 6) * std::cos(double(i)));
+        const auto y = play(hit, {}, 64, {64}, {64, 480}, nullptr, [&](U b) { return b == 21 || (b >= 10 && b < 20); });
+        float played = 0, filled = 0;
+        for (std::size_t i = at; i < at + 64; ++i) played = std::max(played, std::fabs(y[i]));
+        for (std::size_t i = at + 64; i < at + 128; ++i) filled = std::max(filled, std::fabs(y[i]));
+        std::printf("INFO limits: played %.4f after a fade-in, filled %.4f\n", double(played), double(filled));
+        expect(played > 0 && filled <= played, "limits: not louder than it was heard");
+    }
+    // Another stream of the sender, without a gap in between: the old one is
+    // not used, not even for the cross-fade. And no fill where it is muted.
+    for (const bool muted : {false, true}) {
+        auto q = std::make_unique<FrameQueue>();
+        q->reset(64);
+        FrameQueue::Tail tail{};
+        std::vector<float> loud(64, 0.4f), none(64, 0.f), out(64);
+        std::vector<std::uint8_t> mute(64, FrameQueue::mute);
+        Holes all{};
+        all.add(0, 64);
+        std::size_t filled = 0;
+        float peak = 0;
+        for (U b = 0; b < 40; ++b) {
+            const bool lost = b >= 30 && b < 32;
+            q->write(b, lost ? none.data() : loud.data(), true, 0, nullptr, Shortage::data, lost, lost ? all : Holes{}, !muted && b >= 30 ? 1 : 0);
+            const auto r = q->read(b * 64, 64, out.data(), 0, &tail, {64, 480, muted ? mute.data() : nullptr});
+            filled += r.concealed;
+            for (float v : out) if (lost) peak = std::max(peak, std::fabs(v));
+        }
+        expect(filled == 0 && peak == 0, muted ? "limits: muted frames are not filled" : "limits: nothing of the sender's stream before this one");
+    }
     // Only what the sender's stream gave goes into it, for as long as it was
     // played, and for no longer than 10 ms at once (APR-006).
     {
@@ -231,22 +265,23 @@ void limits() {
         };
         Concealer c;
         expect(fill(c, 480, 0) == 0, "limits: nothing played, nothing filled");
-        c.original(tone.data(), 100);
+        const auto play = [&c](const std::vector<float>& from, std::size_t n) { for (std::size_t i = 0; i < n; ++i) c.original(from[i]); };
+        play(tone, 100);
         expect(fill(c, 480, tone[99]) == 100, "limits: never more filled than was played");
-        c.original(tone.data(), 4000);
+        play(tone, 4000);
         expect(fill(c, 5000, tone[3999]) == Concealer::longest, "limits: at most 480 frames at once");
         U total = 0;
-        for (int i = 0; i < 1000; ++i) { c.original(tone.data(), 16); total += fill(c, 480, tone[15]); }
+        for (int i = 0; i < 1000; ++i) { play(tone, 16); total += fill(c, 480, tone[15]); }
         expect(total <= 16 * 1000, "limits: a stream that flaps gets one filled frame for each original one");
-        c.original(tone.data(), 4000);
+        play(tone, 4000);
         c.reset();
         expect(fill(c, 480, 0) == 0, "limits: nothing is left after a reset");
         // After the stream has stopped, an old cycle does not come back.
-        c.original(tone.data(), 4000);
+        play(tone, 4000);
         (void)fill(c, 480, tone[3999]);
         c.returned();
         const std::vector<float> quiet(64, 0.f);
-        c.original(quiet.data(), quiet.size());
+        play(quiet, quiet.size());
         c.begin(480, 0);
         float peak = 0;
         while (c.active()) peak = std::max(peak, std::fabs(c.next()));

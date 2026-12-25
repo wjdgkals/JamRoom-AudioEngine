@@ -54,9 +54,13 @@ struct StereoOutputView { float* left{}; float* right{}; std::size_t frames{}; }
 // Authorization, heartbeat, asynchronous commands and driver commits belong to later stages.
 // supplyOut (APR-002): the caller knows that no source is ready only because a
 // participant's running stream is briefly out (not removed, not faulty).
-// outBefore (APR-006): how many frames at the end of the block before were
-// without any source already; they count in the hold that begins now.
-struct OutputControl { bool permitted{}; std::uint64_t recoverRevision{}; bool supplyOut{}; std::uint32_t outBefore{}; };
+// APR-006, all 0 unless the caller conceals: outBefore, how many frames at the
+// end of the block before were without any source already (the outage began
+// there); out, how many frames of this block are concealment and nothing else,
+// although another part of it has a source: they are charged to the hold's
+// budget; lost, how many have a source
+// but nothing of its own to play: they do not refill it.
+struct OutputControl { bool permitted{}; std::uint64_t recoverRevision{}; bool supplyOut{}; std::uint32_t outBefore{}, out{}, lost{}; };
 
 // APR-002, off by default (maxFrames 0). An output that is already open and
 // loses every source to a brief supply outage stays open and silent (`held`)
@@ -138,6 +142,12 @@ public:
 
     // Consumer quiescent. Applies from the next explicit recovery on.
     void setSupplyHold(SupplyHold hold) noexcept { hold_ = hold; holdUsed_ = std::uint64_t(hold.maxFrames) * hold.refill; heldFor_ = 0; }
+
+    // Consumer, between process calls: frames the budget still allows.
+    std::uint64_t supplyLeft() const noexcept {
+        const auto all = std::uint64_t(hold_.maxFrames) * hold_.refill;
+        return hold_.refill && all > holdUsed_ ? (all - holdUsed_) / hold_.refill : 0;
+    }
 
     // The only operations allowed concurrently with the single consumer.
     void stopOutput() noexcept;

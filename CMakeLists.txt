@@ -109,7 +109,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         add_executable(${suite} tests/core/${suite}.cpp)
         target_link_libraries(${suite} PRIVATE jamroom_audio_core Threads::Threads)
     endforeach()
-    foreach(s timing capacity generations races loss handoff allocation)
+    foreach(s fill timing capacity generations races loss handoff allocation)
         add_test(NAME control_${s} COMMAND control_state ${s})
     endforeach()
     add_test(NAME control_client_lifecycle COMMAND control_client)
@@ -197,7 +197,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               conceal-resync-256 conceal-resync-128 conceal-resync-64 conceal-resync-mix-256 conceal-resync-mix-128 conceal-resync-mix-64
               conceal-sizes-64-256 conceal-sizes-128-256 conceal-sizes-256-128 conceal-sizes-256-64
               fill-return-256 fill-return-128 fill-return-64 fill-repeat fill-long fill-stop fill-fault fill-revoke fill-leave  # APR-006
-              fill-again fill-variable fill-both fill-options
+              fill-again fill-variable fill-both fill-options fill-flap fill-rate fill-restart
+              fill-takeover fill-budget fill-account
               backlog multi lastone variable-gap allout silence silence-all reuse-gap stop-resync restart-gap
               lastone-plain pair-gap pair-stall pair-hold slack-hold slack-stall slack-limit slack-other guard-dose  # BL-001
               guard-step defaults  # APR-003

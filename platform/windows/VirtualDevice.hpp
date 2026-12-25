@@ -28,10 +28,9 @@ struct Packet {
     // (its participant is still there). False: no ready slot locks at once.
     bool supplyOut{};
     // APR-006: the frames at the start of a slot that is not ready which carry
-    // concealment (SourceBlock::filled), and how many frames at the end of the
-    // callback before were without any source (OutputControl::outBefore).
+    // concealment (SourceBlock::filled), and OutputControl's outBefore, out, lost.
     std::array<std::size_t, packetSources> fill{};
-    std::uint32_t outBefore{};
+    std::uint32_t outBefore{}, out{}, lost{};
     // Stage 4.5.4c: the participant whose PCM is in a slot (0: unknown, no change).
     std::array<std::uint64_t, packetSources> who{};
 };
@@ -135,6 +134,8 @@ public:
     // host adapter that copies into driver memory after callback() returns.
     [[nodiscard]] bool stillDeliverable() const noexcept { return control_.canDeliver(last_); }
     void lockOutput() noexcept { core_.stopOutput(); }
+    // Callback thread, between callbacks: AudioCore::supplyLeft().
+    std::uint64_t supplyLeft() const noexcept { return core_.supplyLeft(); }
     // Callback thread: frames of the last block that were concealment in a held output.
     std::size_t filledFrames() const noexcept { return last_.audio.filledFrames; }
     // Callback thread: safety revision of the block the last checks were made
@@ -179,7 +180,7 @@ public:
         // a fresh deadline may never resubmit its PCM.
         const bool onTime = clock_.now(clock_.data) < packet.deadlineUs;
         const auto block = control_.process(stamp, {sources, sources_},
-            {out.left.data(), out.right.data(), n}, onTime, anyReady, {}, {}, packet.supplyOut && !anyReady, packet.outBefore);
+            {out.left.data(), out.right.data(), n}, onTime, anyReady, {}, {}, {packet.supplyOut && !anyReady, packet.outBefore, packet.out, packet.lost});
         last_ = block;
         const auto status = block.audio.status;
         if (beforeSubmit) beforeSubmit(data);

@@ -404,6 +404,11 @@ void supplyFill() {
     CHECK(lose(fill, 0, out) == BlockStatus::held && lose(fill, 0, out) == BlockStatus::held);
     CHECK(lose(fill, 0, out) == BlockStatus::noReadySources && play() == BlockStatus::locked);
     CHECK(lose(fill, 0, out) == BlockStatus::noReadySources);
+    // A return after the core cut the concealment off is one from silence.
+    CHECK(play(rig.recover()) == BlockStatus::rendered);
+    CHECK(lose(fill, 4, out) == BlockStatus::held && lose(fill, 2, out) == BlockStatus::held && lose(fill, 0, out) == BlockStatus::held);
+    CHECK(play() == BlockStatus::rendered && rig.left[0] == 0.0625f);
+    rig.core.stopOutput();
     // Only a block that plays makes a new outage; there is no new budget.
     CHECK(play(rig.recover()) == BlockStatus::rendered);
     CHECK(lose(fill, 4, out) == BlockStatus::held && lose(off, 0, out) == BlockStatus::held);
@@ -414,10 +419,19 @@ void supplyFill() {
     CHECK(rig.left[0] == 0.25f);  // back from concealment: the caller cross-fades
     CHECK(lose(fill, 4, out) == BlockStatus::held && play() == BlockStatus::rendered);
     CHECK(lose(fill, 0, out) == BlockStatus::noReadySources);  // 16 used, 3 given back: 13 + 4 is too much
-    // What was out in the block before counts, for both limits: 3 + 4 + 4 + 4 = 15 of 16.
-    CHECK(play(rig.recover()) == BlockStatus::rendered);
+    // What was out at the end of the block before counts, for both limits: 3 + 4 + 4 + 4 = 15 of 16.
+    CHECK(play(rig.recover()) == BlockStatus::rendered && rig.core.supplyLeft() == 16);
+    CHECK(play({true, 0, false, 0, 3}) == BlockStatus::rendered && rig.core.supplyLeft() == 13);
     CHECK(lose(fill, 3, {true, 0, true, 3}) == BlockStatus::held && lose(fill, 0, {true, 0, true, 3}) == BlockStatus::held);
     CHECK(lose(fill, 0, out) == BlockStatus::held && lose(fill, 0, out) == BlockStatus::noReadySources);
+    // Blocks that play in part never lock, but they use the budget up; lost
+    // blocks leave it as it is, whole ones refill it.
+    CHECK(play(rig.recover()) == BlockStatus::rendered);
+    for (int i = 0; i < 20; ++i) CHECK(play({true, 0, false, 0, 2}) == BlockStatus::rendered);
+    CHECK(rig.core.supplyLeft() == 0);
+    CHECK(play({true, 0, false, 0, 0, 4}) == BlockStatus::rendered && rig.core.supplyLeft() == 0);
+    CHECK(play() == BlockStatus::rendered && rig.core.supplyLeft() == 1);
+    CHECK(lose(fill, 0, out) == BlockStatus::noReadySources);
     // Stop, permission lost, participant gone: silent at once.
     for (int how = 0; how < 3; ++how) {
         CHECK(play(rig.recover()) == BlockStatus::rendered && lose(fill, 4, out) == BlockStatus::held);

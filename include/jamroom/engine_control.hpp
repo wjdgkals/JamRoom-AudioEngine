@@ -64,6 +64,9 @@ struct ControlledBlock {
     Authority authority{};
 };
 
+// APR-002, APR-006: OutputControl's fields of the same names.
+struct SupplyState { bool supplyOut{}; std::uint32_t outBefore{}, out{}, lost{}; };
+
 // One serialized non-RT owner and one RT consumer. Core preparation and source
 // registration/removal require a quiescent consumer. Calling core.process
 // separately while under this control bypasses the contract.
@@ -83,8 +86,7 @@ public:
     [[nodiscard]] ControlledBlock process(BlockStamp stamp, SourceBlockView sources,
                                           StereoOutputView out, bool outputPermission,
                                           bool recoveryReady = true, PostMixTap tap = {},
-                                          CompletionTap completionTap = {}, bool supplyOut = false,
-                                          std::uint32_t outBefore = 0) noexcept;
+                                          CompletionTap completionTap = {}, SupplyState supply = {}) noexcept;
     // Last software check before mock/device submission. The caller must
     // substitute silence when false and handle post-handoff device latency.
     [[nodiscard]] bool canDeliver(const ControlledBlock& block) const noexcept;

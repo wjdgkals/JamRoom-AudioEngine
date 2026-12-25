@@ -294,7 +294,7 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         // deadline or fault since moved the revision on and is never undone.
         const auto revision = safetyRevision();
         const std::uint64_t before = heldFor_ ? heldFor_ : control.outBefore;
-        const auto used = holdUsed_ + (stamp.frames + (heldFor_ ? 0 : before)) * hold_.refill;
+        const auto used = holdUsed_ + std::uint64_t(stamp.frames) * hold_.refill;
         if (openRevision_ == revision && revision == initialRevision && revision != 0
             && used <= std::uint64_t(hold_.maxFrames) * hold_.refill
             && (!hooks.gate || hooks.gate(hooks.data, false)) && safetyRevision() == revision) {
@@ -376,7 +376,9 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
     }
     openRevision_ = revision;
     heldFor_ = 0;
-    holdUsed_ = recovery ? 0 : holdUsed_ - std::min<std::uint64_t>(holdUsed_, stamp.frames);
+    const std::uint64_t out_ = std::min<std::uint64_t>(control.out, stamp.frames), played = stamp.frames - std::min<std::uint64_t>(stamp.frames, out_ + control.lost);
+    holdUsed_ = recovery ? 0 : holdUsed_ - std::min(holdUsed_, played);
+    holdUsed_ = std::min(holdUsed_ + out_ * hold_.refill, std::uint64_t(hold_.maxFrames) * hold_.refill);
     report.status = BlockStatus::rendered;
     return report;
 }

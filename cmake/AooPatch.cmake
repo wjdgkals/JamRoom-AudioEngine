@@ -213,6 +213,8 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     # stand for blocks that never came, too.
     jae_aoo_replace("            i.channel = channel_;\n            infoqueue_.write(i);\n\n            count++;" "            i.channel = channel_ + jamroomMark; // JamRoom BL-014\n            infoqueue_.write(i);\n\n            count++;")
     jae_aoo_replace("                    i.channel = channel_;\n                    infoqueue_.write(i);\n\n                    count++;" "                    i.channel = channel_ + jamroomMark; // JamRoom BL-014\n                    infoqueue_.write(i);\n\n                    count++;")
+    # APR-006: so do those a new stream starts with.
+    jae_aoo_replace("            // push nominal samplerate + default channel (0)\n            block_info i;\n            i.sr = decoder_->samplerate();\n            i.channel = 0;" "            // push nominal samplerate + default channel (0)\n            block_info i;\n            i.sr = decoder_->samplerate();\n            i.channel = jamroomMark; // JamRoom APR-006")
     # The overrun path counted the queue after emptying it: no loss was reported.
     jae_aoo_replace("                blockqueue_.clear();\n                ack_list_.clear();\n"
                     "                streamstate_.add_lost(blockqueue_.size()); // JamRoom APR-005\n                blockqueue_.clear();\n                ack_list_.clear();\n")

@@ -227,7 +227,6 @@ public:
         // With a tail, once the stream has played: frames without an original
         // that stayed silent; those filled in a gap (of `concealed`).
         std::size_t silent{}, gapFilled{};
-        std::size_t trailing{};  // frames at the end that were not played
         // BL-010 (report only, with a tail): where a stream that has played
         // stopped (first time in this read) and why, and where it last came back.
         static constexpr U none = ~U(0);
@@ -239,6 +238,7 @@ public:
     struct Shape {
         unsigned ramp{};     // fade-in frames when PCM plays after any unplayed frame (0: off)
         unsigned conceal{};  // BL-014: fill at most this many frames that have no original (0: off)
+        std::uint8_t* marks{};  // APR-006: per frame of this read; `mute`: not even these. Filled ones are marked
     };
     struct Tail {
         U epoch{~U(0)};      // participant incarnation the tail belongs to
@@ -248,7 +248,9 @@ public:
         // BL-014, shape.conceal only: the original is missing (a gap, or a lost
         // block while the stream goes on), and the sound that takes its place.
         bool missing{true};
+        bool cross{};  // the fade-in going on comes from `fill`
         float last{};  // what the device was given last
+        unsigned stream{};  // the sender's stream that `fill` knows
         Concealer fill{};
     };
 
@@ -264,7 +266,7 @@ public:
     // Writer: PCM for output frames [b*B, (b+1)*B).
     // `ahead`: frames between the device's read position and this block's
     // start (queue occupancy at write time; 0 if late).
-    Write write(U b, const float* pcm, bool playing, U inc = 0, U* ahead = nullptr, Shortage why = Shortage::data, bool zeroed = false, const Holes& holes = Holes{}) noexcept {
+    Write write(U b, const float* pcm, bool playing, U inc = 0, U* ahead = nullptr, Shortage why = Shortage::data, bool zeroed = false, const Holes& holes = Holes{}, unsigned stream = 0) noexcept {
         const U pos = b * block_;
         const U consumed = consumed_.load(std::memory_order_acquire);
         if (ahead) *ahead = pos > consumed ? pos - consumed : 0;
@@ -279,6 +281,7 @@ public:
         s.why = why;
         s.zeroed = zeroed;
         s.holes = holes;
+        s.stream = stream;
         s.word.store(word(b, inc, ready), std::memory_order_release);
         return Write::ok;
     }
@@ -290,6 +293,30 @@ public:
     // fading to zero over at most shape.conceal frames, and the first
     // originals after them are cross-faded in.
     Read read(U pos, std::size_t n, float* out, U inc = 0) noexcept { return read(pos, n, out, inc, nullptr, Shape{0, 0}); }
+    // Before read(): marks which of its frames this participant plays and
+    // which of them are originals, not lost ones.
+    enum : std::uint8_t { plays = 1, original = 2, filled = 4, mute = 8 };
+    void mark(U pos, std::size_t n, U inc, std::uint8_t* m) noexcept {
+        for (std::size_t done = 0, take = 0; done < n; done += take) {
+            const U b = (pos + done) / block_;
+            const std::size_t off = std::size_t(pos + done - b * block_);
+            take = std::min(n - done, block_ - off);
+            auto& s = slot_[b % slots];
+            U w = word(b, inc, ready);
+            if (!s.word.compare_exchange_strong(w, word(b, inc, reading), std::memory_order_acq_rel)) continue;
+            const bool play = s.playing;
+            const Holes holes = s.holes;
+            s.word.store(word(b, inc, ready), std::memory_order_release);
+            if (!play) continue;
+            std::size_t at = off;
+            const auto on = [&](std::size_t to, std::uint8_t v) { for (; at < to; ++at) m[done + at - off] |= v; };
+            for (unsigned i = 0; i < holes.n; ++i) {
+                on(std::clamp<std::size_t>(holes.at[i].from, at, off + take), plays | original);
+                on(std::clamp<std::size_t>(holes.at[i].to, at, off + take), plays);
+            }
+            on(off + take, plays | original);
+        }
+    }
     Read read(U pos, std::size_t n, float* out, U inc, Tail* tail, Shape shape) noexcept {
         Read r{};
         std::size_t done = 0;
@@ -304,10 +331,12 @@ public:
             Shortage why = Shortage::notWritten;
             Holes holes{};
             bool zeros = false;
+            unsigned stream = 0;
             if (s.word.compare_exchange_strong(w, word(b, inc, reading), std::memory_order_acq_rel)) {
                 play = s.playing;
                 why = s.why;
                 if (tail && shape.conceal) holes = s.holes;
+                stream = s.stream;
                 zeros = play && s.zeroed;
                 r.zeroed += zeros ? take : 0;
                 if (play) std::memcpy(out + done, s.pcm.data() + off, take * sizeof(float));
@@ -327,6 +356,7 @@ public:
                 }
                 if (shape.conceal) {
                     if (play && tail->gap) tail->fill.returned();
+                    if (play && stream != std::exchange(tail->stream, play ? stream : tail->stream)) tail->fill.reset();
                     tail->gap = !play;
                     tail->has |= play;
                     std::size_t at = off;  // the block's frames up to here are done
@@ -335,18 +365,17 @@ public:
                     for (unsigned i = 0; i < holes.n; ++i) {
                         const std::size_t from = std::clamp<std::size_t>(holes.at[i].from, at, off + take), to = std::clamp<std::size_t>(holes.at[i].to, from, off + take);
                         keepOriginal(*tail, x + at, from - at, shape, r);
-                        fillMissing(*tail, x + from, to - from, shape, r);
+                        fillMissing(*tail, x + from, to - from, shape, r, done + from - off);
                         at = to;
                     }
                     if (play) keepOriginal(*tail, x + at, off + take - at, shape, r);
-                    else r.gapFilled += fillMissing(*tail, out + done, take, shape, r);
+                    else r.gapFilled += fillMissing(*tail, out + done, take, shape, r, done);
                 } else {
                     r.silent += tail->has && (!play || zeros) ? take : 0;
                     if (play) shapePlayed(*tail, out + done, take, shape, r);
                     else tail->gap = true;
                 }
             }
-            r.trailing = play ? 0 : r.trailing + take;
             done += take;
         }
         consumed_.store(pos + n, std::memory_order_release);
@@ -374,30 +403,38 @@ private:
         if (t.missing) {
             t.missing = false;
             t.rampLeft = shape.ramp;
+            t.cross = t.fill.active();  // from silence: the ramp without concealment
             r.ramps += shape.ramp > 0;
         }
-        t.fill.original(x, n);  // before the cross-fade changes them
-        for (std::size_t i = 0; i < n && t.rampLeft; ++i, --t.rampLeft) {
-            const float w = float(shape.ramp - t.rampLeft + 1) / float(shape.ramp);
+        std::size_t i = 0;
+        for (; i < n && t.rampLeft; ++i, --t.rampLeft) {
+            float w = float(shape.ramp - t.rampLeft + 1) / float(shape.ramp);
+            if (t.cross) w = Concealer::bend(w);
+            t.fill.original(x[i], w);  // before the cross-fade changes it
             x[i] = x[i] * w + t.fill.next() * (1.f - w);
         }
+        for (; i < n; ++i) t.fill.original(x[i]);
         t.last = x[n - 1];
     }
     // Returns how many frames were filled.
-    static std::size_t fillMissing(Tail& t, float* x, std::size_t n, Shape shape, Read& r) noexcept {
+    static std::size_t fillMissing(Tail& t, float* x, std::size_t n, Shape shape, Read& r, std::size_t at) noexcept {  // at: in this read
         if (!n) return 0;
         if (!t.missing && t.has) t.fill.begin(shape.conceal, t.last);
         t.missing = true;
-        std::size_t filled = 0;
+        std::size_t sounding = 0;
         for (std::size_t i = 0; i < n; ++i) {
-            filled += t.fill.active();
+            if (shape.marks && shape.marks[at + i] & mute) t.fill.stop();
+            if (t.fill.active()) {
+                ++sounding;
+                if (shape.marks) shape.marks[at + i] |= filled;
+            }
             x[i] = t.fill.next();
         }
-        t.fill.missing(n, filled);
+        t.fill.missing(n, sounding);
         t.last = x[n - 1];
-        r.concealed += filled;
-        r.silent += t.has ? n - filled : 0;
-        return filled;
+        r.concealed += sounding;
+        r.silent += t.has ? n - sounding : 0;
+        return sounding;
     }
     static U word(U b, U inc, U state) noexcept { return ((inc & 0xFFFF) << 48) | ((b & blockMask) << 2) | state; }
     struct Slot {
@@ -407,6 +444,7 @@ private:
         Shortage why{};  // !playing: what the stream lacked
         bool zeroed{};   // a lost block
         Holes holes{};   // BL-014: where the zeros are
+        unsigned stream{};  // APR-006: counts the streams this participant has started
     };
     std::array<Slot, slots> slot_{};
     std::size_t block_{256};
@@ -947,7 +985,7 @@ struct Outage {
     unsigned slot{};
     Shortage why{};       // what was missing when it began
     U from{}, frames{};   // device output position, length
-    U silent{};           // frames of it (whole callbacks) in which no participant played
+    U silent{};           // frames of it (whole callbacks) in which no participant played, and no concealment either (APR-006)
     U filled{};           // APR-006: frames of it that carried concealment; the rest of `frames` was silent for this participant
     bool heard{};         // the output was open during it
     Result result{};
@@ -1165,7 +1203,6 @@ public:
         request_ = request;
         const auto e = session_.open(request);
         if (e != OpenError::none) return e;
-        rate_ = session_.negotiated().rate;
         if (!setupAoo()) {
             session_.close();
             freeAoo();
@@ -1488,6 +1525,7 @@ private:
         int zeros{};    // frames of lost blocks taken from AOO, less those handed on as `zeroed` blocks
         std::array<std::pair<int, int>, 8> holes{};  // BL-014: where they are, in frames from the start of the sink's next output
         unsigned holesN{};
+        unsigned streams{};  // APR-006: how many the sender has started
         int32_t needSeq{};
         double needUs{}, marginMin{};
         U needSteps{}, marginTicks{};
@@ -1531,8 +1569,7 @@ private:
         bool outOpen{};
         U outEnds{}, outTo{};
         // APR-006 device thread: filled, of these in a gap, and silent frames of
-        // a callback without any original. Whether they were heard is known one
-        // callback later.
+        // the last callback, until it is known whether it was heard (settle).
         U duringFilled{}, duringGap{}, duringSilent{};
     };
     struct Held {
@@ -1664,7 +1701,7 @@ private:
         sl.stats.playing.fetch_add(playing, std::memory_order_relaxed);
         if (trace_ && i == 0) trace_->log[trace::produced].add(trace::nowNs(), sl.k, trace_->produced.add(pcm, cfg_.block));
         U ahead = 0;
-        const auto w = sl.queue.write(sl.k + cfg_.lead, pcm, playing, sl.rxSeen, &ahead, why, zeroed, holes);
+        const auto w = sl.queue.write(sl.k + cfg_.lead, pcm, playing, sl.rxSeen, &ahead, why, zeroed, holes, sl.streams);
         if (w == FrameQueue::Write::ok) {
             sl.stats.aheadSum.fetch_add(ahead, std::memory_order_relaxed);
             sl.stats.aheadN.fetch_add(1, std::memory_order_relaxed);
@@ -2026,6 +2063,7 @@ private:
             const auto* e = reinterpret_cast<const aoo_sink_event*>(ev[i]);
             switch (ev[i]->type) {
             case AOO_SOURCE_ADD_EVENT: sl.srcId = e->id; break;
+            case AOO_SOURCE_FORMAT_EVENT: ++sl.streams; break;  // the sender started a new stream
             case AOO_SOURCE_STATE_EVENT:
                 (reinterpret_cast<const aoo_source_state_event*>(ev[i])->state == AOO_SOURCE_STATE_PLAY ? st.aooPlay : st.aooStop)
                     .fetch_add(1, std::memory_order_relaxed);
@@ -2420,7 +2458,7 @@ private:
     // One slot's read of the callback [begin, end).
     void trackOutage(unsigned i, Slot& sl, const FrameQueue::Read& r, U who, U begin, U end) noexcept {
         if (!sl.outOpen && r.gapAt == FrameQueue::Read::none && !(sl.tail.has && sl.tail.gap)) return;
-        const U filled = r.played ? r.gapFilled : 0;  // else: during*
+        const U filled = r.played ? r.gapFilled : 0;  // else: settle
         if (sl.outOpen) sl.out.filled += filled;
         const bool open = session_.delivering();  // after the previous callback
         if (sl.outOpen) {
@@ -2454,8 +2492,20 @@ private:
         // Over within this very callback (larger than a block).
         if (!sl.tail.gap) endOutage(sl, Outage::Result::resumed, r.backAt);
     }
+    // What the last callback counted for this participant, if it was heard:
+    // whether the core and the device let it through is known only afterwards.
+    void settle(Slot& sl) noexcept {
+        if (session_.delivering()) {
+            sl.stats.framesConcealed.fetch_add(sl.duringFilled, std::memory_order_relaxed);
+            sl.stats.framesSilent.fetch_add(sl.duringSilent, std::memory_order_relaxed);
+            if (sl.outOpen) sl.out.filled += sl.duringGap;
+            if (sl.outOpen) sl.out.silent -= std::min(sl.out.silent, heldFill_);
+        }
+        sl.duringFilled = sl.duringGap = sl.duringSilent = 0;
+    }
     // Owner, no callback can run: the device is closed.
     void endOutages() noexcept {
+        for (auto& sl : *slots_) settle(sl);
         for (auto& sl : *slots_) endOutage(sl, Outage::Result::closed, sl.outTo);
     }
     static void fillThunk(void* p, Packet& packet, std::size_t n) noexcept { static_cast<P2Engine*>(p)->fill(packet, n); }
@@ -2466,7 +2516,29 @@ private:
         const U pos = packet.stamp.firstFrame;
         bool anyReady = false, supplyOut = false;
         const bool open = session_.outputOpen();
-        U trailing = n;
+        auto shape = shape_;
+        if (shape.conceal) {
+            // APR-006: where nobody plays, concealment is heard only within a
+            // hold's budget, also in a callback that has an original elsewhere.
+            // None of that (of supplyOut's kind or not) in one without a hold.
+            std::fill_n(marks_.begin(), n, std::uint8_t(0));
+            for (unsigned i = 0; i < cfg_.peers; ++i) {
+                auto& sl = (*slots_)[i];
+                if (const U c = sl.ctl.load(std::memory_order_acquire); PeerState(c & 3) == PeerState::active) sl.queue.mark(pos, n, c >> 2, marks_.data());
+            }
+            U left = cfg_.recovery.supplyHoldMs ? session_.supplyLeft() : 0, trailing = 0;
+            for (std::size_t f = 0; f < n; ++f) {
+                const bool nobody = marks_[f] == 0;
+                packet.lost += marks_[f] == FrameQueue::plays;
+                trailing = nobody ? trailing + 1 : 0;
+                if (nobody && !left) marks_[f] = FrameQueue::mute;
+                left -= nobody && left;
+            }
+            shape.marks = marks_.data();
+            packet.outBefore = std::uint32_t(trailing_);
+            trailing_ = trailing < n ? trailing : 0;
+        }
+        U heldFill = 0;
         U mask = 0;  // bit i: slot i played the whole callback; 8+i: some frame unplayed; 16+i: concealed
         U present = 0, missing = 0;
         bool partial = false;
@@ -2476,14 +2548,8 @@ private:
             const U c = sl.ctl.load(std::memory_order_acquire);
             packet.ready[i] = false;
             packet.who[i] = 0;
-            if (open) {  // the callback before was heard
-                sl.stats.framesConcealed.fetch_add(sl.duringFilled, std::memory_order_relaxed);
-                sl.stats.framesSilent.fetch_add(sl.duringSilent, std::memory_order_relaxed);
-                if (sl.outOpen) sl.out.filled += sl.duringGap;
-            } else {  // APR-006: nothing played before a Stop, lock or fault is used after it
-                sl.tail.fill.reset();
-            }
-            sl.duringFilled = sl.duringGap = sl.duringSilent = 0;
+            settle(sl);
+            if (!open) sl.tail.fill.reset();  // APR-006: nothing played before a Stop, lock or fault is used after it
             if (PeerState(c & 3) != PeerState::active) {
                 sl.tail.fill.reset();
                 endOutage(sl, Outage::Result::left, pos);
@@ -2498,7 +2564,8 @@ private:
                 sl.tail.epoch = c >> 2;
                 sl.unplayed = 0;
             }
-            const auto r = sl.queue.read(pos, n, plane, c >> 2, &sl.tail, shape_);
+            const auto r = sl.queue.read(pos, n, plane, c >> 2, &sl.tail, shape);
+            if (!open) sl.tail.fill.reset();  // nor what is not (fully) heard now
             // The slot changed while it was read (removed and reused within
             // one callback): play nothing from it this callback.
             if (sl.ctl.load(std::memory_order_acquire) != c) {
@@ -2510,7 +2577,6 @@ private:
             // Concealment alone: the core mixes it beside a ready participant
             // or into a held output (APR-006), and else drops it.
             packet.fill[i] = packet.ready[i] ? 0 : r.concealed;
-            trailing = std::min<U>(trailing, r.trailing);
             packet.who[i] = who;  // a new participant gets a fresh core source (VirtualDevice::renew)
             anyReady |= packet.ready[i];
             // APR-002: out for no longer than a hold may last. A stream that
@@ -2530,25 +2596,19 @@ private:
             sl.stats.framesPlayed.fetch_add(r.played - r.zeroed, std::memory_order_relaxed);
             sl.stats.framesZeroed.fetch_add(r.zeroed, std::memory_order_relaxed);
             sl.stats.framesHeld.fetch_add(r.held, std::memory_order_relaxed);
-            if (packet.ready[i]) {
-                sl.stats.framesConcealed.fetch_add(r.concealed, std::memory_order_relaxed);
-                sl.stats.framesSilent.fetch_add(open ? r.silent : 0, std::memory_order_relaxed);
-            } else {
-                sl.duringFilled = r.concealed;
-                sl.duringGap = r.gapFilled;
-                sl.duringSilent = r.silent;
-            }
+            sl.duringFilled = r.concealed;
+            sl.duringSilent = r.silent;
+            sl.duringGap = r.played ? 0 : r.gapFilled;  // else: trackOutage
+            if (!packet.ready[i]) heldFill = std::max<U>(heldFill, r.concealed);
             sl.stats.ramps.fetch_add(r.ramps, std::memory_order_relaxed);
         }
         if (!anyReady)
             for (unsigned i = 0; i < cfg_.peers; ++i) (*slots_)[i].out.silent += (*slots_)[i].outOpen ? n : 0;
+        heldFill_ = anyReady ? 0 : heldFill;
+        for (std::size_t f = 0; shape.conceal && f < n; ++f) packet.out += marks_[f] == FrameQueue::filled;  // nobody plays there
         // APR-002: a participant that has played and is still in its slot is
         // out; a removed or never heard one is not a brief outage.
         packet.supplyOut = !anyReady && supplyOut;
-        // APR-006: the hold's budget includes the end of the callback before,
-        // when that already had no original of anyone but concealment.
-        packet.outBefore = !anyReady && shape_.conceal ? std::uint32_t(trailing_) : 0;
-        trailing_ = anyReady ? trailing : 0;
         if (trace_) trace_->log[trace::pushed].add(trace::nowNs(), pos, mask);  // 4.5.5e diagnostics: per-slot play mask
         stats_.notReady.fetch_add(!anyReady, std::memory_order_relaxed);
         stats_.partial.fetch_add(partial, std::memory_order_relaxed);
@@ -2576,6 +2636,8 @@ private:
     }
     static void resetThunk(void* p) noexcept { static_cast<P2Engine*>(p)->resetDevice(); }
     void resetDevice() noexcept {  // DeviceSession::open, callbacks quiescent
+        rate_ = session_.negotiated().rate;  // before the first callback, which reads both
+        if (shape_.conceal) shape_.conceal = std::clamp(unsigned(rate_ / 100), 1u, cfg_.recovery.concealFrames);  // APR-006: 10 ms at any rate
         endOutages();
         for (auto& sl : *slots_) {
             sl.queue.reset(cfg_.block);
@@ -2583,7 +2645,7 @@ private:
             sl.unplayed = 0;
             sl.duringFilled = sl.duringGap = sl.duringSilent = 0;
         }
-        trailing_ = 0;
+        trailing_ = heldFill_ = 0;
         input_.reset();
         captured_.store(0, std::memory_order_release);
         callbackGcd_.store(0, std::memory_order_relaxed);
@@ -2613,7 +2675,10 @@ private:
     std::atomic<U> captured_{0}, lastCallback_{256};
     std::atomic<U> callbackGcd_{0};  // BL-001: common divisor of the callback sizes since open
     U synthFrame_{};
-    U trailing_{};  // APR-006: frames at the end of the last callback in which nobody played, after somebody did
+    // APR-006: frames at the end of the last callback in which nobody played,
+    // after somebody did; frames of it that were concealment alone (a hold).
+    U trailing_{}, heldFill_{};
+    std::array<std::uint8_t, maxFrames> marks_{};
     // owner / workers (workers own their part while running)
     std::thread txThread_, rxThread_;
     std::atomic<bool> quit_{false};

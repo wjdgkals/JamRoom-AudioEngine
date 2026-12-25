@@ -323,6 +323,7 @@ public:
     std::uint64_t supplyHolds() const noexcept { return holds_.load(std::memory_order_relaxed); }
     std::uint64_t supplyHeldFrames() const noexcept { return heldFrames_.load(std::memory_order_relaxed); }
     // APR-006: those of the held frames that were concealment, not silence.
+    std::uint64_t supplyLeft() const noexcept { return device_.supplyLeft(); }  // driver thread (fill): frames the budget still allows
     std::uint64_t supplyFilledFrames() const noexcept { return filledFrames_.load(std::memory_order_relaxed); }
     std::size_t sources() const noexcept { return sources_; }
     SourceHandle source(std::size_t slot) const noexcept { return device_.source(slot); }
@@ -463,7 +464,7 @@ private:
         position_ += n;
         for (std::size_t s = 0; s < sources_; ++s) { packet_.ready[s] = false; packet_.fill[s] = 0; }
         packet_.supplyOut = false;
-        packet_.outBefore = 0;
+        packet_.outBefore = packet_.out = packet_.lost = 0;
         packet_.deadlineUs = start + n * 1000000ULL / static_cast<std::uint64_t>(negotiated_.rate);
         if (feed_.fill && n <= maxFrames) feed_.fill(feed_.data, packet_, n);
         const auto revision = device_.revision();

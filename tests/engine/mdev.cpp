@@ -60,6 +60,7 @@ public:
     // sample clock runs at 48000 (1 + ppm(t) 1e-6) against virtual time:
     // ppm(t) = ppm + ppmSlope t + ppmSine sin(2 pi t / ppmPeriod), t in s.
     double ppm{}, ppmSlope{}, ppmSine{}, ppmPeriod{600};
+    double rate{48000};  // APR-006: nominal (sec() and the analysis count at 48000)
     U jitterUs{};  // callback entry up to this late (the frames are not)
     struct Stall { double at, ms; };
     std::vector<Stall> stalls;  // no callback in [at, at + ms)
@@ -73,7 +74,7 @@ public:
     bool open(const DeviceRequest& r, Negotiated& a) override {
         unsigned cap = 0;
         for (auto n : sizes) cap = std::max(cap, n);
-        a = {48000, int(cap), 2, true, r.inputs == 0};
+        a = {rate, int(cap), 2, true, r.inputs == 0};
         a.inputs = r.inputs;
         a.exactInputs = true;
         return true;
@@ -82,13 +83,13 @@ public:
         sink_ = &s;
         unsigned cap = 0;
         for (auto n : sizes) cap = std::max(cap, n);
-        s.started(48000, int(cap));
+        s.started(rate, int(cap));
         j_ = pos_ = 0;
         origin = vnow;
         exact_ = double(vnow);
         // Output and input frames on the global axis: a reopened device
         // continues where the global clock is, not at its old position.
-        originFrame_ = U(double(vnow - g_t0) * 48000.0 / 1e6);
+        originFrame_ = U(double(vnow - g_t0) * rate / 1e6);
         if (!started_) inOffset = originFrame_;
         else inFrame_ = originFrame_ - inOffset;
         started_ = true;
@@ -135,7 +136,7 @@ public:
     double usPerFrame() const { return sched_.empty() ? 1e6 / 48000.0 : sched_.back().usPerFrame; }
     void tick() {
         const unsigned n = sizes[j_ % sizes.size()];
-        const double upf = 1e6 / (48000.0 * (1 + ppmAt(exact_) * 1e-6));
+        const double upf = 1e6 / (rate * (1 + ppmAt(exact_) * 1e-6));
         if (sched_.empty() || std::fabs(sched_.back().usPerFrame - upf) > 1e-12 ||
             std::fabs(sched_.back().us + double(originFrame_ + pos_ - sched_.back().frame) * upf - exact_) > 0.5)
             sched_.push_back({originFrame_ + pos_, exact_, upf});
@@ -363,7 +364,7 @@ struct Sim {
     U frame() const { return U(double(vnow - t0) * 48000.0 / 1e6); }
     bool open(std::size_t i) {
         auto& q = p[i];
-        DeviceRequest r{"manual", 48000, 0, 0, 1, 0, ""};
+        DeviceRequest r{"manual", unsigned(q.dev->rate), 0, 0, 1, 0, ""};
         if (q.eng->open(r) != OpenError::none) return false;
         q.opened = true;
         return true;
@@ -4469,10 +4470,7 @@ int main(int argc, char** argv) {
                 expect(on.lost > 10 && sameCounts(on, off) && off.concealed == 0 && early == 0, n + "the same blocks count as lost and nothing else changes");
                 // Two lost in a row can be longer than the 480 frames that are filled.
                 expect(on.concealed * 10 >= on.zeroed * 9 && on.concealed <= on.zeroed + on.lost * 4, n + "lost frames are filled, up to 10 ms at a time");
-                // What is left is a change of slope at the joints (conceal-resync), not a step.
-                float peak = 0;
-                for (U i = sec(9); i < sec(10.9); ++i) peak = std::max(peak, std::fabs(x[i]));
-                expect(bendOff > 100 * own && bendOn * 10 < bendOff && bendOn <= own + 4 * double(peak) / 64, n + "no step at either end of a lost block");
+                expect(bendOff > 100 * own && bendOn * 40 < bendOff && bendOn < 5 * own, n + "no step at either end of a lost block");
                 expect(errOn * 4 < errOff, n + "at least 6 dB nearer to what was sent");
             };
     // The largest curvature of listener 0's output: a step of size s gives s.
@@ -4529,9 +4527,7 @@ int main(int argc, char** argv) {
             std::printf("INFO %slost %llu, holes %llu, zeros %llu frames (counted %llu), left unfilled %llu, originals replaced %llu, bend %.4f (own %.4f)\n", n.c_str(), (unsigned long long)on.lost, (unsigned long long)holes,
                         (unsigned long long)zeros, (unsigned long long)on.zeroed, (unsigned long long)unfilled, (unsigned long long)replaced, left, own);
             expect(holes > 5 && sameCounts(on, off), n + "the same blocks count as lost");
-            float peak = 0;
-            for (U i = sec(9); i < sec(10.9); ++i) peak = std::max(peak, std::fabs(y[i]));
-            expect(unfilled <= holes && replaced <= 2 * holes && left <= own + 4 * double(peak) / 64, n + "filled where there is no original, and only there");
+            expect(unfilled <= holes && replaced <= 2 * holes && left < 5 * own, n + "filled where there is no original, and only there");
             expect(std::llabs((long long)on.zeroed - (long long)zeros) <= (long long)block, n + "zeros counted by their length");
         };
     // With clock differences, uneven callbacks, the queue options, loss and
@@ -4579,6 +4575,7 @@ int main(int argc, char** argv) {
         unsigned n{2};
         unsigned hold{500};
         Event fine{};
+        double rate{48000};
     };
     const auto chord = [](U at) {
         double v = 0;
@@ -4599,6 +4596,7 @@ int main(int argc, char** argv) {
         make(s, c.n - 1);
         s.p[1].dev->gen = chord;
         if (c.n > 2) s.p[2].dev->gen = [](U) { return 0.f; };
+        for (auto& q : s.p) q.dev->rate = c.rate;
         mesh(s, c.n);
         s.fine = c.fine;
         std::vector<std::size_t> all(c.n);
@@ -4666,7 +4664,8 @@ int main(int argc, char** argv) {
                 expect(on.holds == 1 && on.held == off.held && on.noReady == 0 && off.noReady == 0 && off.filled == 0, n + "the same hold, heard again without Recover");
                 expect(f.at.size() == 1 && longest <= 480 && longest > 470 && on.filled == 480 && !f.elsewhere, n + "10 ms from the first missing frame on, nothing else differs");
                 expect(f.loudest <= 1 && f.bend <= f.own + 4 * f.peak / 64, n + "not louder than before, no step");
-                expect(on.outages.size() == 1 && on.outages[0].recovered() && on.outages[0].filled == 480 && on.outages[0].frames == off.outages.at(0).frames && off.outages[0].filled == 0 &&
+                expect(on.outages.size() == 1 && on.outages[0].recovered() && on.outages[0].filled == 480 && on.outages[0].silent + 480 == on.outages[0].frames &&
+                           on.outages[0].frames == off.outages.at(0).frames && off.outages[0].filled == 0 && off.outages[0].silent == off.outages[0].frames &&
                            on.outages[0].from == f.at[0], n + "recorded: when, how long until it recovered, how much of it was filled");
                 expect(accounted(on, from, original, concealed, silent) && on.e().peerStats(0).framesPlayed == off.e().peerStats(0).framesPlayed && on.e().peerStats(0).framesZeroed == 0,
                        n + "original, filled and silent frames add up; what was filled is no original");
@@ -4733,14 +4732,14 @@ int main(int argc, char** argv) {
                 std::printf("INFO %sfilled %llu frames until then, %llu of the frames after sound, last end %s\n", n.c_str(), (unsigned long long)filledThen, (unsigned long long)sounding,
                             outputEndName(on.e().session().lastOutputEnd()));
                 expect(at && filledThen == blocks * 128 && sounding == 0 && on.filled == filledThen, n + "silent from the next callback on");
+                if (how == 0) expect(on.e().peerStats(0).framesConcealed == filledThen && on.outages.size() == 1 && on.outages[0].filled == filledThen && on.outages[0].lasting(), n + "what was heard of it is recorded");
                 expect(how == 0 ? back > 30000 : back == 0, n + (how == 0 ? "an explicit Recover brings the stream back" : "and it stays so"));
             }
         };
     // Stop while another participant is being filled, and Recover at once: the
     // one that plays is heard (it is silent here), the rest of the fill is not.
-    // And a slot taken over by somebody else never sounds of the one before.
     tests["fill-again"] = [goneRun] {
-        for (const bool atOnce : {true, false}) {
+        {
             GoneCase c;
             c.n = 3;
             c.rules = {{0, 11.0, 11.5, 1, 0}};
@@ -4753,16 +4752,114 @@ int main(int argc, char** argv) {
                 const auto& z = m.p[0].dev->left;
                 if (e.peerStats(0).framesConcealed < 128) return;
                 at = z.size();
-                if (atOnce) { e.emergencyStop(); m.p[0].own.recover(); }
-                else { e.removePeer(0); (void)e.addPeer(*m.p[2].eng, 9); }
+                e.emergencyStop();
+                m.p[0].own.recover();
             };
             auto on = goneRun(c, true);
             const auto& z = on.out();
             U sounding = 0;
             for (U i = at; i < z.size(); ++i) sounding += z[i] != 0;
-            const std::string n = atOnce ? "fill-again, Stop and Recover: " : "fill-again, another participant: ";
+            const std::string n = "fill-again, Stop and Recover: ";
             std::printf("INFO %sat %.4f s, %llu frames after it sound, output open %d\n", n.c_str(), double(at) / 48000, (unsigned long long)sounding, int(on.e().session().delivering()));
             expect(at && sounding == 0 && on.e().session().delivering(), n + "the output is open and nothing of the old fill is in it");
+        }
+    };
+    // A slot taken over by somebody else (silent) while the one before was
+    // being filled: nothing of that one is heard any more.
+    tests["fill-takeover"] = [chord] {
+        for (const unsigned block : {128u, 64u}) {
+            auto s = build(3, 1);
+            s->block = block; s->lead = block == 128 ? 3 : 4; s->aooMs = 5; s->seconds = 13; s->noRef = true;
+            s->sizes.assign(4, {block});
+            s->p[0].rec.supplyHoldMs = 500;
+            s->p[0].rec.conceal = true;
+            s->p[3].recoverAt = -1;
+            s->p[0].fault = std::make_unique<FaultPlan>();
+            s->p[0].fault->rules = {{0, 11.0, 11.02, 1, 0}};
+            make(*s, 2);
+            s->p[1].dev->gen = chord;
+            s->p[2].dev->gen = s->p[3].dev->gen = [](U) { return 0.f; };
+            mesh(*s, 3);
+            U at = 0;
+            int added = -1;
+            s->fine = [&](double t, Sim& m) {
+                auto& e = *m.p[0].eng;
+                if (t < 11) return;
+                if (!at && e.peerStats(0).framesConcealed >= 128) { at = m.p[0].dev->left.size(); e.removePeer(0); }
+                if (!at || added >= 0) return;
+                e.reap();
+                if ((added = e.addPeer(*m.p[3].eng, 9)) >= 0) (void)m.p[3].eng->addPeer(e, 1);
+            };
+            run(*s, {0, 1, 2, 3});
+            const auto& e = *s->p[0].eng;
+            const auto& z = s->p[0].dev->left;
+            U sounding = 0;
+            for (U i = at; i < z.size(); ++i) sounding += z[i] != 0;
+            std::printf("INFO fill-takeover %u: left at %.4f s, slot %d taken over, it played %llu frames, %llu frames after the leave sound\n", block, double(at) / 48000, added, (unsigned long long)e.peerStats(0).framesPlayed.load(), (unsigned long long)sounding);
+            expect(at && added == 0 && e.peerStats(0).framesPlayed > 1000 && e.session().delivering() && sounding == 0, "fill-takeover " + std::to_string(block) + ": nothing of the participant before");
+        }
+    };
+    // Callbacks larger than a block, the outage at every phase of them: the
+    // time concealed counts in the 500 ms also where a callback still played.
+    tests["fill-budget"] = [goneRun] {
+        for (int phase = 0; phase < 7; ++phase) {
+            GoneCase c;
+            c.block = 256; c.lead = 5; c.aoo = 30;
+            c.sizes = {1024};
+            c.rules = {{0, 11 + 0.003 * phase, 11.8 + 0.003 * phase, 1, 0}};
+            auto off = goneRun(c, false), on = goneRun(c, true);
+            const U beside = on.e().peerStats(0).framesConcealed - on.filled;
+            std::printf("INFO fill-budget %d: held %llu -> %llu frames, filled %llu, %llu of them in a callback that played\n", phase, (unsigned long long)off.held, (unsigned long long)on.held, (unsigned long long)(on.filled + beside), (unsigned long long)beside);
+            expect(off.held == 23 * 1024 && off.noReady == 1 && on.noReady == 1 && on.held + beside <= 24000 && on.held + beside + 1024 > 24000 && on.filled + beside == 480, "fill-budget " + std::to_string(phase) + ": 500 ms with the fill, a hold alone as ever");
+        }
+    };
+    // The counts against the output itself, with loss, gaps, uneven callbacks
+    // and a third participant; and the play mask the tools judge by.
+    tests["fill-account"] = [chord] {
+        for (const unsigned n : {2u, 3u}) {
+            std::unique_ptr<Sim> runs[2];
+            for (int on = 0; on < 2; ++on) {
+                auto& s = runs[on] = build(n);
+                s->seconds = 16; s->noRef = true; s->block = 128; s->lead = 9; s->aooMs = 5;
+                s->sizes.assign(n, {128});
+                s->sizes[0] = {48, 160, 96, 333, 1, 130};
+                s->p[0].rec.supplyHoldMs = 500;
+                s->p[0].rec.conceal = on;
+                s->p[0].traced = true;
+                s->p[0].fault = std::make_unique<FaultPlan>();
+                s->p[0].fault->lossByTime = true;
+                s->p[0].fault->rules = {{0, 11.5, 11.6, 1, 0}, {0, 12.5, 12.55, 1, 0}, {0, 13.4, 13.6, 1, 0}, {0, 14.2, 14.24, 1, 0}, {0, 11, 15, 1, 0.05}};
+                make(*s, n - 1);
+                s->p[1].dev->gen = chord;
+                if (n > 2) s->p[2].dev->gen = [](U) { return 0.f; };
+                mesh(*s, n);
+                std::vector<std::size_t> all(n);
+                for (std::size_t i = 0; i < n; ++i) all[i] = i;
+                run(*s, all);
+                s->p[0].own.tick();
+            }
+            const auto &y = runs[0]->p[0].dev->left, &z = runs[1]->p[0].dev->left;
+            const auto &p = runs[0]->p[0].eng->peerStats(0), &q = runs[1]->p[0].eng->peerStats(0);
+            U zeros = 0, silent = 0, gapFilled = 0, recorded = 0;
+            for (U i = sec(9), run = 0; i < y.size(); ++i) {
+                run = y[i] == 0 ? run + 1 : 0;
+                if (run < 3) continue;  // a zero crossing
+                zeros += run == 3 ? 3 : 1;
+                silent += (run == 3 ? (z[i - 1] == 0) + (z[i - 2] == 0) : 0) + (z[i] == 0);
+            }
+            for (const auto& o : runs[1]->p[0].own.outages) if (o.heard && o.from > sec(10.5)) { recorded += o.filled; ++gapFilled; }
+            const U slack = 4 * (q.aooLost + 8);
+            const std::string m = "fill-account, " + std::to_string(n) + " participants: ";
+            std::printf("INFO %swithout an original %llu frames in the output, %llu counted; silent %llu, %llu counted; filled %llu in all, %llu in %llu gaps\n", m.c_str(), (unsigned long long)zeros, (unsigned long long)(q.framesConcealed + q.framesSilent),
+                        (unsigned long long)silent, (unsigned long long)q.framesSilent.load(), (unsigned long long)q.framesConcealed.load(), (unsigned long long)recorded, (unsigned long long)gapFilled);
+            const auto near = [&](U a, U b) { return (a > b ? a - b : b - a) <= slack; };
+            expect(near(zeros, q.framesConcealed + q.framesSilent) && near(zeros, p.framesSilent) && p.framesConcealed == 0 && near(silent, q.framesSilent), m + "as in the output");
+            expect(gapFilled == 4 && recorded <= gapFilled * 480 && recorded > gapFilled * 300 && recorded < q.framesConcealed, m + "a gap's record holds what filled the gap, not what filled lost blocks");
+            expect(p.framesPlayed == q.framesPlayed && p.framesZeroed == q.framesZeroed, m + "no more original with concealment");
+            const auto a = playLog(runs[0]->p[0]), b = playLog(runs[1]->p[0]);
+            bool same = a.mask.size() == b.mask.size();
+            for (std::size_t i = 0; same && i < a.mask.size(); ++i) same = (a.mask[i] & 0xFFFF) == (b.mask[i] & 0xFFFF);
+            expect(same, m + "a filled callback is not marked as played");
         }
     };
     // Callbacks of any size, also longer than the fill or ending inside it.
@@ -4798,6 +4895,87 @@ int main(int argc, char** argv) {
             expect(on.holds == off.holds && on.held == off.held && on.noReady == 0 && longest <= 480 && f.at.size() == 1 && !f.elsewhere && f.bend <= f.own + 4 * f.peak / 64, n + "one fill, no step, the same hold");
         }
     };
+    // Outages shorter than a callback never lock the output (APR-002), but
+    // concealment in them uses the same budget: 500 ms and a tenth of the time played.
+    tests["fill-flap"] = [goneRun, fillLine, fillsOf] {
+        for (const unsigned size : {1024u, 128u}) {
+            GoneCase c;
+            if (size > 128) c.lead = 10;
+            for (double t = 11; t < 26; t += 0.06) c.rules.push_back({0, t, t + (size > 128 ? 0.034 : 0.014), 1, 0});
+            c.sizes = {size};
+            c.seconds = 26;
+            c.fine = [](double t, Sim& m) { if (t >= 8.5 && t < 8.6 && !m.p[1].own.applied) { m.p[1].eng->enableSend(); m.p[1].own.applied = true; } };  // its Recover needs a stream; ours comes in large bursts
+            auto off = goneRun(c, false), on = goneRun(c, true);
+            const auto f = fillsOf(off.out(), on.out());
+            const std::string n = "fill-flap " + std::to_string(size) + ": ";
+            const U longest = fillLine(n, off, on, f);
+            const auto& p = on.e().peerStats(0);
+            const double filled = double(p.framesConcealed) / 48, silent = double(p.framesSilent) / 48;
+            std::printf("INFO %sinterruptions %zu, filled %.1f ms, silent %.1f ms, locked %llu\n", n.c_str(), on.outages.size(), filled, silent, (unsigned long long)on.noReady);
+            const double original = double(p.framesPlayed) / 48;
+            expect(on.outages.size() > 20 && filled <= 500 + original / 10 && longest <= 480 && on.noReady == off.noReady, n + "no more than the budget allows");
+            expect(on.noReady || double(on.outages.size()) * 10 > 1.2 * (500 + original / 10), n + "there was more to fill than that");
+        }
+    };
+    tests["fill-rate"] = [goneRun] {  // 10 ms, and the end of the fade, at any device rate
+        for (const double rate : {44100.0, 32000.0, 96000.0})
+            for (const unsigned size : {128u, 512u}) {
+                GoneCase c;
+                c.rate = rate;
+                c.sizes = {size};
+                c.lead = 7; c.aoo = 20;
+                c.rules = {{0, 11.0, 11.2, 1, 0}};
+                auto off = goneRun(c, false), on = goneRun(c, true);
+                const auto &y = off.out(), &z = on.out();
+                U first = 0, last = 0;
+                double bend = 0, own = 0, peak = 0;
+                const auto b2 = [&](U i) { return std::fabs(double(z[i + 1]) - 2 * double(z[i]) + double(z[i - 1])); };
+                for (U i = U(9 * rate); i < U(10.9 * rate); ++i) { own = std::max(own, b2(i)); peak = std::max(peak, double(std::fabs(y[i]))); }
+                for (U i = U(10.9 * rate); i + 1 < z.size(); ++i) {
+                    if (y[i] == 0 && z[i] != 0) { first = first ? first : i; last = i; }
+                    bend = std::max(bend, b2(i));
+                }
+                const std::string n = "fill-rate " + std::to_string(int(rate)) + ", callbacks of " + std::to_string(size) + ": ";
+                std::printf("INFO %sfilled for %.2f ms, holds %llu, bend %.4f (own %.4f)\n", n.c_str(), double(last + 1 - first) * 1000 / rate, (unsigned long long)on.holds, bend, own);
+                expect(first && on.holds == 1 && double(last + 1 - first) <= rate / 100 && last + 1 - first > 200 && bend <= own + 4 * peak / 64, n + "at most 10 ms, no step");
+            }
+    };
+    // The sender starts another stream without a pause, and that one is cut
+    // soon after: the fill is made of the new one only.
+    tests["fill-restart"] = [chord] {
+        for (const int cut : {4, 8, 10, 14, 24}) {
+            auto s = build(3);
+            s->block = 64; s->lead = 4; s->aooMs = 5; s->seconds = 13; s->noRef = true;
+            s->sizes.assign(3, {64});
+            s->p[0].rec.supplyHoldMs = 500;
+            s->p[0].rec.conceal = true;
+            s->p[0].fault = std::make_unique<FaultPlan>();
+            s->p[0].fault->rules = {{0, 11.0 + cut / 1000.0, 11.1 + cut / 1000.0, 1, 0}};
+            make(*s, 2);
+            s->p[1].dev->gen = [](U at) { return float(0.3 * std::sin(2 * 3.14159265358979323846 * 200 * double(at % 48000) / 48000)); };
+            s->p[2].dev->gen = [](U) { return 0.f; };
+            mesh(*s, 3);
+            U at = 0;
+            bool sends = false;
+            s->fine = [&](double t, Sim& m) {
+                if (at || t < 11) return;
+                at = m.p[0].dev->left.size();
+                m.p[1].dev->gen = [](U k) { return float(0.05 * std::sin(2 * 3.14159265358979323846 * 100 * double(k % 48000) / 48000)); };
+                sends = m.p[1].eng->restart() == OpenError::none && m.p[1].eng->enableSend();
+            };
+            run(*s, {0, 1, 2});
+            const auto& z = s->p[0].dev->left;
+            // The old stream ends with zeros of AOO's, longer than a zero crossing.
+            U end = 0;
+            for (U i = at; !end && i + 8 < z.size(); ++i) end = std::all_of(z.begin() + long(i), z.begin() + long(i) + 8, [](float v) { return v == 0; }) ? i : 0;
+            U loud = 0, sounding = 0;
+            for (U i = end; i < z.size(); ++i) { loud += std::fabs(z[i]) > 0.0501f; sounding += z[i] != 0; }
+            const auto& p = s->p[0].eng->peerStats(0);
+            std::printf("INFO fill-restart, cut after %d ms: the old stream ends %.1f ms after the restart, frames after it louder than the new one %llu, filled %llu, lost %llu\n", cut, double(end - at) / 48, (unsigned long long)loud,
+                        (unsigned long long)p.framesConcealed, (unsigned long long)p.framesZeroed);
+            expect(sends && end && loud == 0 && sounding > 1000 && p.framesZeroed > 0, "fill-restart, cut after " + std::to_string(cut) + " ms: nothing of the old stream, and its padding is no original");
+        }
+    };
     // Each option alone is as before: concealment does not hold the output.
     tests["fill-options"] = [goneRun] {
         GoneCase c;
@@ -4805,7 +4983,17 @@ int main(int argc, char** argv) {
         c.hold = 0;
         auto none = goneRun(c, false), conceal = goneRun(c, true);
         expect(none.noReady == 1 && none.out() == conceal.out() && conceal.filled == 0, "fill-options: concealment alone: locks at once, bit-identical output");
-        c.hold = 500;
+        expect(conceal.e().peerStats(0).framesConcealed == 0 && conceal.outages.at(0).filled == 0 && none.e().peerStats(0).framesSilent == 0, "fill-options: what a lock drops is not counted as heard");
+        for (const auto& sizes : {std::vector<unsigned>{1024}, {512, 64, 1024}}) {  // also at the end of a callback that still plays
+            c.sizes = sizes;
+            c.block = 256; c.lead = 5; c.aoo = 30;
+            auto a = goneRun(c, false), b = goneRun(c, true);
+            U sounding = 0;
+            for (std::size_t i = 0; i < a.out().size(); ++i) sounding += a.out()[i] == 0 && b.out()[i] != 0;
+            expect(a.noReady == 1 && b.noReady == 1 && sounding == 0 && b.e().peerStats(0).framesConcealed == 0, "fill-options: concealment alone, callbacks of " + std::to_string(sizes[0]) + ": nothing sounds that was silent");
+        }
+        c = GoneCase{};
+        c.rules = {{0, 11.0, 11.1, 1, 0}};
         const auto hold = goneRun(c, false);
         expect(hold.filled == 0 && hold.holds == 1, "fill-options: a hold alone is silent");
         const P2Config d{};
