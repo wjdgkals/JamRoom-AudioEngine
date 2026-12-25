@@ -61,7 +61,7 @@ jobs:
             "$exe" --allow-loopback-and-recover "$n" 24 "$KEY=$l" "$@" > "$out" 2>&1 || rc=$?
             grep -q '^summary' "$out" || bad=$((bad + 1))
             echo "AB scenario=$s $KEY=$l run=$r rc=$rc refills=$(sum refills "$out") false_gaps=$(sum false_gaps "$out") ends=$(grep '^silence peer=' "$out" | grep -oE 'end_reason=[a-z_]+' | cut -d= -f2 | paste -sd,) $(grep -oE 'delivery_pct_worst=[0-9.]+' "$out" | head -1) $(grep -oE 'near_device_stall=[0-9]+' "$out" | head -1)" | tee -a ab.log
-            if [ $rc -ne 0 ]; then grep -E '^(options|silence|silence_gap|peer=)' "$out" | cut -c1-700 || true; fi
+            if [ $rc -ne 0 ]; then grep -E '^(options|silence|outage|silence_gap|peer=)' "$out" | cut -c1-700 || true; fi
           }
           for r in $(seq 1 "$PAIRS"); do
             order="0 1"; [ $((r % 2)) -eq 0 ] && order="1 0"
