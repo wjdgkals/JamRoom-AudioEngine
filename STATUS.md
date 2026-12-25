@@ -12,12 +12,12 @@
 | 활성 브랜치 | `research/autonomous-audio` |
 | 출발 커밋 | `76248c2`(`research/stage455j1-bridge`, 4.5.5j.1 승인) |
 | 검증된 기준선 | `71552d0`(run-20261224-1447에서 승격, APR-003 기본값): 결정적 162(Windows 161)·실시간 7, 새니타이저 2종, pluginval, 256 direct·bridge 120 s, 4명 256 600 s가 Linux·Windows에서 통과. 128 120 s는 Windows direct·bridge와 Linux direct 통과, **Linux 128 브릿지는 불합격(BL-002 미해결)**. 개발 기준선이며 최종 제품 설정도, 128·64 장시간 안정 기준선도 아니다. 이전: `80d471f` |
-| 후보 커밋 | `5188f9c`(APR-004 기본 켬 `a0d3a2a` + 원인 표시·시험). CI 51695012338·51695015488 진행 중. Windows 4명 600 s 실패가 설명될 때까지 승격하지 않는다 |
+| 후보 커밋 | `4cb0ec4`(BL-010 R1). CI 51702313367·51702315851 진행 중. 앞 후보 `5188f9c`(APR-004)는 양 OS CI 전부 성공. 다만 `a0d3a2a`의 Windows 4명 600 s 실패가 설명되지 않아(BL-028) 둘 다 승격하지 않는다 |
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | Development Strategy V3(D-029) + **2026-12-25 우선순위 조정(D-040, D-041)**: Phase C·D 연계, 예방과 복구의 분리, BL-010 앞당김. 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md` 3.2–3.3절, 순서 `ROADMAP.md` 3절 |
 | 진행 단계 | **Phase C·D 연계 개발 시작.** Phase A는 APR-004 CI 확인과 BL-028(Windows 4명 600 s 실패)이 남음. Phase B 구현 완료. 128·64 브릿지 언더런은 미해결이고 최적화는 실제 장치 측정 뒤로 보류(BL-002) |
-| 현재 작업 | APR-004 CI 반영과 BL-028 회귀 확인. **CI가 아직 진행 중이면 기다리지 말고 다음 작업을 시작한다** |
-| 다음 작업 | **BL-010 R1**(통합 복구 구조: 전이 정리, 결정적 장애 주입, `supplyHoldMs` 끔·켬 비교, 끊김 사건 기록) → BL-013 C1 → BL-014 첫 단계 → BL-013 C2 → BL-010 R2 |
+| 현재 작업 | BL-010 R1 검증(CI 반영)과 BL-028. **CI가 아직 진행 중이면 기다리지 말고 다음 작업을 시작한다** |
+| 다음 작업 | **BL-029**(64프레임 재전송 자동 규칙, 짧은 작업) → **BL-013 C1**(여유 계측과 권장값, 끊김 기록을 입력으로) → BL-014 첫 단계 → BL-013 C2 → BL-010 R2 |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032·D-037, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 모드 3, `txLateBlocks`=리드, `steadyRefill` 켬. `supplyHoldMs` 0, `trimStart`·`slackPerPeer` 꺼짐 |
 | 미해결 문제 | **실제 데이터 부족 한 번이 Recover까지의 무음이 되는 문제**(2명 128에서 불규칙 지각 최대 16 ms면 8/8 잠김. BL-013, BL-010), Windows 4명 600 s 실패 1건(BL-028, 회귀 여부 미확정), 128·64 브릿지 언더런(BL-002, 보류·미해결), 반복 장치 정지 뒤 모드 3의 느린 지연 회복(BL-011), 128 장시간 지연 변화(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
 
@@ -39,8 +39,8 @@ candidate_commit: 5188f9c(CI 전부 성공, BL-028 원인 미확정이라 승격
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 51695012338 | `5188f9c` | sanitizers, bridge, bench `30\|256\|direct bridge` | 리뷰 반영본(원인 표시) 회귀, TSan 시간 초과 확인 | 2026-12-25 00:36 |
-| Windows | 51695015488 | 같음 | bridge, multi, 같은 bench | 같음. 4명 600 s 실패의 재시험(1/2회), 이번에는 잠금 이유가 로그에 남는다 | 같음 |
+| Linux | 51702313367 | `dbc2909`(엔진 `4cb0ec4`) | sanitizers, bridge, multi, bench `120\|256 128\|direct bridge` | BL-010 R1 회귀 | 2026-12-25 01:33 |
+| Windows | 51702315851 | 같음 | bridge, multi, 같은 bench | 같음 + BL-028의 마지막 재시험(2/2). `n4_very_long`과 새 `outages` 줄을 본다 | 같음 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
