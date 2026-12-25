@@ -550,6 +550,27 @@ struct TagAxis {
     }
 };
 
+// BL-011 (occupancy mode 4): the tag rate change (ppm) that makes the period
+// of AOO's time_dll deviate by exactly the ppm asked for. The filter is linear,
+// so its deviation is tracked beside it: with coefficients b, c the period is
+// b * e + e2, solved for the loop error e. Its zero is stable (b / c, ~28 s at
+// 0.008 Hz): the tags settle by themselves. Advances once per tag.
+struct TagShaper {
+    double at{};  // deviation of the last tag from the filter's own prediction (blocks x ppm)
+    double e2{};  // and of its period estimate (ppm)
+    double tag(double ppm, double blockSec, double bandwidthHz) noexcept {
+        const double w = 2 * 3.14159265358979323846 * bandwidthHz * blockSec, b = w * 1.4142135623731;
+        const double e = (ppm - e2) / b, step = ppm0 + e - at;
+        at = e;
+        e2 += w * w * e;
+        ppm0 = ppm;
+        return step;
+    }
+
+private:
+    double ppm0{};  // the period (ppm) the filter predicts the next tag with
+};
+
 struct P2Config {
     unsigned block{256};      // AOO block B (frames)
     unsigned lead{2};         // blocks between RX tick k and its output slot (Q + 1)
@@ -728,6 +749,13 @@ struct P2Config {
         // the correction, so mode 3 applies the excess found when it starts,
         // slewing back included, and then waits `doseWaitSec`; excess that
         // comes later is left to the next dose.
+        // 4 (BL-011, off by default; docs/CLOCK_455F.md 9): guard with a goal.
+        // The tags carry the correction pre-emphasized by the inverse of AOO's
+        // time filter (TagShaper), so the resampler follows it at once: what
+        // is queued shows at every tick what is left to drain, whenever it
+        // came. It drains until the queue is back at the goal, the mean it
+        // held when it first settled, and may act again at once. The goal
+        // outlasts an outage: a stream comes back to the delay it had.
         int mode{3};
         double doseWaitSec{60};
         // Mode 3: a backlog that arrives as a step (a stalled device, 35 ms)
@@ -782,7 +810,7 @@ struct P2Config {
     //   queue, which the occupancy control (mode 3) drains by resampling. That
     //   stays the only control that takes sound away. calmSec doubles (to
     //   calmMaxSec) each time that turns out to have been too soon.
-    // Needs leadSlack and occupancy mode 3; each participant waits for itself,
+    // Needs leadSlack and occupancy mode 3 or 4; each participant waits for itself,
     // as with slackPerPeer. Nothing late: the same output as without it.
     struct Adaptive {
         bool on{false};
@@ -1093,7 +1121,7 @@ public:
         cfg_.recovery.rampFrames = std::min(cfg_.recovery.rampFrames, cfg_.block);
         cfg_.recovery.concealFrames = std::clamp(cfg_.recovery.concealFrames, 1u, Concealer::longest);
         shape_ = {cfg_.recovery.rampFrames, cfg_.recovery.conceal ? cfg_.recovery.concealFrames : 0u};
-        adaptive_ = cfg_.adaptive.on && cfg_.leadSlack && cfg_.occupancy.mode == 3;
+        adaptive_ = cfg_.adaptive.on && cfg_.leadSlack && cfg_.occupancy.mode >= 3;
         resendLimit_ = cfg_.aooResendLimit;
         toDeadline_ = resendLimit_ == -2;
         if (toDeadline_) resendLimit_ = 5;
@@ -1592,6 +1620,10 @@ private:
         // mean, reference (-1: not yet), playing ticks since the resync,
         // correction (ppm; tag rate x (1 - u))
         TagAxis axis{};
+        TagShaper shaper{};  // mode 4
+        double occGoal{-1};  // mode 4: queue mean to drain to; kept through outages (-1: not yet)
+        double occStop{};    // mode 4: where the drain going on ends (the goal, or what was queued before blocks were handed back)
+        unsigned occStreams{};  // mode 4: the sender's stream the goal belongs to
         double occF{}, occRef{-1}, u{};
         U occN{};
         double occDose{};  // mode 3: correction still to apply (ppm x s)
@@ -1754,10 +1786,20 @@ private:
         ++sl.k;
         return true;
     }
+    // The next tag of a participant's sink: its rate carries the correction.
+    double nextTag(Slot& sl, double due, double rate) const noexcept {
+        double ppm = sl.u;
+        if (cfg_.occupancy.mode == 4)
+            ppm = sl.shaper.tag(sl.u, double(cfg_.block) / (rate_ > 0 ? rate_ : 48000.0),
+                                cfg_.occupancy.sinkDllHz > 0.f ? double(cfg_.occupancy.sinkDllHz) : double(AOO_TIMEFILTER_BANDWIDTH));
+        return sl.axis.tag(due, double(cfg_.block), rate * (1 - ppm * 1e-6));
+    }
+    // The occupancy control is at work, or what it did still reaches the queue.
+    bool draining(const Slot& sl) const noexcept { return sl.occDir || sl.occWait || (cfg_.occupancy.mode == 4 && sl.u != 0); }
     // One block of one participant. Returns whether it plays.
     bool slotBlock(unsigned i, Slot& sl, double due, double rate, U now, U wakeLate, bool attempt) {
         const bool again = std::exchange(sl.again, false);
-        const double tagUs = again ? sl.tagUs : sl.axis.tag(due, double(cfg_.block), rate * (1 - sl.u * 1e-6));
+        const double tagUs = again ? sl.tagUs : nextTag(sl, due, rate);
         sl.tagUs = tagUs;
         if (!sl.rxOn) return false;
         const U tag = oscAt(U(std::llround(tagUs * 1000.0)));
@@ -1788,7 +1830,7 @@ private:
         if (trim && !jamroom_aoo_discard(false)) {
             sl.stats.startTrims.fetch_add(1, std::memory_order_relaxed);
             sl.occN = 0;  // the guard's reference is taken again
-            sl.occRef = -1;
+            sl.occRef = sl.occGoal = -1;
         }
         aoo_sink_handle_events(sl.sink, &P2Engine::sinkEvents, &sl);
         float fill = -1.f;
@@ -1801,7 +1843,7 @@ private:
             }
         }
         // BL-031: also without `adaptive`, before the participant is first heard.
-        if ((adaptive_ || (!sl.down && cfg_.occupancy.mode == 3 && cfg_.occupancy.dropExcess)) && sl.st != StreamState::playing)
+        if ((adaptive_ || (!sl.down && cfg_.occupancy.mode >= 3 && cfg_.occupancy.dropExcess)) && sl.st != StreamState::playing)
             dropLate(sl, playable, out, rate, fill);
         else
             sl.watching = false;
@@ -1895,7 +1937,7 @@ private:
         }
         while (fill >= 0.f && double(fill) * nominal > top) {
             (void)takeHoles(sl);  // of the block dropped now
-            const U tag = oscAt(U(std::llround(sl.axis.tag(0, B, rate * (1 - sl.u * 1e-6)) * 1000.0)));
+            const U tag = oscAt(U(std::llround(nextTag(sl, 0, rate) * 1000.0)));
             if (toDeadline_) jamroom_aoo_deadline(true);  // a lost block is not waited for here either
             const bool produced = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
             if (toDeadline_) sl.stats.givenUp.fetch_add(U(jamroom_aoo_deadline(false)), std::memory_order_relaxed);
@@ -1946,7 +1988,7 @@ private:
     // AOO still follows that (followSec): the time to spare is still falling.
     void calmSecond(Slot& sl, double left) noexcept {
         const double tps = (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
-        const bool settled = sl.occRef >= 0 && !sl.occDir && double(sl.occWait) <= (cfg_.occupancy.doseWaitSec - followSec) * tps;
+        const bool settled = sl.occRef >= 0 && (cfg_.occupancy.mode == 4 ? !draining(sl) : !sl.occDir && double(sl.occWait) <= (cfg_.occupancy.doseWaitSec - followSec) * tps);
         if (!sl.extra) {
             if (sl.shrunk && !settled) return;  // what was handed back is still there
             if (double(++sl.calmN) < sl.calm) return;
@@ -1966,7 +2008,8 @@ private:
         sl.occDir = 1;
         sl.occDose = double(sl.back * cfg_.block) / ((rate_ > 0 ? rate_ : 48000.0) * 1e-6);
         sl.occGiven = 0;
-        sl.occMeasure = 0;
+        sl.occStop = sl.occF;  // mode 4: back to what is queued now, seen once the blocks are
+        sl.occMeasure = cfg_.occupancy.mode == 4 ? U(cfg_.occupancy.doseMeasureSec * tps) : 0;
         sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed);
     }
     // BL-014: a lost block is due `h.at` frames into the next output of this
@@ -2081,7 +2124,7 @@ private:
             sl.marginTicks = 0;
             sl.marginExtra = 0;
             sl.marginOut = sl.guarding = false;
-            sl.occRef = -1;
+            sl.occRef = sl.occGoal = -1;
             sl.occN = 0;
             sl.occDir = 0;
             sl.occWait = 0;
@@ -2252,7 +2295,7 @@ private:
     // After tick sl.k: what is queued (as in dry()) lasts for so many more ticks.
     void needNext(Slot& sl, bool plays, float fill) noexcept {
         if (sl.needSet && !plays) sl.marginOut = true;
-        const bool guarding = sl.occDir || sl.occWait;
+        const bool guarding = draining(sl);
         if (std::exchange(sl.guarding, guarding) && !guarding) sl.marginExtra = 0;
         if (plays && fill >= 0.f && sl.newest >= 0) {
             const double queued = double(fill) * double(aooCapacity_);
@@ -2544,6 +2587,7 @@ private:
                 sl.stats.corrMilliPpm.store(0, std::memory_order_relaxed);
                 sl.occWait = U(O.doseWaitSec * (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block));
             }
+            if (O.mode == 4 && sl.u != 0) correct(sl, 0);  // no jump in the tags; what it still drains is seen after
             return;
         }
         const double tps = (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
@@ -2557,6 +2601,12 @@ private:
             const double atOnce = rhythmic(sl, 0) ? double((sl.burstSize - 1) * cfg_.block) / 2 : 0;
             sl.occRef = std::max(0.0, std::min(sl.occF, double(aooCapacity_) + atOnce));
             sl.stats.occRef.store(U(std::lround(sl.occRef)), std::memory_order_relaxed);
+            // Mode 4: the first mean within the band is the goal, else (it
+            // came with a backlog) the reference.
+            if (O.mode == 4 && (sl.occGoal < 0 || sl.occStreams != sl.streams)) {
+                sl.occGoal = sl.occF > sl.occRef + (1 + O.marginBlocks) * double(cfg_.block) ? sl.occRef : sl.occF;
+                sl.occStreams = sl.streams;
+            }
         }
         const double B = double(cfg_.block);
         double want = 0;
@@ -2591,6 +2641,19 @@ private:
                 sl.occWait = U(O.doseWaitSec * tps);
             }
             want = sl.occDir * O.maxPpm;
+        } else if (O.mode == 4) {
+            if (sl.occMeasure) --sl.occMeasure;
+            // The correction, slewing back from here, still drains u^2 / (2 slew).
+            const double queued = sl.occF - sl.u * sl.u / (2 * O.slewPpmPerSec) * (rate_ > 0 ? rate_ : 48000.0) * 1e-6;
+            // Half a block at least beyond the goal: not on and off at it.
+            if (!sl.occDir && queued > std::max(sl.occRef + (1 + O.marginBlocks) * B, sl.occGoal + B / 2)) {
+                sl.occDir = 1;
+                sl.occStop = sl.occGoal;
+                sl.occMeasure = 0;
+                sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (sl.occDir && !sl.occMeasure && queued <= sl.occStop) sl.occDir = 0;
+            want = sl.occDir * O.maxPpm;
         } else {
             // Excess: beyond the reference by more than the sawtooth band.
             // Shortage (off by default): the mean queue under lowBlocks.
@@ -2604,7 +2667,11 @@ private:
             }
             want = sl.occDir * O.maxPpm;
         }
-        const double step = O.slewPpmPerSec / tps;
+        correct(sl, want);
+    }
+    // Moves the correction towards `want` (ppm) by one tick of its slew.
+    void correct(Slot& sl, double want) noexcept {
+        const double step = cfg_.occupancy.slewPpmPerSec * double(cfg_.block) / (rate_ > 0 ? rate_ : 48000.0);
         sl.u += std::clamp(want - sl.u, -step, step);
         const auto m = std::int64_t(std::llround(sl.u * 1000.0));
         sl.stats.corrMilliPpm.store(m, std::memory_order_relaxed);
@@ -2638,6 +2705,7 @@ private:
         for (unsigned i = 0; i < cfg_.peers; ++i) {
             auto& sl = (*slots_)[i];
             sl.axis = TagAxis{};
+            sl.shaper = TagShaper{};
             sl.k = sl.slackSince = sl.lookAt = 0;
         }
         txAxis_ = TagAxis{};

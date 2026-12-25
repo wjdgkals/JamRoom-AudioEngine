@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -5750,6 +5751,145 @@ int main(int argc, char** argv) {
         expect(a.ends == 1 && b.ends == 1 && a.z() == b.z(), "adapt-hold-off: locks at the same callback");
         const P2Config d{};
         expect(!d.adaptive.on && !d.slackPerPeer, "adapt-hold-off: off by default");
+    };
+
+    // BL-011 (docs/CLOCK_455F.md 9): the delay goes back to the one before, no
+    // further, and what comes while it does is not left for minutes. Listener
+    // 0's device stands still for 35 ms (hardware clock) at `at`; both modes.
+    struct GoalRun { std::vector<std::pair<double, long>> lag; long before{}, top{}, least{}, end{}; double backAt{-1}; U acts{}, gaps{}, bad{}, ends{}, dry{}; };
+    const auto goalRun = [](unsigned block, int occ, std::vector<double> at, double seconds, double ppm, double hostPpm = 0, double jitterMs = 0, U phase = 667, double stallMs = 35) {
+        auto s = build(2);
+        s->openGapUs = phase;
+        s->block = block;
+        s->lead = block == 256 ? 2 : block == 128 ? 3 : 4;
+        s->aooMs = block == 256 ? 10 : 5;
+        s->seconds = seconds;
+        s->occ = occ;
+        s->sizes = {{block}, {block}};
+        s->p[0].rec.supplyHoldMs = 500;
+        make(*s, 1);
+        s->p[0].dev->stallMode = 2;
+        for (const double t : at) s->p[0].dev->stalls.push_back({t, stallMs});
+        s->p[0].dev->ppm = ppm;
+        s->p[1].dev->ppm = -ppm;
+        s->p[1].hostPpm = hostPpm;
+        for (auto& q : s->p) q.dev->jitterUs = U(jitterMs * 1000);
+        mesh(*s, 2);
+        U gaps = 0;
+        s->fine = [&, last = at.back()](double t, Sim& m) { if (t < last + 1) gaps = m.p[0].eng->peerStats(0).gaps; };
+        run(*s, {0, 1});
+        GoalRun r;
+        const auto& e = *s->p[0].eng;
+        r.acts = e.peerStats(0).guardActs; r.gaps = e.peerStats(0).gaps - gaps; r.ends = e.session().outputEndCount(OutputEnd::noReadySources); r.dry = e.stats().rxSlackTicks;
+        const auto w = [&](double from, double to) { const auto x = analyse(*s, 0, {1}, sec(from), sec(to)).src[0]; r.bad += !clean(x); return x.lag; };
+        r.before = w(at.front() - 3, at.front() - 1);
+        r.least = std::numeric_limits<long>::max();
+        for (double t = at.back() + 1; t + 2 <= seconds; t += 4) {
+            // The lag is in frames of two devices: without what their rates alone add since `before`.
+            const long x = w(t, t + 1) - std::lround((t + 2 - at.front()) * 48000 * 2 * ppm * 1e-6);
+            r.lag.push_back({t - at.back(), x});
+            r.top = std::max(r.top, x);
+            r.least = std::min(r.least, x);
+            if (r.backAt < 0 && x <= r.before + long(block)) r.backAt = t - at.back();
+            r.end = x;
+        }
+        return r;
+    };
+    const auto goalLine = [](const std::string& n, const GoalRun& r) {
+        std::printf("INFO %sdelay %ld frames before, most %ld, least %ld, at the end %ld; within a block after %.0f s; doses %llu, gaps %llu, output ends %llu, ticks waited %llu, windows not whole %llu\n", n.c_str(), r.before, r.top, r.least, r.end, r.backAt,
+                    (unsigned long long)r.acts, (unsigned long long)r.gaps, (unsigned long long)r.ends, (unsigned long long)r.dry, (unsigned long long)r.bad);
+        if (std::getenv("MDEV_WHERE")) { for (const auto& [t, x] : r.lag) std::printf(" %.0f:%ld", t, x); std::printf("\n"); }
+    };
+    // Two stalls of listener 0's device, 10 s apart. Mode 3 (the default) fixes
+    // its dose while AOO still follows the one before: too much is drained,
+    // too late, or the rest waits for minutes. At 256 the queue runs dry a
+    // minute later: an interruption without any fault (known defect, kept as
+    // evidence for the choice of a default). Mode 4 drains what is there.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["goal-" + std::to_string(block)] = [goalRun, goalLine, block] {
+            const long B = long(block);
+            for (const bool twice : {false, true}) {
+                const std::string n = "goal " + std::to_string(block) + (twice ? ", two stalls, " : ", one stall, ");
+                const std::vector<double> at = twice ? std::vector<double>{20, 30} : std::vector<double>{20};
+                const auto a = goalRun(block, 3, at, at.back() + 150, 0), b = goalRun(block, 4, at, at.back() + 150, 0);
+                goalLine(n + "mode 3: ", a);
+                goalLine(n + "mode 4: ", b);
+                if (block == 256 && twice) expect(a.gaps == 1 && a.dry > 0, n + "mode 3 drains the queue dry (known defect)");
+                expect(b.bad == 0 && b.gaps == 0 && b.ends == 0 && b.dry == 0, n + "mode 4: heard whole, never dry");
+                expect(b.least >= b.before - B && b.end <= b.before + B && b.end - b.least <= 8, n + "mode 4: back within a block of the delay before, not past it");
+                expect(b.backAt >= 0 && b.backAt <= 5 + double(b.top - b.before) / 48000 / 250e-6 + 12.5, n + "mode 4: as soon as 250 ppm allow");
+            }
+        };
+    // The clocks of the two machines differ, the devices do, callbacks are uneven.
+    tests["goal-drift"] = [goalRun, goalLine] {
+        struct { const char* name; unsigned block; double ppm, host, jitter; } const cases[]{{"256, clock +60 ppm", 256, 0, 60, 0}, {"128, devices 100 ppm apart", 128, 50, 0, 0}, {"128, uneven", 128, 0, 0, 3}};
+        for (const auto& c : cases) {
+            const auto b = goalRun(c.block, 4, {20, 30}, 180, c.ppm, c.host, c.jitter);
+            const std::string n = std::string("goal-drift ") + c.name + ": ";
+            goalLine(n, b);
+            expect(b.bad == 0 && b.gaps == 0 && b.ends == 0 && b.dry == 0 && b.least >= b.before - long(c.block) && b.end <= b.before + 2 * long(c.block), n + "heard whole, within a block below and two above the delay before");
+        }
+    };
+    // Nothing to drain: the output is the one of mode 3.
+    tests["goal-same"] = [] {
+        std::vector<float> was;
+        for (const int occ : {3, 4}) {
+            auto s = build(2);
+            s->block = 128; s->lead = 3; s->aooMs = 5; s->seconds = 20; s->occ = occ;
+            s->sizes = {{128}, {128}};
+            make(*s, 1);
+            s->p[0].dev->ppm = 50;
+            mesh(*s, 2);
+            run(*s, {0, 1});
+            expect(s->p[0].eng->peerStats(0).guardActs == 0 && s->p[0].eng->peerStats(0).framesPlayed > sec(8), "goal-same: played, nothing drained");
+            if (occ == 3) was = s->p[0].dev->left;
+            else expect(was == s->p[0].dev->left, "goal-same: the same output as mode 3");
+        }
+        expect(P2Config{}.occupancy.mode == 3, "goal-same: off by default");
+    };
+    // With the adaptive reserve: handed back in one dose, exactly, and an outage
+    // in the middle of it does not make it lose the goal.
+    tests["goal-adapt"] = [lateRun, lateLine] {
+        for (const unsigned block : {256u, 128u, 64u})
+            for (const bool cut : {false, true}) {
+                LateCase c;
+                c.block = block;
+                c.rules = {{0, 11.003, 11.028, 2, 0}};
+                if (cut) c.rules.push_back({0, 45.003, 45.2, 1, 0});
+                c.seconds = 130;
+                c.noise = true;
+                c.ppm = 0;
+                c.more = [](Sim& s) { s.occ = 4; };
+                const auto b = lateRun(c, true);
+                const std::string n = "goal-adapt " + std::to_string(block) + (cut ? ", cut: " : ": ");
+                lateLine(n, b);
+                const auto was = analyse(*b.s, 0, {1}, sec(9), sec(10.9)).src[0], end = analyse(*b.s, 0, {1}, sec(127), sec(129.5)).src[0];
+                std::printf("INFO %sdelay %ld, %ld frames, doses %llu\n", n.c_str(), was.lag, end.lag, (unsigned long long)b.s->p[0].eng->peerStats(0).guardActs);
+                expect(b.lasting == 0 && b.ends == 0 && b.now == 0 && b.gaps == U(cut) && clean(end) && std::labs(end.lag - was.lag) <= (cut ? 2 * long(block) : 24), n + "back at the delay before");
+                // cut: the stream begins anew; the guard leaves one block, and the arrivals' phase against the ticks is up to one more.
+            }
+    };
+    // A sender whose blocks always come eight at once: no excess.
+    tests["goal-bursts"] = [lateRun, lateLine] {
+        LateCase c;
+        c.noise = true;
+        c.ppm = 0;
+        c.seconds = 200;
+        c.more = [](Sim& s) { s.sizes[1] = {1024}; s.lead = 10; s.noRef = true; s.occ = 4; };
+        const auto b = lateRun(c, false);
+        lateLine("goal-bursts: ", b);
+        expect(b.gaps == 0 && b.outages.empty() && b.ends == 0 && b.played > sec(189), "goal-bursts: heard all the time");
+    };
+    // Research, not in CTest: mode MDEV_OCC over start phases, stalls and their distance.
+    tests["goal-sweep"] = [goalRun, goalLine] {
+        const unsigned block = unsigned(std::atoi(std::getenv("B")));
+        const int occ = std::atoi(std::getenv("O"));
+        for (const double apart : {6.0, 14.0, 25.0})
+            for (const double ms : {25.0, 45.0}) {
+                const U phase = U(apart * 100 + ms * 20);
+                goalLine("sweep " + std::to_string(block) + " mode " + std::to_string(occ) + " apart " + std::to_string(int(apart)) + " ms " + std::to_string(int(ms)) + ": ",
+                         goalRun(block, occ, {20, 20 + apart}, 150 + apart, 0, 0, 0, phase, ms));
+            }
     };
 
     std::vector<std::string> names;
