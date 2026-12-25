@@ -240,3 +240,5 @@ P = 통과, F = 실패. 블록 순서는 256/128/64. 세부와 실패 원인은 
 - **회귀(LOC, `ba0c978`):** 결정적 361/361, 실시간 7/7. 기존 복구 시나리오 222개(1,467회 실행)의 출력 표본이 `1b20a70`과 같다. ASan/UBSan·TSan 각 4개 시나리오, TSan 실시간 2명 14 s(`low`, `stability` 각 1회) 보고 0.
 - **CI(진행 중 일부):** Linux 51823160064와 Windows 51823162364의 벤치 30 s 각 8/8 P(256·128 direct·bridge, direct `stability`, bridge `low`. 언더런 0). Linux build-test 성공. 나머지는 `STATUS.md`.
 - **CI(BL-011):** Linux 51813131613: 새니타이저·multi·build-test 성공, 벤치 7/8, 128 브릿지 **F**(언더런 1, `wake`, BL-002).
+- **BL-013 C4 재전송 대기(run-20261225-1757, `456e2ab`, LOC, 가상):** 5 % 손실 10초, 응답 10 ms 뒤, Stability의 잃은 블록: 256 97 → 6, 128 182 → 14, 64 348 → 45. 15 ms부터는 효과 없음. 지연 변화 0. Low Latency·Balanced는 거의 그대로. `docs/ADAPTIVE_BL013.md` 10.3절.
+- **CI(`ba0c978`):** Linux 51823160064 multi 전부 성공(6명 3/3, 4명 600 s), ASan/UBSan 성공. Windows 51823162364 multi **F**: 2~3명과 4명 120·600 s는 P(성장 0.79 ms), **`churn_n4_r1` F**(p0→p2 데이터가 22.8 ms 오지 않아 58.7 ms 끊기고 자동 재개, 잠금 0), 6명 1/3 이상 F·`gap100_n6`·`churn_n6` F(`deadline` 잠금, BL-107).
