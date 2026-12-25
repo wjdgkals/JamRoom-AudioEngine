@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261225-1957 2026-12-25T21:49:20Z BL-004 mode 5 (off by default), APR-008; Linux sanitizers 51848063191 in progress
+state=held
+holder=run-20261225-2157
+started=2026-12-25T21:57:45Z
+heartbeat=2026-12-25T21:57:45Z
+note=-
