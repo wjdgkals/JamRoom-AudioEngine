@@ -336,6 +336,7 @@ struct Sim {
     U t0{};
     double seconds{18};
     Event event;
+    Event fine;  // APR-006: every 50 us, after the devices
     U txSettleUs{10000000};
     bool pace{false};
     bool nominal{false};
@@ -460,6 +461,7 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
         }
         for (auto& q : s.p)
             while (q.dev->next() <= vnow) q.dev->tick();
+        if (s.fine) s.fine(s.now(), s);
         for (auto& q : s.p) {
             bool held = false;
             for (const auto& w : q.txStalls) held |= s.now() >= w.first && s.now() < w.second;
@@ -4467,8 +4469,10 @@ int main(int argc, char** argv) {
                 expect(on.lost > 10 && sameCounts(on, off) && off.concealed == 0 && early == 0, n + "the same blocks count as lost and nothing else changes");
                 // Two lost in a row can be longer than the 480 frames that are filled.
                 expect(on.concealed * 10 >= on.zeroed * 9 && on.concealed <= on.zeroed + on.lost * 4, n + "lost frames are filled, up to 10 ms at a time");
-                // What is left is the slope of the cross-fade, not a step.
-                expect(bendOff > 100 * own && bendOn * 40 < bendOff && bendOn < 5 * own, n + "no step at either end of a lost block");
+                // What is left is a change of slope at the joints (conceal-resync), not a step.
+                float peak = 0;
+                for (U i = sec(9); i < sec(10.9); ++i) peak = std::max(peak, std::fabs(x[i]));
+                expect(bendOff > 100 * own && bendOn * 10 < bendOff && bendOn <= own + 4 * double(peak) / 64, n + "no step at either end of a lost block");
                 expect(errOn * 4 < errOff, n + "at least 6 dB nearer to what was sent");
             };
     // The largest curvature of listener 0's output: a step of size s gives s.
@@ -4525,7 +4529,9 @@ int main(int argc, char** argv) {
             std::printf("INFO %slost %llu, holes %llu, zeros %llu frames (counted %llu), left unfilled %llu, originals replaced %llu, bend %.4f (own %.4f)\n", n.c_str(), (unsigned long long)on.lost, (unsigned long long)holes,
                         (unsigned long long)zeros, (unsigned long long)on.zeroed, (unsigned long long)unfilled, (unsigned long long)replaced, left, own);
             expect(holes > 5 && sameCounts(on, off), n + "the same blocks count as lost");
-            expect(unfilled <= holes && replaced <= 2 * holes && left < 5 * own, n + "filled where there is no original, and only there");
+            float peak = 0;
+            for (U i = sec(9); i < sec(10.9); ++i) peak = std::max(peak, std::fabs(y[i]));
+            expect(unfilled <= holes && replaced <= 2 * holes && left <= own + 4 * double(peak) / 64, n + "filled where there is no original, and only there");
             expect(std::llabs((long long)on.zeroed - (long long)zeros) <= (long long)block, n + "zeros counted by their length");
         };
     // With clock differences, uneven callbacks, the queue options, loss and
@@ -4540,23 +4546,270 @@ int main(int argc, char** argv) {
                 expect(on.gaps > 0 && on.concealed > 0 && sameCounts(on, off) && on.s->p[0].dev->overCeiling == 0 && on.s->p[0].dev->nonFinite == 0, m + "the same interruptions, losses, holds and locks");
             }
         };
-    // One sender: concealment neither opens nor holds the output (S7). Whole
-    // callbacks without original PCM are still zeros.
+    // One sender, with a hold: concealment changes nothing about it, and a
+    // callback without original PCM sounds only at its beginning (APR-006).
     tests["conceal-pair"] = [fillRun, sameCounts] {
         for (const unsigned block : {256u, 128u, 64u}) {
             const FillCase c{block, block == 256 ? 2u : block == 128 ? 3u : 4u, block == 256 ? 10 : 5, 0, false, 40, 0};
             const auto off = fillRun(c, true, false), on = fillRun(c, true, true);
             const auto &y = off.s->p[0].dev->left, &z = on.s->p[0].dev->left;
             U sounding = 0;
-            for (U i = 0; i + block <= y.size(); i += block) {
-                bool quiet = true, same = true;
-                for (U k = i; k < i + block; ++k) { quiet &= y[k] == 0; same &= z[k] == 0; }
-                sounding += quiet && !same;
-            }
+            for (std::size_t i = 0; i < y.size(); ++i) sounding += y[i] == 0 && std::fabs(z[i]) > 1e-9f;
             const std::string n = "conceal-pair " + std::to_string(block) + ": ";
-            std::printf("INFO %sholds %llu, held %.1f ms, silent callbacks that sound with it %llu\n", n.c_str(), (unsigned long long)on.holds, double(on.heldFrames) / 48, (unsigned long long)sounding);
-            expect(on.holds > 0 && sameCounts(on, off) && sounding == 0, n + "the same holds, and they stay silent");
+            std::printf("INFO %sholds %llu, held %.1f ms, silent frames that sound with it %llu\n", n.c_str(), (unsigned long long)on.holds, double(on.heldFrames) / 48, (unsigned long long)sounding);
+            expect(on.holds > 0 && sameCounts(on, off) && sounding > 0 && sounding <= on.holds * 480, n + "the same holds, at most their first 10 ms sound");
         }
+    };
+
+    // APR-006 (docs/CONCEAL_BL014.md 6): listener 0's only sender (or all of
+    // them) is out, supplyHoldMs 500, concealment off and on.
+    struct Gone {
+        std::unique_ptr<Sim> s;
+        std::vector<Outage> outages;
+        U held{}, filled{}, holds{}, noReady{};
+        P2Engine& e() { return *s->p[0].eng; }
+        const std::vector<float>& out() { return s->p[0].dev->left; }
+    };
+    struct GoneCase {
+        unsigned block{128}, lead{3};
+        int aoo{5};
+        std::vector<Rule> rules{};
+        double seconds{13};
+        std::vector<unsigned> sizes{};
+        unsigned n{2};
+        unsigned hold{500};
+        Event fine{};
+    };
+    const auto chord = [](U at) {
+        double v = 0;
+        for (const double hz : {110.0, 164.8, 220.0}) for (int h = 1; h <= 8; ++h) v += std::sin(2 * 3.14159265358979323846 * std::fmod(hz * h * double(at) / 48000, 1.0)) / (h * h);
+        return float(0.06 * v);
+    };
+    const auto goneRun = [chord](const GoneCase& c, bool conceal) {
+        Gone r;
+        r.s = build(c.n);
+        auto& s = *r.s;
+        s.block = c.block; s.lead = c.lead; s.aooMs = c.aoo; s.seconds = c.seconds; s.noRef = true;
+        s.sizes.assign(c.n, {c.block});
+        if (!c.sizes.empty()) s.sizes[0] = c.sizes;
+        s.p[0].rec.supplyHoldMs = c.hold;
+        s.p[0].rec.conceal = conceal;
+        s.p[0].fault = std::make_unique<FaultPlan>();
+        s.p[0].fault->rules = c.rules;
+        make(s, c.n - 1);
+        s.p[1].dev->gen = chord;
+        if (c.n > 2) s.p[2].dev->gen = [](U) { return 0.f; };
+        mesh(s, c.n);
+        s.fine = c.fine;
+        std::vector<std::size_t> all(c.n);
+        for (std::size_t i = 0; i < c.n; ++i) all[i] = i;
+        run(s, all);
+        const auto& x = r.e().session();
+        r.held = x.supplyHeldFrames(); r.filled = x.supplyFilledFrames(); r.holds = x.supplyHolds(); r.noReady = x.outputEndCount(OutputEnd::noReadySources);
+        s.p[0].own.tick();
+        for (const auto& o : s.p[0].own.outages) if (o.heard) r.outages.push_back(o);
+        return r;
+    };
+    // Frames silent without concealment that sound with it, per run of them;
+    // never louder than the 32 ms played before, and no step.
+    struct Fills { std::vector<U> at, length; double loudest{}, bend{}, own{}, peak{}; bool elsewhere{}; };
+    const auto fillsOf = [](const std::vector<float>& y, const std::vector<float>& z) {
+        Fills f;
+        for (U i = sec(9); i < sec(10.9); ++i) {
+            f.peak = std::max(f.peak, double(std::fabs(y[i])));
+            f.own = std::max(f.own, std::fabs(double(y[i + 1]) - 2 * double(y[i]) + double(y[i - 1])));
+        }
+        U end = 0;  // of the last fill
+        for (U i = sec(10.9); i + 1 < y.size(); ++i) {
+            if (y[i] == 0 && z[i] != 0) {
+                if (f.at.empty() || i > end + 8) { f.at.push_back(i); f.length.push_back(0); }  // 8: it may cross zero
+                f.length.back() = i + 1 - f.at.back();
+                end = i;
+                double before = 0;
+                for (U k = f.at.back() - 1536; k < f.at.back(); ++k) before = std::max(before, double(std::fabs(y[k])));
+                f.loudest = std::max(f.loudest, double(std::fabs(z[i])) / before);
+            } else if (z[i] != y[i] && i > end + 64) {
+                f.elsewhere = true;
+            }
+            f.bend = std::max(f.bend, std::fabs(double(z[i + 1]) - 2 * double(z[i]) + double(z[i - 1])));
+        }
+        return f;
+    };
+    const auto fillLine = [](const std::string& n, Gone& off, Gone& on, const Fills& f) {
+        U longest = 0;
+        for (auto l : f.length) longest = std::max(longest, l);
+        std::printf("INFO %sholds %llu, held %.1f -> %.1f ms, of it filled %.1f ms in %zu (longest %.2f ms), loudest %.2f of before, bend %.4f (own %.4f), ends %llu -> %llu\n", n.c_str(), (unsigned long long)on.holds,
+                    double(off.held) / 48, double(on.held) / 48, double(on.filled) / 48, f.at.size(), double(longest) / 48, f.loudest, f.bend, f.own, (unsigned long long)off.noReady, (unsigned long long)on.noReady);
+        return longest;
+    };
+    // Every frame after the output opened is original, filled, or silent.
+    const auto accounted = [](Gone& r, U callbacksFrom, U original, U concealed, U silent) {
+        const auto& p = r.e().peerStats(0);
+        return p.framesPlayed - original + p.framesConcealed - concealed + p.framesSilent - silent == r.out().size() - callbacksFrom;
+    };
+    const std::tuple<unsigned, unsigned, int> plans[]{{256, 2, 10}, {128, 3, 5}, {64, 4, 5}};
+    for (const auto& [block, lead, aoo] : plans)
+        tests["fill-return-" + std::to_string(block)] = [goneRun, fillsOf, fillLine, accounted, block = block, lead = lead, aoo = aoo] {
+            for (const double ms : {30.0, 60.0, 300.0}) {
+                U from = 0, original = 0, concealed = 0, silent = 0;
+                GoneCase c{block, lead, aoo, {{0, 11.0, 11.0 + ms / 1000, 1, 0}}};
+                auto off = goneRun(c, false);
+                c.fine = [&](double t, Sim& m) {
+                    if (from || t < 10) return;
+                    const auto& p = m.p[0].eng->peerStats(0);
+                    from = m.p[0].dev->left.size(); original = p.framesPlayed; concealed = p.framesConcealed; silent = p.framesSilent;
+                };
+                auto on = goneRun(c, true);
+                const auto f = fillsOf(off.out(), on.out());
+                const std::string n = "fill-return " + std::to_string(block) + ", " + std::to_string(int(ms)) + " ms: ";
+                const U longest = fillLine(n, off, on, f);
+                expect(on.holds == 1 && on.held == off.held && on.noReady == 0 && off.noReady == 0 && off.filled == 0, n + "the same hold, heard again without Recover");
+                expect(f.at.size() == 1 && longest <= 480 && longest > 470 && on.filled == 480 && !f.elsewhere, n + "10 ms from the first missing frame on, nothing else differs");
+                expect(f.loudest <= 1 && f.bend <= f.own + 4 * f.peak / 64, n + "not louder than before, no step");
+                expect(on.outages.size() == 1 && on.outages[0].recovered() && on.outages[0].filled == 480 && on.outages[0].frames == off.outages.at(0).frames && off.outages[0].filled == 0 &&
+                           on.outages[0].from == f.at[0], n + "recorded: when, how long until it recovered, how much of it was filled");
+                expect(accounted(on, from, original, concealed, silent) && on.e().peerStats(0).framesPlayed == off.e().peerStats(0).framesPlayed && on.e().peerStats(0).framesZeroed == 0,
+                       n + "original, filled and silent frames add up; what was filled is no original");
+            }
+        };
+    tests["fill-repeat"] = [goneRun, fillsOf, fillLine] {  // the budget and the limit hold however often
+        for (const double every : {0.25, 0.1}) {
+            GoneCase c;
+            c.seconds = 16;
+            for (double t = 11; t < 15; t += every) c.rules.push_back({0, t, t + 0.04 + every / 6, 1, 0});
+            auto off = goneRun(c, false), on = goneRun(c, true);
+            const auto f = fillsOf(off.out(), on.out());
+            const std::string n = "fill-repeat " + std::to_string(int(every * 1000)) + " ms: ";
+            const U longest = fillLine(n, off, on, f);
+            const auto ended = [](Gone& r) { return r.e().session().lastOutputEndFrame(); };
+            expect(on.noReady == 1 && off.noReady == 1 && ended(on) <= ended(off) && ended(off) <= ended(on) + 128, n + "locks when the budget is spent, not later than without");
+            expect(on.holds > 2 && longest <= 480 && on.filled <= on.holds * 480 && on.filled <= on.held, n + "at most 10 ms each, all within the held time");
+            U after = 0;
+            for (U i = ended(on); i < on.out().size(); ++i) after += on.out()[i] != 0;
+            expect(after == 0 && on.outages.back().lasting(), n + "silent for good once locked, although the stream comes back");
+        }
+    };
+    tests["fill-long"] = [goneRun, fillsOf, fillLine] {
+        GoneCase c;
+        c.rules = {{0, 11.0, 11.8, 1, 0}};
+        auto off = goneRun(c, false), on = goneRun(c, true);
+        const auto f = fillsOf(off.out(), on.out());
+        const U longest = fillLine("fill-long: ", off, on, f);
+        U after = 0;
+        for (U i = f.at.at(0) + 480; i < on.out().size(); ++i) after += on.out()[i] != 0;
+        expect(on.noReady == 1 && on.held == off.held && double(on.held) / 48 <= 500 && f.at.size() == 1 && longest <= 480 && after == 0,
+               "fill-long: 10 ms, then silence, then locked after 500 ms in all");
+        expect(on.outages.size() == 1 && on.outages[0].lasting() && on.outages[0].filled == 480 && on.e().peerStream(0) == StreamState::playing, "fill-long: recorded as lasting silence, 10 ms of it filled");
+    };
+    // What ends the output while it is being filled ends the fill: Stop, a
+    // device fault, the owner gone, the participant removed.
+    for (const auto& [name, how] : {std::pair<const char*, int>{"stop", 0}, {"fault", 1}, {"revoke", 2}, {"leave", 3}})
+        tests[std::string("fill-") + name] = [goneRun, name = std::string(name), how = how] {
+            for (const unsigned blocks : {1u, 2u, 3u}) {  // callbacks into the hold
+                GoneCase c;
+                c.rules = {{0, 11.0, 11.1, 1, 0}};
+                U at = 0, filledThen = 0;
+                bool recovered = false;
+                c.fine = [&](double t, Sim& m) {
+                    auto& e = *m.p[0].eng;
+                    if (!at && e.session().supplyHeldFrames() >= blocks * 128) {
+                        at = m.p[0].dev->left.size();
+                        filledThen = e.session().supplyFilledFrames();
+                        if (how == 0) e.emergencyStop();
+                        if (how == 1) m.p[0].dev->fail();
+                        if (how == 2) e.session().revoke(e.session().authority());
+                        if (how == 3) e.removePeer(0);
+                    }
+                    if (how == 0 && !recovered && t >= 12) { recovered = true; m.p[0].own.recover(); }
+                };
+                auto on = goneRun(c, true);
+                const auto& z = on.out();
+                U sounding = 0;
+                const U until = how == 0 ? std::min<U>(z.size(), sec(12)) : z.size();
+                for (U i = at; i < until; ++i) sounding += z[i] != 0;
+                U back = 0;
+                for (U i = sec(12.2); i < z.size(); ++i) back += z[i] != 0;
+                const std::string n = "fill-" + name + ", " + std::to_string(blocks) + " callbacks in: ";
+                std::printf("INFO %sfilled %llu frames until then, %llu of the frames after sound, last end %s\n", n.c_str(), (unsigned long long)filledThen, (unsigned long long)sounding,
+                            outputEndName(on.e().session().lastOutputEnd()));
+                expect(at && filledThen == blocks * 128 && sounding == 0 && on.filled == filledThen, n + "silent from the next callback on");
+                expect(how == 0 ? back > 30000 : back == 0, n + (how == 0 ? "an explicit Recover brings the stream back" : "and it stays so"));
+            }
+        };
+    // Stop while another participant is being filled, and Recover at once: the
+    // one that plays is heard (it is silent here), the rest of the fill is not.
+    // And a slot taken over by somebody else never sounds of the one before.
+    tests["fill-again"] = [goneRun] {
+        for (const bool atOnce : {true, false}) {
+            GoneCase c;
+            c.n = 3;
+            c.rules = {{0, 11.0, 11.5, 1, 0}};
+            c.seconds = 11.4;
+            U at = 0;
+            c.fine = [&](double t, Sim& m) {
+                auto& e = *m.p[0].eng;
+                if (at || t < 11.0 || e.peerStream(0) == StreamState::playing) return;
+                // The device plays `lead` blocks after the stream's end.
+                const auto& z = m.p[0].dev->left;
+                if (e.peerStats(0).framesConcealed < 128) return;
+                at = z.size();
+                if (atOnce) { e.emergencyStop(); m.p[0].own.recover(); }
+                else { e.removePeer(0); (void)e.addPeer(*m.p[2].eng, 9); }
+            };
+            auto on = goneRun(c, true);
+            const auto& z = on.out();
+            U sounding = 0;
+            for (U i = at; i < z.size(); ++i) sounding += z[i] != 0;
+            const std::string n = atOnce ? "fill-again, Stop and Recover: " : "fill-again, another participant: ";
+            std::printf("INFO %sat %.4f s, %llu frames after it sound, output open %d\n", n.c_str(), double(at) / 48000, (unsigned long long)sounding, int(on.e().session().delivering()));
+            expect(at && sounding == 0 && on.e().session().delivering(), n + "the output is open and nothing of the old fill is in it");
+        }
+    };
+    // Callbacks of any size, also longer than the fill or ending inside it.
+    tests["fill-variable"] = [goneRun, fillsOf, fillLine] {
+        for (const auto& sizes : {std::vector<unsigned>{48, 160, 96, 333, 1, 130}, {512, 64, 1024}, {480}, {1024}}) {
+            GoneCase c;
+            const bool large = *std::max_element(sizes.begin(), sizes.end()) > 480;
+            c.block = large ? 256 : 128;
+            c.lead = large ? 5 : 9; c.aoo = 30;  // for the largest callback
+            c.rules = {{0, 11.0, 11.08, 1, 0}, {0, 11.4, 11.6, 1, 0}, {0, 12.0, 12.06, 1, 0}};
+            c.sizes = sizes;
+            auto off = goneRun(c, false), on = goneRun(c, true);
+            const auto f = fillsOf(off.out(), on.out());
+            const std::string n = "fill-variable " + std::to_string(sizes.size()) + " sizes from " + std::to_string(sizes[0]) + ": ";
+            const U longest = fillLine(n, off, on, f);
+            expect(on.holds == off.holds && on.held == off.held && on.noReady == off.noReady && on.noReady == 0, n + "the same holds");
+            expect(f.at.size() == on.outages.size() && f.at.size() == 3 && longest <= 480 && !f.elsewhere && f.loudest <= 1 && f.bend <= f.own + 4 * f.peak / 64, n + "at most 10 ms each, also across callbacks that still play");
+            U filled = 0;
+            for (const auto& o : on.outages) filled += o.filled;
+            expect(filled == on.e().peerStats(0).framesConcealed && filled <= 3 * 480 && on.filled <= filled, n + "every filled frame is recorded");
+        }
+    };
+    // Nobody left: the two senders stop 6 ms apart. The time counts from there.
+    tests["fill-both"] = [goneRun, fillsOf, fillLine] {
+        for (const double apart : {-0.006, 0.0, 0.006, 0.05}) {
+            GoneCase c;
+            c.n = 3;
+            c.rules = {{0, 11.0, 11.1, 1, 0}, {1, 11.0 + apart, 11.1 + apart, 1, 0}};
+            auto off = goneRun(c, false), on = goneRun(c, true);
+            const auto f = fillsOf(off.out(), on.out());
+            const std::string n = "fill-both " + std::to_string(int(apart * 1000)) + " ms: ";
+            const U longest = fillLine(n, off, on, f);
+            expect(on.holds == off.holds && on.held == off.held && on.noReady == 0 && longest <= 480 && f.at.size() == 1 && !f.elsewhere && f.bend <= f.own + 4 * f.peak / 64, n + "one fill, no step, the same hold");
+        }
+    };
+    // Each option alone is as before: concealment does not hold the output.
+    tests["fill-options"] = [goneRun] {
+        GoneCase c;
+        c.rules = {{0, 11.0, 11.1, 1, 0}};
+        c.hold = 0;
+        auto none = goneRun(c, false), conceal = goneRun(c, true);
+        expect(none.noReady == 1 && none.out() == conceal.out() && conceal.filled == 0, "fill-options: concealment alone: locks at once, bit-identical output");
+        c.hold = 500;
+        const auto hold = goneRun(c, false);
+        expect(hold.filled == 0 && hold.holds == 1, "fill-options: a hold alone is silent");
+        const P2Config d{};
+        expect(!d.recovery.conceal && d.recovery.supplyHoldMs == 0, "fill-options: both are off by default");
     };
 
     std::vector<std::string> names;

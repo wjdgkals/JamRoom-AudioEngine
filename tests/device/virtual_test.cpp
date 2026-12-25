@@ -275,6 +275,84 @@ void hold() {
     f.input.supplyOut = false;
     f.render(f.next(), Delivery::silent);
 }
+
+// APR-006: concealment in the held output, 10 ms per outage, and what ends it.
+void fill() {
+    Fixture f;
+    f.device.setSupplyHold(500, 10, 1000);  // clamped to 10 ms
+    REQUIRE(f.device.open(48000, 256));
+    f.number = f.pos = f.id = 0;
+    const auto out = [&]() -> Packet& {
+        auto& p = f.next();
+        p.ready[0] = p.ready[1] = false;
+        p.supplyOut = true;
+        p.planes[0].fill(0.25f);
+        p.fill[0] = 128;
+        return p;
+    };
+    const auto held = [&](std::size_t sounding) {
+        REQUIRE(f.render(out(), Delivery::submitted).render == BlockStatus::held);
+        REQUIRE(f.device.filledFrames() == sounding);
+        for (std::size_t i = 0; i < 128; ++i) REQUIRE((f.output.left[i] != 0) == (i < sounding) && std::fabs(f.output.left[i]) <= 0.5f);
+    };
+    const auto silent = [&] { for (std::size_t i = 0; i < 256; ++i) REQUIRE(f.output.left[i] == 0 && f.output.right[i] == 0); };
+    const auto on = [&]() -> Packet& {
+        f.input.supplyOut = false;
+        f.input.fill = {};
+        auto& p = f.next();
+        return p;
+    };
+    const auto locked = [&] { REQUIRE(f.render(on(), Delivery::silent).render == BlockStatus::locked); silent(); };
+    const auto again = [&] { f.input.supplyOut = false; f.input.fill = {}; REQUIRE(f.device.heartbeat(f.device.authority())); f.recover(); };
+    // 480 frames = 3.75 blocks, then silence, and 187 blocks in all as without it.
+    again();
+    for (int i = 0; i < 187; ++i) held(i < 3 ? 128 : i == 3 ? 96 : 0);
+    REQUIRE(f.render(out(), Delivery::silent).render == BlockStatus::noReadySources);
+    silent();
+    locked();
+    // Every outage has its own 10 ms, out of the one budget.
+    again();
+    int blocks = 0;
+    for (; blocks < 1000; ++blocks) {
+        const auto r = f.device.callback(out(), f.output);
+        if (r.render != BlockStatus::held) break;
+        REQUIRE(f.device.filledFrames() == 128);
+        REQUIRE(f.render(on(), Delivery::submitted).render == BlockStatus::rendered);
+    }
+    REQUIRE(blocks == 208);  // 24000 frames, 128 used and 12.8 given back each time
+    silent();
+    locked();
+    // A deadline missed before and during such a block, Stop during it and between two.
+    for (int how = 0; how < 5; ++how) {
+        again();
+        held(128);
+        if (how == 0) {
+            auto& late = out();
+            late.deadlineUs = f.us;
+            f.render(late, Delivery::missedDeadline);
+        } else if (how == 1) {
+            f.render(out(), Delivery::missedDeadline, [](void* p) noexcept { static_cast<Fixture*>(p)->us += 1000000 * 128 / 48000 + 1; });
+        } else if (how == 2) {
+            f.render(out(), Delivery::revoked, [](void* p) noexcept { auto& x = *static_cast<Fixture*>(p); x.device.stop(x.device.authority()); });
+        } else if (how == 3) {
+            REQUIRE(f.device.stop(f.device.authority()));
+            REQUIRE(f.render(out(), Delivery::silent).render == BlockStatus::noReadySources);
+        } else {
+            f.device.lockOutput();
+            REQUIRE(f.render(out(), Delivery::silent).render == BlockStatus::noReadySources);
+        }
+        silent();
+        f.render(out(), Delivery::silent);  // and it stays so
+        silent();
+        locked();
+    }
+    // The owner's lease runs out.
+    again();
+    held(128);
+    f.us += ownerWatchdogUs;
+    f.render(out(), Delivery::silent);
+    silent();
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -288,5 +366,6 @@ int main(int argc, char** argv) {
     else if (name == "timing") timing();
     else if (name == "safety") safety();
     else if (name == "hold") hold();
+    else if (name == "fill") fill();
     else return 2;
 }

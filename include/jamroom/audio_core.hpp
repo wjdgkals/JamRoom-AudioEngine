@@ -40,6 +40,11 @@ struct SourceBlock {
     const float* mono{};
     std::size_t frames{};
     bool streamReady{};
+    // Not ready, but its first `filled` frames are concealment made from what
+    // it played just before (the rest is silence). It is heard beside a ready
+    // source, or while the output is held (APR-006); it never counts as ready,
+    // opens the output or keeps it open.
+    std::size_t filled{};
 };
 
 struct SourceBlockView { const SourceBlock* data{}; std::size_t count{}; };
@@ -49,7 +54,9 @@ struct StereoOutputView { float* left{}; float* right{}; std::size_t frames{}; }
 // Authorization, heartbeat, asynchronous commands and driver commits belong to later stages.
 // supplyOut (APR-002): the caller knows that no source is ready only because a
 // participant's running stream is briefly out (not removed, not faulty).
-struct OutputControl { bool permitted{}; std::uint64_t recoverRevision{}; bool supplyOut{}; };
+// outBefore (APR-006): how many frames at the end of the block before were
+// without any source already; they count in the hold that begins now.
+struct OutputControl { bool permitted{}; std::uint64_t recoverRevision{}; bool supplyOut{}; std::uint32_t outBefore{}; };
 
 // APR-002, off by default (maxFrames 0). An output that is already open and
 // loses every source to a brief supply outage stays open and silent (`held`)
@@ -57,7 +64,11 @@ struct OutputControl { bool permitted{}; std::uint64_t recoverRevision{}; bool s
 // outages: it comes back only while PCM plays, one frame per `refill` played,
 // so an unstable supply cannot extend it without end. Beyond it the output
 // locks (noReadySources) until an explicit recovery, as without the option.
-struct SupplyHold { std::uint32_t maxFrames{}, refill{10}; };
+// fillFrames (APR-006, 0: none): that long from the start of one outage the
+// held output carries the sources' concealment (SourceBlock::filled) instead of
+// zeros. It is part of the budget, and a new outage begins only after a block
+// with a ready source.
+struct SupplyHold { std::uint32_t maxFrames{}, refill{10}, fillFrames{}; };
 
 enum class BlockStatus {
     rendered,
@@ -70,7 +81,7 @@ enum class BlockStatus {
     duplicateSource,
     notPermitted,
     noReadySources,
-    held  // APR-002: open, silent, waiting for the supply (outputWritten, all zeros)
+    held  // APR-002: open, waiting for the supply (outputWritten; zeros but for BlockReport::filledFrames)
 };
 
 struct SourceMeter {
@@ -86,6 +97,7 @@ struct BlockReport {
     std::uint64_t safetyRevision{};
     std::array<SourceMeter, maxSources> meters{};
     std::size_t missingSources{}, staleSources{}, clampedSamples{};
+    std::size_t filledFrames{};  // APR-006: held, and its first frames are concealment, not silence
     float outputPeak{};
     bool outputWritten{};
 };
@@ -125,7 +137,7 @@ public:
     bool setMix(SourceHandle source, Mix target) noexcept;
 
     // Consumer quiescent. Applies from the next explicit recovery on.
-    void setSupplyHold(SupplyHold hold) noexcept { hold_ = hold; holdUsed_ = std::uint64_t(hold.maxFrames) * hold.refill; }
+    void setSupplyHold(SupplyHold hold) noexcept { hold_ = hold; holdUsed_ = std::uint64_t(hold.maxFrames) * hold.refill; heldFor_ = 0; }
 
     // The only operations allowed concurrently with the single consumer.
     void stopOutput() noexcept;
@@ -166,6 +178,7 @@ private:
     std::uint64_t openRevision_{};
     SupplyHold hold_{};
     std::uint64_t holdUsed_{};  // budget used, frames x refill
+    std::uint64_t heldFor_{};   // APR-006: frames of the outage going on
     bool hasBlock_{};
 };
 

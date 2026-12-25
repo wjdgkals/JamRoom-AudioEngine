@@ -114,7 +114,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     endforeach()
     add_test(NAME control_client_lifecycle COMMAND control_client)
     add_test(NAME control_v1_wire_contract COMMAND v1_compat)
-    foreach(s mono_golden stop isolated_tones formats aliases missing_pcm bounds supply_hold no_allocation)
+    foreach(s mono_golden stop isolated_tones formats aliases missing_pcm bounds supply_hold supply_fill no_allocation)
         add_test(NAME core_${s} COMMAND core_pcm ${s})
     endforeach()
 
@@ -126,7 +126,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         target_include_directories(${t} PRIVATE tests/support)
         target_link_libraries(${t} PRIVATE jae_device)
     endforeach()
-    foreach(s 128 256 variable timeline lifecycle timing safety hold)
+    foreach(s 128 256 variable timeline lifecycle timing safety hold fill)
         add_test(NAME virtual_${s} COMMAND device_virtual ${s})
     endforeach()
     foreach(s selection negotiation locked faults handoff final_gate 128 256 status)
@@ -196,6 +196,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               conceal-loss-64 conceal-loss-64-slow conceal-loss-64-fast conceal-mix-256 conceal-mix-128 conceal-mix-64 conceal-pair
               conceal-resync-256 conceal-resync-128 conceal-resync-64 conceal-resync-mix-256 conceal-resync-mix-128 conceal-resync-mix-64
               conceal-sizes-64-256 conceal-sizes-128-256 conceal-sizes-256-128 conceal-sizes-256-64
+              fill-return-256 fill-return-128 fill-return-64 fill-repeat fill-long fill-stop fill-fault fill-revoke fill-leave  # APR-006
+              fill-again fill-variable fill-both fill-options
               backlog multi lastone variable-gap allout silence silence-all reuse-gap stop-resync restart-gap
               lastone-plain pair-gap pair-stall pair-hold slack-hold slack-stall slack-limit slack-other guard-dose  # BL-001
               guard-step defaults  # APR-003

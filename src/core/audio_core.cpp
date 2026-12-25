@@ -217,14 +217,15 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
     auto& right = workspace_->right_;
     std::fill_n(left.begin(), stamp.frames, 0.0);
     std::fill_n(right.begin(), stamp.frames, 0.0);
-    std::size_t ready = 0;
+    std::size_t ready = 0, filled = 0;
     for (std::size_t i = 0; i < limits_.sources; ++i) {
         auto& slot = slots_[i];
         if (!slot.incarnation) continue;
         auto& meter = report.meters[i];
         meter.source = {i, slot.incarnation};
         const auto* source = bySlot[i];
-        if (!source || !source->streamReady || !source->mono || source->frames != stamp.frames) {
+        const bool fill = source && !source->streamReady && source->filled;
+        if (!source || !(source->streamReady || fill) || !source->mono || source->frames != stamp.frames) {
             slot.previousLeft = slot.previousRight = 0.0f;
             ++report.missingSources;
             continue;
@@ -271,22 +272,53 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
             ++report.missingSources;
             continue;
         }
-        meter.ready = true;
-        ++ready;
+        if (fill) {
+            filled = std::max(filled, std::min(source->filled, stamp.frames));
+            ++report.missingSources;
+        } else {
+            meter.ready = true;
+            ++ready;
+        }
         slot.previousLeft = targetLeft;
         slot.previousRight = targetRight;
     }
 
+    const auto writeSample = [&](double value) noexcept {
+        if (std::abs(value) > outputCeiling) ++report.clampedSamples;
+        const auto result = static_cast<float>(std::clamp(value, -double(outputCeiling), double(outputCeiling)));
+        report.outputPeak = std::max(report.outputPeak, std::abs(result));
+        return result;
+    };
     if (control.permitted && ready == 0 && control.supplyOut && hold_.maxFrames && hold_.refill && !control.recoverRevision) {
         // Only an output that was open at this very revision: any Stop, lock,
         // deadline or fault since moved the revision on and is never undone.
         const auto revision = safetyRevision();
-        const auto used = holdUsed_ + std::uint64_t(stamp.frames) * hold_.refill;
+        const std::uint64_t before = heldFor_ ? heldFor_ : control.outBefore;
+        const auto used = holdUsed_ + (stamp.frames + (heldFor_ ? 0 : before)) * hold_.refill;
         if (openRevision_ == revision && revision == initialRevision && revision != 0
             && used <= std::uint64_t(hold_.maxFrames) * hold_.refill
             && (!hooks.gate || hooks.gate(hooks.data, false)) && safetyRevision() == revision) {
+            // APR-006: the outage's first fillFrames may carry concealment.
+            const auto sounding = before < hold_.fillFrames ? std::min<std::uint64_t>(filled, hold_.fillFrames - before) : 0;
+            for (std::size_t sample = 0; sample < sounding; ++sample) {
+                out.left[sample] = writeSample(left[sample]);
+                out.right[sample] = writeSample(right[sample]);
+            }
+            if (sounding && ((hooks.gate && !hooks.gate(hooks.data, false)) || safetyRevision() != revision)) {
+                // Stopped, locked or no longer permitted meanwhile: silent at once, and not a hold any more.
+                silence();
+                openRevision_ = 0;
+                resetRamps();
+                report.outputPeak = 0.0f;
+                report.clampedSamples = 0;
+                report.status = BlockStatus::locked;
+                report.safetyRevision = safetyRevision();
+                return report;
+            }
             holdUsed_ = used;
-            resetRamps();  // sources return from silence
+            heldFor_ = before + stamp.frames;
+            if (!sounding) resetRamps();  // sources return from silence
+            report.filledFrames = std::size_t(sounding);
             report.status = BlockStatus::held;
             return report;
         }
@@ -313,12 +345,6 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         return report;
     }
 
-    const auto writeSample = [&](double value) noexcept {
-        if (std::abs(value) > outputCeiling) ++report.clampedSamples;
-        const auto result = static_cast<float>(std::clamp(value, -double(outputCeiling), double(outputCeiling)));
-        report.outputPeak = std::max(report.outputPeak, std::abs(result));
-        return result;
-    };
     const auto applyRecovery = [](double value, float fade) noexcept {
         // The legacy monitor applies its recovery envelope to the float mix.
         // Narrow at this boundary while keeping the unbounded accumulation in double.
@@ -349,6 +375,7 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         return report;
     }
     openRevision_ = revision;
+    heldFor_ = 0;
     holdUsed_ = recovery ? 0 : holdUsed_ - std::min<std::uint64_t>(holdUsed_, stamp.frames);
     report.status = BlockStatus::rendered;
     return report;

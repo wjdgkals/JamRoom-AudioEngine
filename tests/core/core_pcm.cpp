@@ -373,6 +373,76 @@ void supplyHold() {
     CHECK(lose(out) == BlockStatus::noReadySources && play() == BlockStatus::locked);
 }
 
+// APR-006: the first 6 frames of an outage may carry concealment.
+void supplyFill() {
+    Rig rig;
+    const float pcm[4]{0.25f, 0.25f, 0.25f, 0.25f}, tail[4]{0.2f, 0.2f, 0.2f, 0.2f};
+    const auto id = rig.core.registerMono(1.0f);
+    const SourceBlock on{id, pcm, 4, true}, off{id, tail, 4, false}, fill{id, tail, 4, false, 4};
+    const OutputControl out{true, 0, true};
+    const auto play = [&](OutputControl c = {true}) { return rig.push({&on, 1}, 4, c).status; };
+    const auto lose = [&](const SourceBlock& s, std::size_t sounding, OutputControl c, float level = 0.2f) {
+        const auto r = rig.push({&s, 1}, 4, c);
+        CHECK(r.filledFrames == sounding && r.missingSources == 1 && !r.meters[id.slot].ready);
+        for (std::size_t i = 0; i < 4; ++i) CHECK(rig.left[i] == (i < sounding ? level : 0.f) && rig.right[i] == rig.left[i]);
+        return r.status;
+    };
+    // Without a hold it is not heard, and the output locks as ever.
+    CHECK(play(rig.recover()) == BlockStatus::rendered);
+    CHECK(lose(fill, 0, out) == BlockStatus::noReadySources && play() == BlockStatus::locked);
+    // A hold alone stays silent.
+    rig.core.setSupplyHold({16, 4});
+    CHECK(play(rig.recover()) == BlockStatus::rendered);
+    CHECK(lose(fill, 0, out) == BlockStatus::held);
+    rig.core.setSupplyHold({16, 4, 6});
+    // It never opens an output.
+    rig.core.stopOutput();
+    CHECK(lose(fill, 0, rig.recover()) == BlockStatus::noReadySources);
+    CHECK(play(rig.recover()) == BlockStatus::rendered);
+    // 6 frames, then silence, the budget running as without it: 4 blocks.
+    CHECK(lose(fill, 4, out) == BlockStatus::held && lose(fill, 2, out) == BlockStatus::held);
+    CHECK(lose(fill, 0, out) == BlockStatus::held && lose(fill, 0, out) == BlockStatus::held);
+    CHECK(lose(fill, 0, out) == BlockStatus::noReadySources && play() == BlockStatus::locked);
+    CHECK(lose(fill, 0, out) == BlockStatus::noReadySources);
+    // Only a block that plays makes a new outage; there is no new budget.
+    CHECK(play(rig.recover()) == BlockStatus::rendered);
+    CHECK(lose(fill, 4, out) == BlockStatus::held && lose(off, 0, out) == BlockStatus::held);
+    CHECK(play() == BlockStatus::rendered);
+    CHECK(rig.left[0] == 0.0625f && rig.left[3] == 0.25f);  // back from silence
+    CHECK(lose(fill, 4, out) == BlockStatus::held);
+    CHECK(play() == BlockStatus::rendered);
+    CHECK(rig.left[0] == 0.25f);  // back from concealment: the caller cross-fades
+    CHECK(lose(fill, 4, out) == BlockStatus::held && play() == BlockStatus::rendered);
+    CHECK(lose(fill, 0, out) == BlockStatus::noReadySources);  // 16 used, 3 given back: 13 + 4 is too much
+    // What was out in the block before counts, for both limits: 3 + 4 + 4 + 4 = 15 of 16.
+    CHECK(play(rig.recover()) == BlockStatus::rendered);
+    CHECK(lose(fill, 3, {true, 0, true, 3}) == BlockStatus::held && lose(fill, 0, {true, 0, true, 3}) == BlockStatus::held);
+    CHECK(lose(fill, 0, out) == BlockStatus::held && lose(fill, 0, out) == BlockStatus::noReadySources);
+    // Stop, permission lost, participant gone: silent at once.
+    for (int how = 0; how < 3; ++how) {
+        CHECK(play(rig.recover()) == BlockStatus::rendered && lose(fill, 4, out) == BlockStatus::held);
+        if (how == 0) rig.core.stopOutput();
+        const auto s = lose(fill, 0, how == 1 ? OutputControl{false, 0, true} : how == 2 ? OutputControl{true, 0, false} : out);
+        CHECK(s == (how == 1 ? BlockStatus::notPermitted : BlockStatus::noReadySources) && play() == BlockStatus::locked);
+    }
+    // The personal mix and the ceiling apply; what is no number is skipped.
+    const float odd[4]{2.0f, std::numeric_limits<float>::quiet_NaN(), -2.0f, std::numeric_limits<float>::infinity()};
+    const SourceBlock bad{id, odd, 4, false, 4};
+    CHECK(play(rig.recover()) == BlockStatus::rendered);
+    const auto r = rig.push({&bad, 1}, 4, out);
+    CHECK(r.status == BlockStatus::held && r.filledFrames == 4 && r.clampedSamples == 4 && r.outputPeak == outputCeiling);
+    CHECK(rig.left[0] == outputCeiling && rig.left[1] == 0 && rig.left[2] == -outputCeiling && rig.left[3] == 0);
+    CHECK(rig.core.setMix(id, {0.5f, 0.0f, false}));
+    CHECK(play() == BlockStatus::rendered && lose(fill, 4, out, 0.1f) == BlockStatus::held);
+    // Beside a source that plays it is mixed in, not counted as ready.
+    const float quiet[4]{};
+    const auto other = rig.core.registerMono(1.0f);
+    const SourceBlock two[]{{id, tail, 4, false, 4}, {other, quiet, 4, true}};
+    CHECK(play() == BlockStatus::rendered);
+    const auto beside = rig.push({two, 2}, 4);
+    CHECK(beside.status == BlockStatus::rendered && beside.missingSources == 1 && beside.filledFrames == 0 && rig.left[3] == 0.1f);
+}
+
 void noAllocation() {
     Rig rig;
     float pcm[256]{0.25f};
@@ -404,6 +474,7 @@ int main(int argc, char** argv) {
     else if (name == "missing_pcm") missingPcm();
     else if (name == "bounds") bounds();
     else if (name == "supply_hold") supplyHold();
+    else if (name == "supply_fill") supplyFill();
     else if (name == "no_allocation") noAllocation();
     else return 2;
 }

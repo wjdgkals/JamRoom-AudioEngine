@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// BL-014 (docs/CONCEAL_BL014.md): sound for the frames a participant's stream
-// cannot supply, whether a lost block played as zeros or a stream that stopped.
-// The last cycle heard goes on and fades out; the caller cross-fades from it
-// into the first original frames that follow. Device thread: fixed memory, no
-// allocation, bounded work (one search of about 20 000 multiply-adds when a
-// hole begins). It only knows the last `memory` frames of its own output, zeros
-// included, so nothing older can ever sound again.
+// BL-014 and APR-006 (docs/CONCEAL_BL014.md): sound for the frames a
+// participant's stream cannot supply, whether a lost block played as zeros or a
+// stream that stopped. The last cycle of the sender's own sound goes on and
+// fades out; the caller cross-fades from it into the first original frames that
+// follow. Device thread: fixed memory, no allocation, bounded work (one search,
+// about 40 000 multiply-adds at most, when a hole begins).
+//
+// What it may use and for how long:
+// - Only original frames that were played, of the last `memory` frames. Holes
+//   in them stay marked as holes: neither its own output nor zeros are ever
+//   taken for sound. Never louder than what it uses.
+// - At most `longest` frames for one hole, and never more in all than original
+//   frames were played since: `longest` at once, one frame back per original.
+// - reset() forgets everything (another participant, a stream that stopped and
+//   came back, an output that was not open: Stop, fault, lock, close).
 
 #include <algorithm>
 #include <array>
@@ -19,34 +27,76 @@ namespace jamroom::audio::p2 {
 
 class Concealer {
 public:
-    static constexpr unsigned memory = 1536;             // frames heard (32 ms)
+    static constexpr unsigned longest = 480;               // 10 ms at 48 kHz (APR-006)
+    static constexpr unsigned memory = 2048;               // 43 ms, holes included
     static constexpr unsigned minLag = 96, maxLag = 1200;  // 500 Hz (or a multiple of a shorter cycle) to 40 Hz
-    static constexpr unsigned match = 256;               // frames compared
-    static constexpr unsigned join = 64;                 // the step into the repeated cycle is spread over this many
+    static constexpr unsigned match = 256;                 // original frames compared,
+    static constexpr unsigned reach = 512;                 // out of at most so many
+    static constexpr unsigned join = 64;                   // a step into or within the repeated cycle is spread over this many
 
-    // What the device was given: originals and filled frames alike. A sample
-    // that is no number must not spread from here (the core skips it), and one
-    // too small to hear would only make the search slow (denormals).
-    void heard(const float* x, std::size_t n) noexcept {
+    void reset() noexcept { known_ = credit_ = 0; stop(); }
+    // The stream had stopped and plays again, perhaps from another start of the
+    // sender: what it played before serves only the cross-fade going on.
+    void returned() noexcept { known_ = 0; }
+
+    // Original frames, played. A sample that is no number must not spread from
+    // here (the core skips it), and one too small to hear would only make the
+    // search slow (denormals).
+    void original(const float* x, std::size_t n) noexcept {
         for (std::size_t i = 0; i < n; ++i) {
             const float a = std::fabs(x[i]);
-            past_[at_] = a > 1e-9f && a <= std::numeric_limits<float>::max() ? x[i] : 0.f;
-            at_ = at_ + 1 == memory ? 0 : at_ + 1;
+            put(a > 1e-9f && a <= std::numeric_limits<float>::max() ? x[i] : 0.f, 1.f);
         }
+        credit_ = unsigned(std::min<std::size_t>(longest, credit_ + n));
     }
-    // The next frame has no original: fill at most `frames` of them.
-    void begin(unsigned frames) noexcept {
-        std::array<float, memory> x;
-        std::copy(past_.begin() + at_, past_.end(), x.begin());
-        std::copy(past_.begin(), past_.begin() + at_, x.end() - at_);
+    // Frames without an original went by, `filled` of them filled.
+    void missing(std::size_t n, std::size_t filled) noexcept {
+        for (std::size_t i = std::min<std::size_t>(n, memory); i; --i) put(0.f, 0.f);
+        credit_ -= unsigned(std::min<std::size_t>(credit_, filled));
+    }
+
+    // The next frame has no original: fill at most `frames`. `last`: the frame
+    // the device was given before it.
+    void begin(unsigned frames, float last) noexcept {
+        if (!std::isfinite(last)) last = 0;
+        Past x, have;
+        for (unsigned i = 0, k = at_; i < memory; ++i, k = k + 1 == memory ? 0 : k + 1) {
+            const bool on = i >= memory - known_;
+            x[i] = on ? past_[k] : 0.f;
+            have[i] = on ? have_[k] : 0.f;
+        }
         bool alike = false;
-        lag_ = cycle(x, alike);
-        std::copy(x.end() - lag_, x.end(), cycle_.begin());
-        step_ = x[memory - 1] - x[memory - 1 - lag_];
-        peak_ = 0;
-        for (unsigned i = 0; i < lag_; ++i) peak_ = std::max(peak_, std::fabs(cycle_[i]));
+        lag_ = cycle(x, have, alike);
+        peak_ = std::fabs(last);
+        // The last cycle; where it has holes, the cycle before it, and so on.
+        const auto source = [&](unsigned t) noexcept {
+            while (have[t] == 0.f && t >= lag_) t -= lag_;
+            return have[t] != 0.f ? t : memory;
+        };
+        unsigned from = source(memory - 1 - lag_), left = 0;
+        const float before = from < memory ? x[from] : 0.f;  // the frame that came before the cycle
+        step_ = last - before;
+        float y = before, spread = 0;
+        for (unsigned j = 0; j < lag_; ++j) {
+            const unsigned t = source(memory - lag_ + j);
+            if (t >= memory) {  // never played
+                y *= 1.f - 1.f / float(join);
+                from = memory;
+            } else {
+                if (t != from + 1) {  // another cycle: no step here either
+                    spread = y - (t && have[t - 1] != 0.f ? x[t - 1] : x[t]);
+                    left = join;
+                }
+                y = x[t];
+                if (left) y += spread * float(--left) / float(join);
+                peak_ = std::max(peak_, std::fabs(x[t]));
+                from = t;
+            }
+            cycle_[j] = y;
+        }
+        wrap_ = y - before;
         // Nothing repeats (a drum hit, noise): only a short fade.
-        length_ = alike ? frames : std::min(frames, 2 * join);
+        length_ = std::min({frames, credit_, alike ? longest : 2 * join});
         pos_ = 0;
     }
     bool active() const noexcept { return pos_ < length_; }
@@ -54,42 +104,70 @@ public:
         if (!active()) return 0.f;
         const unsigned j = pos_ % lag_;
         float v = cycle_[j];
-        if (j < join) v += step_ * (1.f - float(j + 1) / float(join));
+        if (pos_ < join) v += step_ * (1.f - float(pos_ + 1) / float(join));
+        else if (j < join) v += wrap_ * (1.f - float(j + 1) / float(join));
         ++pos_;
         return std::clamp(v, -peak_, peak_) * (1.f - float(pos_) / float(length_));
     }
-    void stop() noexcept { length_ = pos_ = 0; }
-    unsigned lag() const noexcept { return lag_; }
 
 private:
-    // The lag at which the last `match` frames were heard before.
-    static unsigned cycle(const std::array<float, memory>& x, bool& alike) noexcept {
-        constexpr unsigned d = 4, m = memory / d, w = match / d;
-        std::array<float, m> c;
-        for (unsigned i = 0; i < m; ++i) c[i] = x[i * d] + x[i * d + 1] + x[i * d + 2] + x[i * d + 3];
-        const auto score = [](const float* a, const float* b, unsigned n) noexcept {
-            float ab = 0, aa = 1e-9f, bb = 1e-9f;
-            for (unsigned i = 0; i < n; ++i) { ab += a[i] * b[i]; aa += a[i] * a[i]; bb += b[i] * b[i]; }
-            return ab / std::sqrt(aa * bb);
-        };
+    using Past = std::array<float, memory>;
+    void stop() noexcept { length_ = pos_ = 0; }
+    void put(float x, float have) noexcept {
+        past_[at_] = x;
+        have_[at_] = have;
+        at_ = at_ + 1 == memory ? 0 : at_ + 1;
+        known_ += known_ < memory;
+    }
+    // How alike two stretches are where both have originals, a little less for
+    // every one of the `all` in the first that has none in the second; -1: too few.
+    static float alike(const float* a, const float* ha, const float* b, const float* hb, unsigned n, float all) noexcept {
+        float ab = 0, aa = 1e-9f, bb = 1e-9f, both = 0;
+        for (unsigned i = 0; i < n; ++i) {  // x is 0 where there is no original
+            ab += a[i] * b[i];
+            aa += a[i] * a[i] * hb[i];
+            bb += b[i] * b[i] * ha[i];
+            both += ha[i] * hb[i];
+        }
+        return both >= std::max(4.f, all / 4) ? ab / std::sqrt(aa * bb) - 0.02f * (1.f - both / all) : -1.f;
+    }
+    // The lag at which the last frames were played before.
+    static unsigned cycle(const Past& x, const Past& have, bool& like) noexcept {
+        constexpr unsigned d = 8, m = memory / d;
+        std::array<float, m> c, h;  // every eighth frame (the sum of eight)
+        for (unsigned i = 0; i < m; ++i) {
+            const float* p = &x[i * d];
+            const float* q = &have[i * d];
+            float all = 1, sum = 0;
+            for (unsigned j = 0; j < d; ++j) { all *= q[j]; sum += p[j]; }
+            h[i] = all;
+            c[i] = sum * all;
+        }
+        unsigned w = 0;
+        float n = 0;
+        for (; w < reach / d && n < float(match / d); ++w) n += h[m - 1 - w];
         std::array<float, maxLag / d + 1> s{};
+        const unsigned far = std::min(maxLag / d, m - w);
         float best = -1;
-        for (unsigned l = minLag / d; l <= maxLag / d; ++l) best = std::max(best, s[l] = score(&c[m - w], &c[m - w - l], w));
+        for (unsigned l = minLag / d; l <= far; ++l) best = std::max(best, s[l] = alike(&c[m - w], &h[m - w], &c[m - w - l], &h[m - w - l], w, n));
         // The most recent of (almost) equal ones.
         unsigned l = minLag / d;
-        while (l < maxLag / d && s[l] < best - 0.02f * std::fabs(best)) ++l;
-        while (l < maxLag / d && s[l + 1] > s[l]) ++l;
+        while (l < far && s[l] < best - 0.005f) ++l;
+        while (l < far && s[l + 1] > s[l]) ++l;
         unsigned at = l * d;
         float top = -2;
-        for (unsigned k = std::max(minLag, l * d - d); k <= std::min(maxLag, l * d + d); ++k)
-            if (const float v = score(&x[memory - match], &x[memory - match - k], match); v > top) { top = v; at = k; }
-        alike = top > 0.5f;
+        for (unsigned k = std::max(minLag, l * d - d); k <= std::min(far * d, l * d + d); ++k) {
+            const unsigned a = memory - w * d;
+            if (const float v = alike(&x[a], &have[a], &x[a - k], &have[a - k], w * d, n * d); v > top) { top = v; at = k; }
+        }
+        like = top > 0.5f;
         return at;
     }
-    std::array<float, memory> past_{};
-    std::array<float, maxLag> cycle_{};
-    float step_{}, peak_{};
-    unsigned at_{}, lag_{minLag}, length_{}, pos_{};
+    Past past_{}, have_{};                // the last frames; have_: 1 original, 0 a hole
+    std::array<float, maxLag> cycle_{};   // the cycle being repeated
+    float step_{}, wrap_{}, peak_{};
+    unsigned at_{}, known_{};             // past_: where the next goes, how many are of this stream
+    unsigned lag_{minLag}, length_{}, pos_{}, credit_{};
 };
 
 }  // namespace jamroom::audio::p2

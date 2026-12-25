@@ -217,16 +217,40 @@ void limits() {
         const auto r = q->read(64, 64, out.data(), 0, &tail, {64, conceal});
         expect(tail.has && r.gapAt == 64, "limits: a gap right after a stream's first, lost block is recorded, conceal " + std::to_string(conceal));
     }
-    // What was heard over 32 ms ago is gone.
+    // Only what the sender's stream gave goes into it, for as long as it was
+    // played, and for no longer than 10 ms at once (APR-006).
     {
+        std::vector<float> tone(4000);
+        for (std::size_t i = 0; i < tone.size(); ++i) tone[i] = float(0.4 * std::sin(tau * 200 * double(i) / 48000));
+        const auto fill = [](Concealer& c, unsigned n, float last) {
+            unsigned frames = 0;
+            c.begin(n, last);
+            while (c.active()) { (void)c.next(); ++frames; }
+            c.missing(n, frames);
+            return frames;
+        };
         Concealer c;
-        std::vector<float> loud(4000, 0.4f), quiet(Concealer::memory, 0.f);
-        c.heard(loud.data(), loud.size());
-        c.heard(quiet.data(), quiet.size());
-        c.begin(480);
+        expect(fill(c, 480, 0) == 0, "limits: nothing played, nothing filled");
+        c.original(tone.data(), 100);
+        expect(fill(c, 480, tone[99]) == 100, "limits: never more filled than was played");
+        c.original(tone.data(), 4000);
+        expect(fill(c, 5000, tone[3999]) == Concealer::longest, "limits: at most 480 frames at once");
+        U total = 0;
+        for (int i = 0; i < 1000; ++i) { c.original(tone.data(), 16); total += fill(c, 480, tone[15]); }
+        expect(total <= 16 * 1000, "limits: a stream that flaps gets one filled frame for each original one");
+        c.original(tone.data(), 4000);
+        c.reset();
+        expect(fill(c, 480, 0) == 0, "limits: nothing is left after a reset");
+        // After the stream has stopped, an old cycle does not come back.
+        c.original(tone.data(), 4000);
+        (void)fill(c, 480, tone[3999]);
+        c.returned();
+        const std::vector<float> quiet(64, 0.f);
+        c.original(quiet.data(), quiet.size());
+        c.begin(480, 0);
         float peak = 0;
-        for (int i = 0; i < 480; ++i) peak = std::max(peak, std::fabs(c.next()));
-        expect(peak == 0, "limits: nothing older than the memory sounds again");
+        while (c.active()) peak = std::max(peak, std::fabs(c.next()));
+        expect(peak == 0, "limits: what was played before an interruption is not used after it");
     }
 }
 }  // namespace

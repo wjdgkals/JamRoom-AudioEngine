@@ -83,7 +83,8 @@ public:
     [[nodiscard]] ControlledBlock process(BlockStamp stamp, SourceBlockView sources,
                                           StereoOutputView out, bool outputPermission,
                                           bool recoveryReady = true, PostMixTap tap = {},
-                                          CompletionTap completionTap = {}, bool supplyOut = false) noexcept;
+                                          CompletionTap completionTap = {}, bool supplyOut = false,
+                                          std::uint32_t outBefore = 0) noexcept;
     // Last software check before mock/device submission. The caller must
     // substitute silence when false and handle post-handoff device latency.
     [[nodiscard]] bool canDeliver(const ControlledBlock& block) const noexcept;

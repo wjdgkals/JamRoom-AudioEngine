@@ -27,6 +27,11 @@ struct Packet {
     // APR-002: no slot is ready, and one that has played is only briefly out
     // (its participant is still there). False: no ready slot locks at once.
     bool supplyOut{};
+    // APR-006: the frames at the start of a slot that is not ready which carry
+    // concealment (SourceBlock::filled), and how many frames at the end of the
+    // callback before were without any source (OutputControl::outBefore).
+    std::array<std::size_t, packetSources> fill{};
+    std::uint32_t outBefore{};
     // Stage 4.5.4c: the participant whose PCM is in a slot (0: unknown, no change).
     std::array<std::uint64_t, packetSources> who{};
 };
@@ -49,7 +54,10 @@ public:
 
     // APR-002: owner, before open(). 0 = off (default); at most maxSupplyHoldMs.
     static constexpr unsigned maxSupplyHoldMs = 500;
-    void setSupplyHold(unsigned ms, unsigned refill) noexcept {
+    // fillMs (APR-006): concealment at the start of an outage; at most maxSupplyFillMs.
+    static constexpr unsigned maxSupplyFillMs = 10;
+    void setSupplyHold(unsigned ms, unsigned refill, unsigned fillMs = 0) noexcept {
+        fillMs_ = fillMs < maxSupplyFillMs ? fillMs : maxSupplyFillMs;
         holdMs_ = ms < maxSupplyHoldMs ? ms : maxSupplyHoldMs;
         holdRefill_ = refill > 5 ? refill : 5;  // held at most about 1/6 of the time in the long run
     }
@@ -63,7 +71,8 @@ public:
             return false;
         const Context context{1, 1, ++generation_};
         if (!core_.prepare({rate}, {sources + 1, capacity}, workspace_, context)) return false;
-        core_.setSupplyHold({std::uint32_t(std::uint64_t(rate) * holdMs_ / 1000), holdRefill_});
+        core_.setSupplyHold({std::uint32_t(std::uint64_t(rate) * holdMs_ / 1000), holdRefill_,
+                             std::uint32_t(std::uint64_t(rate) * fillMs_ / 1000)});
         bool ok = true;
         for (std::size_t i = 0; i < sources; ++i) {
             h_[i] = core_.registerMono(1.0f);
@@ -126,6 +135,8 @@ public:
     // host adapter that copies into driver memory after callback() returns.
     [[nodiscard]] bool stillDeliverable() const noexcept { return control_.canDeliver(last_); }
     void lockOutput() noexcept { core_.stopOutput(); }
+    // Callback thread: frames of the last block that were concealment in a held output.
+    std::size_t filledFrames() const noexcept { return last_.audio.filledFrames; }
     // Callback thread: safety revision of the block the last checks were made
     // on (not the core's current revision, which a Stop may have moved since).
     std::uint64_t checkedRevision() const noexcept { return last_.audio.safetyRevision; }
@@ -161,14 +172,14 @@ public:
         bool anyReady = false;
         for (std::size_t s = 0; s < sources_; ++s) {
             renew(s, packet.who[s]);
-            sources[s] = {h_[s], packet.planes[s].data(), n, packet.ready[s]};
+            sources[s] = {h_[s], packet.planes[s].data(), n, packet.ready[s], packet.fill[s]};
             anyReady |= packet.ready[s];
         }
         // A late packet must still consume its block number. Retrying with
         // a fresh deadline may never resubmit its PCM.
         const bool onTime = clock_.now(clock_.data) < packet.deadlineUs;
         const auto block = control_.process(stamp, {sources, sources_},
-            {out.left.data(), out.right.data(), n}, onTime, anyReady, {}, {}, packet.supplyOut && !anyReady);
+            {out.left.data(), out.right.data(), n}, onTime, anyReady, {}, {}, packet.supplyOut && !anyReady, packet.outBefore);
         last_ = block;
         const auto status = block.audio.status;
         if (beforeSubmit) beforeSubmit(data);
@@ -238,6 +249,6 @@ private:
     std::uint64_t generation_{};
     std::size_t capacity_{};
     bool first_{true};
-    unsigned holdMs_{0}, holdRefill_{10};
+    unsigned holdMs_{0}, holdRefill_{10}, fillMs_{0};
 };
 } // namespace jamroom::audio::windows_lab

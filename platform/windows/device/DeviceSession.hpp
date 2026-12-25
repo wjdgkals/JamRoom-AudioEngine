@@ -294,6 +294,8 @@ public:
     // Any thread: the last callback handed PCM to the driver (open output, a
     // supply hold included). Stays true if the callbacks then stop.
     bool delivering() const noexcept { return delivered_.load() != 0; }
+    // The same, and nothing has locked or stopped the output since.
+    bool outputOpen() const noexcept { const auto r = delivered_.load(); return r != 0 && r == device_.revision() && fault_.load() == DeviceFault::none; }
     std::uint64_t silenced() const noexcept { return silenced_.load(); }
     // Blocks copied into the driver buffer and zeroed again before returning.
     std::uint64_t zeroedAfterCopy() const noexcept { return zeroedAfterCopy_.load(); }
@@ -309,16 +311,19 @@ public:
         return true;
     }
     // APR-002 (docs/SUPPLY_HOLD.md): owner thread, before open. 0 ms: off (default).
-    bool setSupplyHold(unsigned ms, unsigned refill = 10) noexcept {
+    // fillMs (APR-006): that much of it may be concealment, at its start (at most 10 ms).
+    bool setSupplyHold(unsigned ms, unsigned refill = 10, unsigned fillMs = 0) noexcept {
         if (state_ != DeviceState::closed) return false;
-        device_.setSupplyHold(ms, refill);
+        device_.setSupplyHold(ms, refill, fillMs);
         return true;
     }
-    // The output is open but silent, waiting for the remote supply / how often
+    // The output is open but without a source, waiting for the remote supply / how often
     // that began / frames spent so. Counted only.
     bool supplyHeld() const noexcept { return held_.load(std::memory_order_relaxed); }
     std::uint64_t supplyHolds() const noexcept { return holds_.load(std::memory_order_relaxed); }
     std::uint64_t supplyHeldFrames() const noexcept { return heldFrames_.load(std::memory_order_relaxed); }
+    // APR-006: those of the held frames that were concealment, not silence.
+    std::uint64_t supplyFilledFrames() const noexcept { return filledFrames_.load(std::memory_order_relaxed); }
     std::size_t sources() const noexcept { return sources_; }
     SourceHandle source(std::size_t slot) const noexcept { return device_.source(slot); }
     std::uint64_t whoOf(std::size_t slot) const noexcept { return device_.whoOf(slot); }
@@ -456,8 +461,9 @@ private:
         lastAxisUs_ = axisAt;
         if (timeline_) timeline_->publish(position_, axisAt);
         position_ += n;
-        for (std::size_t s = 0; s < sources_; ++s) packet_.ready[s] = false;
+        for (std::size_t s = 0; s < sources_; ++s) { packet_.ready[s] = false; packet_.fill[s] = 0; }
         packet_.supplyOut = false;
+        packet_.outBefore = 0;
         packet_.deadlineUs = start + n * 1000000ULL / static_cast<std::uint64_t>(negotiated_.rate);
         if (feed_.fill && n <= maxFrames) feed_.fill(feed_.data, packet_, n);
         const auto revision = device_.revision();
@@ -505,6 +511,7 @@ private:
         if (held) {
             holds_.fetch_add(!held_.load(std::memory_order_relaxed), std::memory_order_relaxed);
             heldFrames_.fetch_add(n, std::memory_order_relaxed);
+            filledFrames_.fetch_add(device_.filledFrames(), std::memory_order_relaxed);
         }
         held_.store(held, std::memory_order_relaxed);
     }
@@ -561,7 +568,7 @@ private:
     bool suppliedSet_{false};
     std::atomic<std::uint64_t> axisSupplied_{}, axisRejected_{}, deadlineLocks_{}, lockAfterUsMax_{};
     std::atomic<bool> held_{false};                      // APR-002
-    std::atomic<std::uint64_t> holds_{}, heldFrames_{};
+    std::atomic<std::uint64_t> holds_{}, heldFrames_{}, filledFrames_{};
     // BL-001 diagnostics
     bool delivering_{false};                 // driver thread: the previous callback was delivered
     OutputEnd refusal_{OutputEnd::none};     // driver thread: why deliverable() last refused

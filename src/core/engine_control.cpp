@@ -220,13 +220,13 @@ bool EngineControl::outputGate(void* data, bool recovering) noexcept {
 ControlledBlock EngineControl::process(BlockStamp stamp, SourceBlockView sources,
                                        StereoOutputView out, bool outputPermission,
                                        bool recoveryReady, PostMixTap tap, CompletionTap completionTap,
-                                       bool supplyOut) noexcept {
+                                       bool supplyOut, std::uint32_t outBefore) noexcept {
     const auto end = published_.load(std::memory_order_acquire);
     auto authority = active();
     // Keep a stale block from applying commands even if its views are valid.
     if (!same(authority, {stamp.context, authority.owner})) authority = {};
     Work work{*this, stamp, authority, outputPermission, recoveryReady, consumed_.load(std::memory_order_relaxed), end};
-    auto report = core_.processWithHooks(stamp, sources, out, {false, 0, supplyOut},
+    auto report = core_.processWithHooks(stamp, sources, out, {false, 0, supplyOut, outBefore},
                                         {&work, beginBlock, outputGate, tap});
     if (work.recovery) {
         if (report.status == BlockStatus::rendered)
