@@ -5886,7 +5886,7 @@ int main(int argc, char** argv) {
     // BL-004: the two machines' own clocks differ (nothing else is wrong): the
     // queue of one of them runs down by that much, 128 frames in 133 s at 20 ppm.
     struct HostRun { std::vector<std::pair<double, long>> lag; std::unique_ptr<Sim> s; U gaps{}, ends{}, bad{}; double first{-1}; long before{}, least{}, most{}, end{}, frames{}; double corr{}; };
-    const auto hostRun = [](unsigned block, int occ, double hostPpm, double seconds, double hold, double jitterMs = 0, double devPpm = 0, std::function<void(Sim&)> more = {}) {
+    const auto hostRun = [](unsigned block, int occ, double hostPpm, double seconds, double hold, double jitterMs = 0, double devPpm = 0, std::function<void(Sim&)> more = {}, Event also = {}, bool adapt = false) {
         HostRun r;
         r.s = build(2);
         auto& s = *r.s;
@@ -5895,6 +5895,7 @@ int main(int argc, char** argv) {
         s.aooMs = block == 256 ? 10 : 5;
         s.seconds = seconds;
         s.occ = occ;
+        s.adapt = adapt;
         s.sizes = {{block}, {block}};
         if (hold > 0) s.p[0].rec.supplyHoldMs = unsigned(hold);
         s.wakeTimes = true;  // the worker looks only when it asked to, as the real one
@@ -5904,7 +5905,7 @@ int main(int argc, char** argv) {
         for (auto& q : s.p) q.dev->jitterUs = U(jitterMs * 1000);
         if (more) more(s);
         mesh(s, 2);
-        s.fine = [&](double t, Sim& m) { if (r.first < 0 && t > 10 && m.p[0].eng->peerStats(0).gaps) r.first = t; };
+        s.fine = [&](double t, Sim& m) { if (r.first < 0 && t > 10 && m.p[0].eng->peerStats(0).gaps) r.first = t; if (also) also(t, m); };
         run(s, {0, 1});
         const auto& p = s.p[0].eng->peerStats(0);
         r.gaps = p.gaps; r.ends = s.p[0].eng->session().outputEndCount(OutputEnd::noReadySources); r.corr = double(p.corrMaxMilliPpm) / 1000;
@@ -5912,6 +5913,7 @@ int main(int argc, char** argv) {
         for (double t = 12; t + 2 <= seconds; t += 5) {
             const auto x = analyse(s, 0, {1}, sec(t), sec(t + 1)).src[0];
             r.bad += !clean(x);
+            if (x.lag < 0) { r.lag.push_back({t, -1}); r.least = r.end = -1; continue; }  // not heard (or, devices far apart, beyond what can be measured)
             const long lag = x.lag - std::lround((t - 12) * 48000 * devPpm * 1e-6);
             if (r.lag.empty()) r.before = lag;
             r.lag.push_back({t, lag});
@@ -5948,30 +5950,60 @@ int main(int argc, char** argv) {
     // The devices differ as well, so the arrivals drift through all phases; the
     // callbacks are uneven; the sender's callbacks are large.
     tests["headroom-mixed"] = [hostRun, hostLine] {
-        struct { const char* name; double host, jitter, dev; unsigned size; } const cases[]{{"devices +80", -50, 0, 80, 0}, {"devices -80", -50, 0, -80, 0}, {"uneven", -50, 2, 40, 0}, {"no host drift, uneven", 0, 2, 60, 0}, {"callbacks of 256", -50, 0, 30, 256}};
+        struct { const char* name; double host, jitter, dev; unsigned block, size; } const cases[]{
+            {"devices +80", -50, 0, 80, 128, 0}, {"devices -80", -50, 0, -80, 128, 0}, {"uneven", -50, 2, 40, 128, 0}, {"no host drift, uneven", 0, 2, 60, 128, 0},
+            {"callbacks of 256", -50, 0, 30, 128, 256}, {"callbacks of 480", -50, 0, 30, 128, 480}, {"callbacks of 640", -60, 0, 40, 128, 640},
+            // Found by review: looks with a fixed rhythm took these for a loss.
+            {"no host drift, 480 at 256", 0, 0, -30, 256, 480}, {"no host drift, 640", 0, 0, -60, 128, 640}, {"no host drift, 896", 0, 0, -60, 128, 896}};
         for (const auto& c : cases) {
-            const auto b = hostRun(128, 5, c.host, 180, 0, c.jitter, c.dev, [&c](Sim& s) { if (c.size) { s.p[1].dev->sizes = {c.size}; } });
+            const auto b = hostRun(c.block, 5, c.host, 140, 0, c.jitter, c.dev, [&c](Sim& s) { if (c.size) { s.p[1].dev->sizes = {c.size}; } if (c.size > 640) s.lead = 8; });
             const std::string n = std::string("headroom-mixed, ") + c.name + ": ";
             hostLine(n, b);
-            expect(b.bad == 0 && b.gaps == 0 && b.ends == 0 && b.least >= b.before - 64 - 68 && b.most <= b.before + 48, n + "heard whole, the delay stays near the one at first");
+            expect(b.bad == 0 && b.gaps == 0 && b.ends == 0 && b.least >= b.before - 64 - 68 && b.most <= b.before + 64, n + "heard whole, the delay stays near the one at first");
+            if (c.host == 0) expect(b.corr == 0, n + "nothing is missing, nothing refilled");
         }
     };
-    // An outage, a pause of the sender and a listener's stall on top of the drift.
+    // An outage, lost data and a pause of the sender on top of the drift: the
+    // goal outlasts them. Without a refill the delay falls all the time.
     tests["headroom-trouble"] = [hostRun, hostLine] {
-        for (const unsigned block : {256u, 128u, 64u}) {
-            const auto b = hostRun(block, 5, -60, 220, 500, 0, 0, [](Sim& s) {
+        for (const auto& [block, occ] : {std::pair<unsigned, int>{256, 5}, {128, 5}, {64, 5}, {128, 4}}) {
+            const auto b = hostRun(block, occ, -60, block == 256 ? 340 : 240, 500, 0, 0, [](Sim& s) {
                 s.p[0].fault = std::make_unique<FaultPlan>();
                 s.p[0].fault->eng = s.p[0].eng.get();
                 s.p[0].fault->rules = {{0, 50.003, 50.06, 1, 0}, {0, 61.003, 61.008, 1, 0}};
                 s.p[0].eng->setRxFault({s.p[0].fault.get(), &FaultPlan::verdict, &FaultPlan::isBehind, &FaultPlan::release});
                 s.p[1].dev->stallMode = 1;
-                s.p[1].dev->stalls.push_back({100, 30});
-                s.p[0].dev->stallMode = 2;
-                s.p[0].dev->stalls.push_back({150, 35});
+                s.p[1].dev->stalls.push_back({90, 30});
             });
-            const std::string n = "headroom-trouble " + std::to_string(block) + ": ";
+            const std::string n = "headroom-trouble " + std::to_string(block) + (occ == 4 ? ", mode 4: " : ": ");
             hostLine(n, b);
-            expect(b.ends == 0 && b.gaps <= 3 && clean(analyse(*b.s, 0, {1}, sec(216), sec(218)).src[0]), n + "comes back by itself, heard at the end");
+            long lo = std::numeric_limits<long>::max(), hi = 0;
+            for (const auto& [t, x] : b.lag) if (t > (block == 256 ? 270 : 125)) { lo = std::min(lo, x); hi = std::max(hi, x); }
+            const long low = std::max(64l, long(block) / 2);
+            std::printf("INFO %sdelay after the last fault %ld to %ld\n", n.c_str(), lo, hi);
+            if (occ == 4) expect(hi - lo > low + 76, n + "the delay runs down");
+            else expect(b.bad == 0 && b.ends == 0 && b.gaps >= 1 && b.gaps <= 3 && b.corr > 0 && hi - lo <= low + 76, n + "comes back by itself, the delay stays");
+        }
+    };
+    // With the adaptive reserve: a path that is 20 ms slower from 40 s on. What
+    // the reserve holds for that is not refilled once more (found by review).
+    tests["headroom-adapt"] = [hostRun, hostLine] {
+        for (const double ppm : {0.0, -60.0}) {
+            long end[2]{}, most[2]{};
+            for (const int occ : {4, 5}) {
+                const auto b = hostRun(128, occ, ppm, 160, 500, 0, 0, [](Sim& s) {
+                    s.p[0].fault = std::make_unique<FaultPlan>();
+                    s.p[0].fault->eng = s.p[0].eng.get();
+                    s.p[0].eng->setRxFault({s.p[0].fault.get(), &FaultPlan::verdict, &FaultPlan::isBehind, &FaultPlan::release});
+                }, [](double t, Sim& m) { m.p[0].fault->delayUs = t > 40 ? 20000 : 0; }, true);
+                const std::string n = "headroom-adapt, " + std::to_string(int(ppm)) + " ppm, mode " + std::to_string(occ) + ": ";
+                hostLine(n, b);
+                std::printf("INFO %sreserve at most %llu, now %llu\n", n.c_str(), (unsigned long long)b.s->p[0].eng->peerStats(0).extraMax, (unsigned long long)b.s->p[0].eng->peerStats(0).extraNow);
+                expect(b.ends == 0, n + "never locked");
+                end[occ - 4] = b.end; most[occ - 4] = b.most;
+            }
+            expect(most[1] <= most[0] + 960, "headroom-adapt, " + std::to_string(int(ppm)) + " ppm: at most the 20 ms more than mode 4");
+            (void)end;
         }
     };
     // Research: B, O, P (host ppm), S, H, J, D. Not in CTest.

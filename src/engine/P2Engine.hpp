@@ -763,7 +763,8 @@ struct P2Config {
         // phase); the headroom can: how long before its turn the earliest
         // block of the last seconds came. More than half a block (at least
         // lowFrames) under what it was at first: the playback is slowed down,
-        // by at most lowMaxPpm, until it is back. Never more than at first.
+        // by at most lowMaxPpm, until it is back. Never more
+        // headroom than at first: a path that has become slower for good is made up for.
         int mode{3};
         double doseWaitSec{60};
         // Mode 3: a backlog that arrives as a step (a stalled device, 35 ms)
@@ -2190,7 +2191,7 @@ private:
         sl.occDose = double(sl.back * cfg_.block) / ((rate_ > 0 ? rate_ : 48000.0) * 1e-6);
         sl.occGiven = 0;
         sl.occStop = sl.occF;  // mode 4: back to what is queued now, seen once the blocks are
-        sl.headStop = headroom(sl);
+        sl.headStop = headroomNow(sl) ? headroom(sl) : -1e18;  // not known: the queue alone decides
         sl.occMeasure = goalMode() ? U(cfg_.occupancy.doseMeasureSec * tps) : 0;
         sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed);
     }
@@ -2815,13 +2816,19 @@ private:
         sl.headKnown = false;
         sl.headN = 0;
     }
-    // Mode 5: between the ticks, too, the worker looks at the socket: before
-    // every fifth, each time at another phase (5 and 17: blocks that come several
-    // at once, every so many ticks, are met at every phase as well). The ticks alone would see a
-    // block up to a period after it came. 0: not before this tick.
+    // Mode 5: between the ticks, too, the worker looks at the socket: before one
+    // tick in every five, drawn at random, at a random phase (17 steps). The
+    // ticks alone would see a block up to a period after it came; a fixed
+    // rhythm would miss the blocks of callbacks with a rhythm of their own (480
+    // frames repeat every 15 ticks). 0: not before this tick.
     U headroomLook(double due, U now) const noexcept {
-        if (cfg_.occupancy.mode != 5 || rxK_ % 5) return 0;
-        const U at = U(due - double(periodUs()) * double(rxK_ / 5 % 17 + 1) / 18);
+        if (cfg_.occupancy.mode != 5) return 0;
+        U h = rxK_ / 5 + 0x9E3779B97F4A7C15ull;  // splitmix64
+        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+        h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+        h ^= h >> 31;
+        if (rxK_ % 5 != h % 5) return 0;
+        const U at = U(std::max(0.0, due - double(periodUs()) * double((h >> 16) % 17 + 1) / 18));
         return at > now ? at : 0;
     }
     // 4.5.5f occupancy control of one slot, once per RX tick (RX worker).
@@ -2932,11 +2939,13 @@ private:
                 sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed);
             }
             if (sl.occDir > 0 && !sl.occMeasure && (queued <= sl.occStop || (known && head <= sl.headStop))) sl.occDir = 0;
-            if (known && !sl.occDir && head < sl.headGoal - std::max(O.lowFrames, B / 2)) {
+            // What `adaptive` has put aside for late data counts: not twice.
+            const double all = head + double(sl.extra - std::min(sl.extra, floorExtra())) * B;
+            if (known && !sl.occDir && all < sl.headGoal - std::max(O.lowFrames, B / 2)) {
                 sl.occDir = -1;
                 sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed);
             }
-            if (sl.occDir < 0 && (!known || head >= sl.headGoal)) sl.occDir = 0;
+            if (sl.occDir < 0 && (!known || all >= sl.headGoal)) sl.occDir = 0;
             want = sl.occDir < 0 ? -O.lowMaxPpm : sl.occDir * O.maxPpm;
         } else {
             // Excess: beyond the reference by more than the sawtooth band.
