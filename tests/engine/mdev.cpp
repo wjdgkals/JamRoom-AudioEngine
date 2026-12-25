@@ -3712,6 +3712,100 @@ int main(int argc, char** argv) {
         expect(log.take(o) && o.from == 7 && !log.take(o), "recover-log: goes on after it was read");
     };
 
+    // BL-028 (docs/RECOVERY_BL010.md section 6): listener 1's own device thread
+    // is held up, four participants. Late before a callback begins: the
+    // callback is on time by its own entry and the output goes on. Inside a
+    // callback for a block or longer: the block is past its deadline and the
+    // output locks (S2) until Recover. Neither depends on steadyRefill or on
+    // supplyHoldMs, and no other participant's output ends.
+    enum class Held { before, mixing, copying };
+    struct Hold {
+        Sim* s{};
+        U from{}, us{}, back{};
+        static void inside(void* d) noexcept {  // time passes for this callback only: the others' devices run on
+            auto& h = *static_cast<Hold*>(d);
+            if (h.back || vnow < g_t0 + h.from) return;
+            h.back = vnow;
+            vnow += h.us;
+        }
+    };
+    const auto deviceHeld = [](unsigned block, Held where, double ms, int refill, unsigned hold) {
+        auto s = build(4);
+        s->block = block;
+        s->lead = block == 256 ? 2 : 3;
+        s->aooMs = block == 256 ? 10 : 5;
+        s->seconds = 14;
+        s->refill = refill;
+        s->sizes.assign(4, {block});
+        s->p[1].rec.supplyHoldMs = hold;
+        make(*s, 3);
+        mesh(*s, 4);
+        auto h = std::make_unique<Hold>();
+        h->from = 11000000;
+        h->us = U(ms * 1000);
+        auto& d = *s->p[1].dev;
+        auto& x = s->p[1].eng->session();
+        if (where == Held::before) d.stalls.push_back({11.0, ms});
+        if (where == Held::mixing) x.setBoundary(&Hold::inside, h.get());
+        if (where == Held::copying) x.setCopySeams(nullptr, &Hold::inside, h.get());
+        bool returned = false;
+        d.after = [&] {
+            if (!h->back || returned) return;
+            returned = true;
+            vnow = h->back;
+            d.stalls.push_back({double(vnow - g_t0) / 1e6, ms});  // the thread's next callbacks wait for this one
+        };
+        bool again = false;
+        s->event = [&](double t, Sim& m) { if (!again && t >= 12.5) { again = true; m.p[1].own.recover(); } };
+        run(*s, {0, 1, 2, 3});
+        d.after = {};
+        x.setBoundary(nullptr, nullptr);
+        x.setCopySeams(nullptr, nullptr, nullptr);
+        return s;
+    };
+    for (const unsigned block : {256u, 128u})
+        tests["device-held-" + std::to_string(block)] = [deviceHeld, block] {
+            const double period = block / 48.0;
+            struct { const char* name; Held where; double ms; bool locks; } const cases[]{
+                {"20.4 ms before a callback", Held::before, 20.4, false},  // CI 51684470337: the longest seen there
+                {"0.7 block while mixing", Held::mixing, 0.7 * period, false},
+                {"1.1 blocks while mixing", Held::mixing, 1.1 * period, true},
+                {"1.4 blocks while mixing", Held::mixing, 1.4 * period, true},
+                {"1.1 blocks after the copy", Held::copying, 1.1 * period, true}};
+            for (const auto& c : cases) {
+                U endFrame[3]{};
+                for (int k = 0; k < 3; ++k) {  // refill on, off, on with a supply hold
+                    const auto s = deviceHeld(block, c.where, c.ms, k == 1 ? 0 : 1, k == 2 ? 500 : 0);
+                    const auto& x = s->p[1].eng->session();
+                    const std::string n = "device-held " + std::to_string(block) + ", " + c.name + (k == 0 ? "" : k == 1 ? ", refill off" : ", supply hold on") + ": ";
+                    U ends = 0, others = 0;
+                    for (std::size_t e = 1; e < outputEnds; ++e) {
+                        ends += x.outputEndCount(OutputEnd(e));
+                        for (const std::size_t i : {0, 2, 3}) others += s->p[i].eng->session().outputEndCount(OutputEnd(e));
+                    }
+                    endFrame[k] = x.lastOutputEndFrame();
+                    std::printf("INFO %sends %llu (%s) at %.4f s, not ready %llu, holds %llu\n", n.c_str(), (unsigned long long)ends, outputEndName(x.lastOutputEnd()),
+                                double(endFrame[k]) / 48000, (unsigned long long)s->p[1].eng->stats().notReady.load(), (unsigned long long)x.supplyHolds());
+                    if (c.locks) {
+                        const auto& o = s->p[1].dev->left;
+                        bool silent = true;
+                        for (U f = sec(11.03); f < sec(12.49); ++f) silent &= o[f] == 0.f;
+                        expect(ends == 1 && x.lastOutputEnd() == OutputEnd::deadline && x.supplyHolds() == 0, n + "locked, by the deadline");
+                        expect(silent, n + "silent until Recover");
+                    } else {
+                        expect(ends == 0 && x.supplyHolds() == 0, n + "the output goes on");
+                    }
+                    const auto a = analyse(*s, 1, ::others(4, 1), sec(13), sec(13.9), 0, true);
+                    bool heard = true;
+                    for (const auto& q : a.src) heard &= q.lag >= 0 && q.failed == 0;
+                    expect(heard, n + "everyone is heard at the end");
+                    expect(others == 0, n + "no other participant's output ends");
+                    expect(s->p[1].dev->overCeiling == 0, n + "within the ceiling");
+                }
+                expect(endFrame[0] == endFrame[1] && endFrame[0] == endFrame[2], "device-held: the same block whatever the options");
+            }
+        };
+
     // Silence the sender sends is a stream, not a shortage.
     tests["silence"] = [] {
         auto s = build(4);
