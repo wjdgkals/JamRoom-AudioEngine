@@ -168,6 +168,16 @@ private:
     sockaddr_in addr_{};
 };
 
+// Why a tick had nothing to play: no data left, a playable block still queued
+// (AOO's false underrun, BL-027), or blocks queued behind a lost one that may
+// still be resent (packet loss with resend on). notWritten (BL-010): the device
+// reached a block this engine's RX worker had not handed over (it was late, or
+// rarely the frame queue refused the block).
+enum class Shortage : int { data = 0, falseUnderrun = 1, missingBlock = 2, notWritten = 3 };
+inline const char* shortageName(Shortage s) noexcept {
+    return s == Shortage::data ? "data_short" : s == Shortage::falseUnderrun ? "false_underrun" : s == Shortage::missingBlock ? "missing_block" : "not_written";
+}
+
 // ------------------------------------------------------------ frame queue
 
 // RX -> device PCM, addressed by output frame position instead of by
@@ -193,6 +203,11 @@ public:
         // playable: resync or AOO not playing). concealed: gap frames that
         // carry the hold-and-fade (not stream PCM). ramps: fade-ins started.
         std::size_t played{}, held{}, concealed{}, ramps{};
+        // BL-010 (report only, with a tail): where a stream that has played
+        // stopped (first time in this read) and why, and where it last came back.
+        static constexpr U none = ~U(0);
+        U gapAt{none}, backAt{none};
+        Shortage why{};
     };
     // Stage 4.5.5e: device-side shaping of one participant's frames across
     // callbacks (device thread only, pre-allocated in the slot).
@@ -221,7 +236,7 @@ public:
     // Writer: PCM for output frames [b*B, (b+1)*B).
     // `ahead`: frames between the device's read position and this block's
     // start (queue occupancy at write time; 0 if late).
-    Write write(U b, const float* pcm, bool playing, U inc = 0, U* ahead = nullptr) noexcept {
+    Write write(U b, const float* pcm, bool playing, U inc = 0, U* ahead = nullptr, Shortage why = Shortage::data) noexcept {
         const U pos = b * block_;
         const U consumed = consumed_.load(std::memory_order_acquire);
         if (ahead) *ahead = pos > consumed ? pos - consumed : 0;
@@ -233,6 +248,7 @@ public:
         if (!s.word.compare_exchange_strong(w, word(b, inc, writing), std::memory_order_acq_rel)) return Write::busy;
         std::memcpy(s.pcm.data(), pcm, block_ * sizeof(float));
         s.playing = playing;
+        s.why = why;
         s.word.store(word(b, inc, ready), std::memory_order_release);
         return Write::ok;
     }
@@ -254,8 +270,10 @@ public:
             auto& s = slot_[b % slots];
             U w = word(b, inc, ready);
             bool play = false;
+            Shortage why = Shortage::notWritten;
             if (s.word.compare_exchange_strong(w, word(b, inc, reading), std::memory_order_acq_rel)) {
                 play = s.playing;
+                why = s.why;
                 if (play) std::memcpy(out + done, s.pcm.data() + off, take * sizeof(float));
                 else std::fill(out + done, out + done + take, 0.f);
                 s.word.store(word(b, inc, ready), std::memory_order_release);
@@ -267,6 +285,10 @@ public:
                 r.missing += take;
             }
             if (tail) {
+                if (tail->has && play == tail->gap) {
+                    if (play) r.backAt = f;
+                    else if (r.gapAt == Read::none) { r.gapAt = f; r.why = why; }
+                }
                 if (play) shapePlayed(*tail, out + done, take, shape, r);
                 else shapeGap(*tail, out + done, take, shape, r);
             }
@@ -304,6 +326,7 @@ private:
         std::atomic<U> word{};
         std::array<float, maxFrames> pcm{};
         bool playing{};  // written before the release store of `ready`
+        Shortage why{};  // !playing: what the stream lacked
     };
     std::array<Slot, slots> slot_{};
     std::size_t block_{256};
@@ -721,14 +744,6 @@ struct RxFault {
     bool (*release)(void* data, unsigned slot, U nowUs){};
 };
 
-// Why a tick had nothing to play: no data left, a playable block still queued
-// (AOO's false underrun, BL-027), or blocks queued behind a lost one that may
-// still be resent (packet loss with resend on).
-enum class Shortage : int { data = 0, falseUnderrun = 1, missingBlock = 2 };
-inline const char* shortageName(Shortage s) noexcept {
-    return s == Shortage::data ? "data_short" : s == Shortage::falseUnderrun ? "false_underrun" : "missing_block";
-}
-
 // BL-001 diagnostics (research, off unless set): one participant's stream
 // state changes and unplayable ticks in time order, with what the RX worker
 // saw. Pre-allocated by the owner; one writer (the RX worker), no locks.
@@ -756,6 +771,56 @@ struct StreamLog {
     std::vector<StreamEvent> v;
     std::atomic<std::size_t> n{0};
     std::atomic<U> lost{0};
+};
+
+// BL-010: one interruption of one participant's sound, as the device played it
+// (docs/RECOVERY_BL010.md). Counted from the participant's first frame without
+// stream PCM, or from when the output opened if that was later. Blocks AOO filled with zeros for lost packets count as played
+// (PeerStats::aooLost). Report only: nothing in the engine reads it.
+struct Outage {
+    // resumed: the stream plays again. locked: the output ended in it (`end`:
+    // why) and stays silent until an explicit Recover, whatever the stream
+    // does. left: the participant was removed. closed: the device was.
+    enum class Result : std::uint8_t { resumed, locked, left, closed };
+    U who{};              // participant incarnation (P2Engine::peerWho)
+    unsigned slot{};
+    Shortage why{};       // what was missing when it began
+    U from{}, frames{};   // device output position, length
+    U silent{};           // frames of it (whole callbacks) in which no participant played
+    bool heard{};         // the output was open during it
+    Result result{};
+    OutputEnd end{OutputEnd::none};
+    // A short interruption that went by without the user / silence that lasts.
+    bool recovered() const noexcept { return heard && result == Result::resumed; }
+    bool lasting() const noexcept { return result == Result::locked; }
+};
+inline const char* outageResultName(Outage::Result r) noexcept {
+    static const char* n[]{"resumed", "locked", "left", "closed"};
+    return std::size_t(r) < 4 ? n[std::size_t(r)] : "?";
+}
+// One writer (the device callback, or the owner while none can run), one
+// reader (the owner). A full log loses the newest and counts it.
+class OutageLog {
+public:
+    static constexpr std::size_t size = 256;
+    void add(const Outage& o) noexcept {
+        const U w = w_.load(std::memory_order_relaxed);
+        if (w - r_.load(std::memory_order_acquire) >= size) { lost_.fetch_add(1, std::memory_order_relaxed); return; }
+        v_[w % size] = o;
+        w_.store(w + 1, std::memory_order_release);
+    }
+    bool take(Outage& o) noexcept {
+        const U r = r_.load(std::memory_order_relaxed);
+        if (r == w_.load(std::memory_order_acquire)) return false;
+        o = v_[r % size];
+        r_.store(r + 1, std::memory_order_release);
+        return true;
+    }
+    U lost() const noexcept { return lost_.load(std::memory_order_relaxed); }
+
+private:
+    std::array<Outage, size> v_{};
+    std::atomic<U> w_{0}, r_{0}, lost_{0};
 };
 
 // Worker wait: until `us` on the engine clock. Injectable for virtual time.
@@ -962,6 +1027,7 @@ public:
     void close() {
         stopWorkers();
         session_.close();
+        endOutages();
         freeAoo();
     }
     // Explicit only: new generation, new AOO objects, output locked again.
@@ -1022,6 +1088,12 @@ public:
         if (t) input_.setTrace(&t->log[trace::ring], &t->log[trace::pull]);
         session_.setTraceCore(t ? &t->log[trace::core] : nullptr);
     }
+
+    // BL-010, owner: the next finished interruption, oldest first (false: none).
+    // One that is still going on is reported when it ends, at the latest by
+    // close() or restart().
+    bool takeOutage(Outage& o) noexcept { return outages_.take(o); }
+    U outagesLost() const noexcept { return outages_.lost(); }
 
     // BL-001 research log of stream events (before start; null: off).
     void setStreamLog(StreamLog* l) noexcept { streamLog_ = l; }
@@ -1236,12 +1308,19 @@ private:
         bool keepSurplus{};  // B3b: dropped out again soon after a return
         int occDir{};  // guard: +1 draining a backlog, -1 refilling, 0 idle
         bool settledBefore{};  // 4.5.5f: the guard reference had settled before the current outage
+        U usual{};       // BL-010: most datagrams in one RX tick while playing, since the last return
+        bool dropped{};  // BL-010: the early drop was used in this outage
         U burst{};       // 4.5.5f: most datagrams in one RX tick since the outage began
         // published: epoch << 8 | StreamState (RX writes, anyone reads)
         std::atomic<U> stream{0};
         // 4.5.5e device thread: fade-in / concealment across callbacks
         FrameQueue::Tail tail{};
         U unplayed{};  // APR-002 device thread: frames since the slot last played
+        // BL-010 device thread: the interruption going on, the output's ends
+        // when it was first seen open, the end of the last callback it was out in
+        Outage out{};
+        bool outOpen{};
+        U outEnds{}, outTo{};
     };
     struct Held {
         unsigned slot{};
@@ -1361,7 +1440,7 @@ private:
         sl.stats.playing.fetch_add(playing, std::memory_order_relaxed);
         if (trace_ && i == 0) trace_->log[trace::produced].add(trace::nowNs(), sl.k, trace_->produced.add(pcm, cfg_.block));
         U ahead = 0;
-        const auto w = sl.queue.write(sl.k + cfg_.lead, pcm, playing, sl.rxSeen, &ahead);
+        const auto w = sl.queue.write(sl.k + cfg_.lead, pcm, playing, sl.rxSeen, &ahead, why);
         if (w == FrameQueue::Write::ok) {
             sl.stats.aheadSum.fetch_add(ahead, std::memory_order_relaxed);
             sl.stats.aheadN.fetch_add(1, std::memory_order_relaxed);
@@ -1584,6 +1663,7 @@ private:
         const U arrived = sl.arrived;
         sl.arrived = 0;
         if (sl.down && arrived > sl.burst) sl.burst = arrived;
+        if (sl.st == StreamState::playing && playable && arrived > sl.usual) sl.usual = arrived;
         auto& st = sl.stats;
         auto outageEnd = [&] {
             const U ticks = sl.k - sl.downSince;
@@ -1600,6 +1680,7 @@ private:
             }
             sl.down = false;
             sl.resetDone = false;
+            sl.usual = 0;
             publish(sl, StreamState::playing);
         };
         auto enterResync = [&](bool resume) {
@@ -1615,7 +1696,7 @@ private:
                 sl.okRun = 0;
             }
             publish(sl, StreamState::resync);
-            if (sl.okRun >= need) {
+            if (sl.okRun >= need || dropNow(sl, fill)) {
                 if (excessAfterBurst(sl, fill)) {
                     resetSource(sl);
                     st.staleResets.fetch_add(1, std::memory_order_relaxed);
@@ -1634,6 +1715,7 @@ private:
         case StreamState::playing:
             if (!playable) {
                 sl.burst = 0;
+                sl.dropped = false;
                 sl.settledBefore = sl.occRef >= 0;
                 sl.down = true;
                 if (sl.wasOut && double(sl.k - sl.backAt) * double(cfg_.block) < cfg_.trimRepeatSec * (rate_ > 0 ? rate_ : 48000.0)) sl.keepSurplus = true;
@@ -1671,7 +1753,7 @@ private:
                 resetSource(sl);
                 st.staleResets.fetch_add(1, std::memory_order_relaxed);
                 sl.okRun = 0;
-            } else if (++sl.okRun >= need) {
+            } else if (++sl.okRun >= need || dropNow(sl, fill)) {
                 if (excessAfterBurst(sl, fill)) {  // 4.5.5f: still silent here, no cut
                     resetSource(sl);
                     st.staleResets.fetch_add(1, std::memory_order_relaxed);
@@ -1703,6 +1785,18 @@ private:
     // reference settled, 1.5 s): a sender whose callbacks are so irregular
     // that it keeps underrunning refills with jitter it will need again
     // (dropping it measured worse, mdev `burst`).
+    // BL-010, with supplyHoldMs only: such a burst is dropped at the first
+    // tick that shows it, not after a full resync spent on it. Once per outage
+    // and only for more datagrams at once than this sender delivers while it
+    // plays: one whose callbacks span several blocks fills the queue in every
+    // period, and dropping that each time would keep it out for good. After
+    // that, and on a tick whose queue was just reset (okRun 0: `fill` is older),
+    // the rule at the end of the resync decides alone.
+    bool dropNow(Slot& sl, float fill) const noexcept {
+        if (!cfg_.recovery.supplyHoldMs || sl.dropped || !sl.okRun || sl.burst <= sl.usual || !excessAfterBurst(sl, fill)) return false;
+        sl.dropped = true;
+        return true;
+    }
     bool excessAfterBurst(const Slot& sl, float fill) const noexcept {
         const auto& O = cfg_.occupancy;
         return O.mode && O.dropExcess && sl.down && sl.settledBefore && sl.burst >= 3 && fill >= 0.f &&
@@ -1904,6 +1998,63 @@ private:
         captured_.fetch_add(n, std::memory_order_release);
         stats_.captureFrames.fetch_add(n, std::memory_order_relaxed);
     }
+    // ---- BL-010: interruptions (device thread, no effect on the audio)
+    U outputEndsSeen() const noexcept {
+        U n = 0;
+        for (std::size_t i = 1; i < outputEnds; ++i) n += session_.outputEndCount(OutputEnd(i));
+        return n;
+    }
+    void endOutage(Slot& sl, Outage::Result result, U at) noexcept {
+        if (!sl.outOpen) return;
+        sl.outOpen = false;
+        if (sl.out.heard && outputEndsSeen() != sl.outEnds) {  // before this callback: the output went first
+            result = Outage::Result::locked;
+            at = session_.lastOutputEndFrame();
+            sl.out.end = session_.lastOutputEnd();
+        }
+        sl.out.result = result;
+        sl.out.frames = at - std::min(at, sl.out.from);
+        sl.out.silent = std::min(sl.out.silent, sl.out.frames);  // a lock counts from its callback on
+        outages_.add(sl.out);
+    }
+    // One slot's read of the callback [begin, end).
+    void trackOutage(unsigned i, Slot& sl, const FrameQueue::Read& r, U who, U begin, U end) noexcept {
+        if (!sl.outOpen && r.gapAt == FrameQueue::Read::none && !(sl.tail.has && sl.tail.gap)) return;
+        const bool open = session_.delivering();  // after the previous callback
+        if (sl.outOpen) {
+            if (sl.out.heard && outputEndsSeen() != sl.outEnds) {
+                endOutage(sl, Outage::Result::locked, end);
+            } else if (!sl.out.heard && open) {  // the output opened meanwhile: heard from here on
+                sl.out.heard = true;
+                sl.out.from = begin;
+                sl.out.silent = 0;
+                sl.outEnds = outputEndsSeen();
+            }
+        }
+        if (sl.outOpen && r.backAt != FrameQueue::Read::none && !sl.tail.gap) {
+            endOutage(sl, Outage::Result::resumed, r.backAt);
+            return;
+        }
+        sl.outTo = end;
+        // New, or still out after a lock and a Recover (the same cause).
+        const bool fresh = r.gapAt != FrameQueue::Read::none;
+        if (sl.outOpen || !(fresh || (open && sl.tail.has && sl.tail.gap))) return;
+        const Shortage why = fresh ? r.why : sl.out.why;
+        sl.out = Outage{};
+        sl.out.who = who;
+        sl.out.slot = i;
+        sl.out.why = why;
+        sl.out.from = fresh ? r.gapAt : begin;
+        sl.out.heard = open;
+        sl.outEnds = outputEndsSeen();
+        sl.outOpen = true;
+        // Over within this very callback (larger than a block).
+        if (!sl.tail.gap) endOutage(sl, Outage::Result::resumed, r.backAt);
+    }
+    // Owner, no callback can run: the device is closed.
+    void endOutages() noexcept {
+        for (auto& sl : *slots_) endOutage(sl, Outage::Result::closed, sl.outTo);
+    }
     static void fillThunk(void* p, Packet& packet, std::size_t n) noexcept { static_cast<P2Engine*>(p)->fill(packet, n); }
     void fill(Packet& packet, std::size_t n) noexcept {
         lastCallback_.store(n, std::memory_order_relaxed);
@@ -1922,12 +2073,14 @@ private:
             packet.ready[i] = false;
             packet.who[i] = 0;
             if (PeerState(c & 3) != PeerState::active) {
+                endOutage(sl, Outage::Result::left, pos);
                 std::fill(plane, plane + n, 0.f);
                 sl.queue.skip(pos + n);
                 continue;
             }
             const U who = sl.who.load(std::memory_order_relaxed);
             if (sl.tail.epoch != (c >> 2)) {  // 4.5.5e: a new participant starts with a fresh tail
+                endOutage(sl, Outage::Result::left, pos);
                 sl.tail = FrameQueue::Tail{};
                 sl.tail.epoch = c >> 2;
                 sl.unplayed = 0;
@@ -1939,6 +2092,7 @@ private:
                 std::fill(plane, plane + n, 0.f);
                 continue;
             }
+            trackOutage(i, sl, r, who, pos, pos + n);
             packet.ready[i] = r.played > 0;  // stream PCM only (held, missing and concealed frames are not)
             packet.who[i] = who;  // a new participant gets a fresh core source (VirtualDevice::renew)
             anyReady |= packet.ready[i];
@@ -1962,6 +2116,8 @@ private:
             sl.stats.framesConcealed.fetch_add(r.concealed, std::memory_order_relaxed);
             sl.stats.ramps.fetch_add(r.ramps, std::memory_order_relaxed);
         }
+        if (!anyReady)
+            for (unsigned i = 0; i < cfg_.peers; ++i) (*slots_)[i].out.silent += (*slots_)[i].outOpen ? n : 0;
         // APR-002: a participant that has played and is still in its slot is
         // out; a removed or never heard one is not a brief outage.
         packet.supplyOut = !anyReady && supplyOut;
@@ -1997,6 +2153,7 @@ private:
     }
     static void resetThunk(void* p) noexcept { static_cast<P2Engine*>(p)->resetDevice(); }
     void resetDevice() noexcept {  // DeviceSession::open, callbacks quiescent
+        endOutages();
         for (auto& sl : *slots_) {
             sl.queue.reset(cfg_.block);
             sl.tail = FrameQueue::Tail{};
@@ -2049,6 +2206,7 @@ private:
     unsigned resyncNeed_{1};
     int32_t resendLimit_{};
     U aooCapacity_{};  // 4.5.5f: AOO sink audio queue (samples): whole blocks of its buffer
+    OutageLog outages_;  // BL-010
     // 4.5.5e research fault injection (RX worker after start)
     RxFault fault_{};
     std::vector<Held> held_;

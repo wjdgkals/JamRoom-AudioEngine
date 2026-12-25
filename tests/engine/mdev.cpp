@@ -202,6 +202,7 @@ struct Owner {
     U recoverId{};
     bool applied{};
     std::vector<Result> results;
+    std::vector<Outage> outages;  // BL-010
     void tick() {
         e->heartbeat();
         Result r{};
@@ -210,6 +211,8 @@ struct Owner {
             if (r.command.kind == CommandKind::recover && r.command.id == recoverId && r.outcome == Outcome::applied)
                 applied = e->enableSend();
         }
+        Outage o{};
+        while (e->takeOutage(o)) outages.push_back(o);
     }
     void recover() {
         recoverId = ++nextId;
@@ -3307,6 +3310,243 @@ int main(int argc, char** argv) {
         const double endS = double(x.lastOutputEndUs() - s->t0) / 1e6;
         std::printf("INFO hold-stale: holds %llu, output ended %s at %.4f s\n", (unsigned long long)x.supplyHolds(), outputEndName(x.lastOutputEnd()), endS);
         expect(x.supplyHolds() == 0 && x.lastOutputEnd() == OutputEnd::noReadySources && endS < 11.52, "hold-stale: locks at once");
+    };
+
+    // BL-010 R1 (docs/RECOVERY_BL010.md): injected faults on the way to
+    // listener 0, whose only sender is participant 1, supplyHoldMs off and on.
+    // Off: a gap in the output ends it until Recover. On: every one of these
+    // is over within the budget and goes by without the user. The interruption
+    // log (P2Engine::takeOutage) must tell the same story as the output.
+    struct Inject {
+        std::string name;
+        std::vector<Rule> rules;                         // datagrams (FaultPlan)
+        std::vector<std::pair<double, double>> tx, rx;   // the sender's TX worker, the listener's RX worker
+        std::vector<ManualDevice::Stall> dev;            // the sender's device
+        Shortage why{};
+        bool again{};                                    // more than one interruption
+    };
+    struct Recovered {
+        std::unique_ptr<Sim> s;
+        std::vector<Outage> heard;  // interruptions of the open output, from 10.5 s on
+        U ends{}, held{}, holds{}, longest{}, lasting{};
+        long lag0{}, lag1{};
+        bool clean{};
+    };
+    const auto recoverRun = [](unsigned block, const Inject& f, unsigned hold, double seconds = 20, Event ev = {}, unsigned peers = 2, unsigned sender = 0, double recoverAt = 8) {
+        Recovered r;
+        r.s = build(peers);
+        auto& s = *r.s;
+        s.block = block;
+        s.lead = block == 256 ? 2 : block == 128 ? 3 : 4;
+        s.aooMs = block == 256 ? 10 : 5;
+        s.seconds = seconds;
+        s.sizes.assign(peers, {block});
+        if (sender) s.sizes[1] = {sender};
+        s.p[0].recoverAt = recoverAt;
+        s.p[0].rec.supplyHoldMs = hold;
+        s.p[0].fault = std::make_unique<FaultPlan>();
+        s.p[0].fault->rules = f.rules;
+        s.p[0].rxStalls = f.rx;
+        s.p[1].txStalls = f.tx;
+        make(s, peers - 1);
+        s.p[1].dev->stalls = f.dev;
+        mesh(s, peers);
+        s.event = std::move(ev);
+        std::vector<std::size_t> all(peers);
+        for (std::size_t i = 0; i < peers; ++i) all[i] = i;
+        run(s, all);
+        auto& e = *s.p[0].eng;
+        r.ends = e.session().outputEndCount(OutputEnd::noReadySources);
+        r.held = e.session().supplyHeldFrames();
+        r.holds = e.session().supplyHolds();
+        e.close();  // the owner's order: close, then the rest of the log
+        s.p[0].own.tick();
+        for (const auto& o : s.p[0].own.outages)
+            if (o.heard && o.from >= sec(10.5)) {
+                r.heard.push_back(o);
+                r.longest = std::max(r.longest, o.frames);
+                r.lasting += o.lasting();
+            }
+        const auto who = others(peers, 0);  // participant 1 first
+        if (recoverAt < 9) r.lag0 = analyse(s, 0, who, sec(9), sec(10.9)).src[0].lag;
+        const auto a = analyse(s, 0, who, sec(seconds - 2.5), sec(seconds - 0.5));
+        r.lag1 = a.src[0].lag;
+        r.clean = true;
+        for (const auto& x : a.src) r.clean &= clean(x);
+        return r;
+    };
+    const auto injections = [] {
+        std::vector<Inject> v;
+        const auto at = [](double ms) { return std::pair<double, double>{11.0, 11.0 + ms / 1000}; };
+        v.push_back({"none", {}, {}, {}, {}, {}, false});
+        // CI 51675864682: the sender stopped for 13.5 ms, the listener was silent for 28 s.
+        for (const double ms : {13.5, 22.0, 30.0}) v.push_back({"sender worker " + std::to_string(int(ms)) + " ms", {}, {at(ms)}, {}, {}, {}, false});
+        for (const double ms : {13.5, 19.0}) v.push_back({"sender device " + std::to_string(int(ms)) + " ms", {}, {}, {}, {{11.0, ms}}, {}, false});
+        for (const double ms : {20.0, 40.0, 300.0}) v.push_back({"own worker " + std::to_string(int(ms)) + " ms", {}, {}, {at(ms)}, {}, Shortage::notWritten, false});
+        for (const double ms : {20.0, 200.0}) v.push_back({"loss " + std::to_string(int(ms)) + " ms", {{0, 11.0, 11.0 + ms / 1000, 1, 0}}, {}, {}, {}, {}, false});
+        for (const double ms : {20.0, 40.0, 200.0}) v.push_back({"late " + std::to_string(int(ms)) + " ms", {{0, 11.0, 11.0 + ms / 1000, 2, 0}}, {}, {}, {}, {}, false});
+        Inject rep{"loss 20 ms every 0.4 s", {}, {}, {}, {}, {}, true};
+        for (double t = 11; t < 16; t += 0.4) rep.rules.push_back({0, t, t + 0.02, 1, 0});
+        v.push_back(rep);
+        return v;
+    };
+    const auto irregular = [](U seed, double ms) {  // up to `ms` late, 0.1 to 1 s apart
+        Inject f{"irregular, up to " + std::to_string(int(ms)) + " ms late, " + std::to_string(seed), {}, {}, {}, {}, {}, true};
+        std::minstd_rand rnd{unsigned(seed)};
+        const auto u = [&] { return double(rnd() - 1) / double(std::minstd_rand::max()); };
+        for (double t = 11; t < 17; t += 0.1 + 0.9 * u()) f.rules.push_back({0, t, t + ms * u() / 1000, 2, 0});
+        return f;
+    };
+    const auto judge = [recoverRun](unsigned block, const Inject& f) {
+        const auto off = recoverRun(block, f, 0);
+        auto on = recoverRun(block, f, 500);
+        const std::string n = "recover " + std::to_string(block) + ", " + f.name + ": ";
+        U silent = 0, wrong = 0;
+        bool went = true;
+        for (const auto& o : on.heard) { silent += o.silent; went &= o.recovered(); wrong += o.why != f.why; }
+        std::printf("INFO %soff: ends %llu | on: interruptions %zu (%s), longest %.1f ms, silent %.1f ms, lag %ld -> %ld\n", n.c_str(), (unsigned long long)off.ends,
+                    on.heard.size(), on.heard.empty() ? "-" : shortageName(on.heard[0].why), double(on.longest) / 48, double(on.held) / 48, on.lag0, on.lag1);
+        expect(on.ends == 0 && went && on.clean, n + "on: goes on without Recover, every block heard afterwards");
+        expect(on.heard.size() == on.holds && silent == on.held && wrong == 0, n + "on: the log has each interruption, its silence and its cause");
+        const auto& a = off.s->p[0].dev->left;
+        const auto& b = on.s->p[0].dev->left;
+        if (on.holds) {
+            expect(off.ends == 1 && off.lasting == 1 && off.heard.size() == 1 && off.heard[0].end == OutputEnd::noReadySources && off.heard[0].from == on.heard[0].from,
+                   n + "off: the first interruption ends the output for good, and is logged as lasting");
+            const auto to = std::ptrdiff_t(on.heard[0].from);
+            expect(std::equal(a.begin(), a.begin() + to, b.begin()), n + "bit-identical up to it");
+        } else {
+            expect(off.ends == 0 && off.heard.empty() && a == b, n + "no interruption, bit-identical output");
+        }
+        if (!f.again) expect(on.lag1 <= on.lag0 + 2 && on.heard.size() <= 1, n + "on: one interruption at most, delay not grown");
+        expect(on.s->p[0].dev->overCeiling == 0, n + "output within the ceiling");
+        return on;
+    };
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["recover-" + std::to_string(block)] = [judge, injections, block] {
+            U met = 0;
+            for (const auto& f : injections()) met += judge(block, f).holds > 0;
+            expect(met >= 9, "recover: the faults do interrupt the output");
+        };
+    // The irregular late data that locked 8 of 8 runs (START_TRIM.md 6.5) and
+    // more. While interruptions follow each other within 1.5 s, the late data
+    // stays queued as delay (the margin is the business of BL-013): bounded here.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["recover-irregular-" + std::to_string(block)] = [judge, irregular, block] {
+            U met = 0;
+            for (U seed = 1; seed <= 8; ++seed) {
+                const auto r = judge(block, irregular(seed, block == 256 ? 24 : block == 128 ? 24 : 16));
+                met += r.holds > 0;
+                expect(r.lag1 <= r.lag0 + long(sec(0.0267)) + 2, "recover-irregular: the delay left behind is not more than the late data");
+            }
+            expect(met >= 6, "recover-irregular: the faults do interrupt the output");
+        };
+    // A burst that must be dropped is dropped at once, not after a resync
+    // spent on it: 32 ms of silence, 48 ms with the drop at its end.
+    tests["recover-burst"] = [recoverRun] {
+        const auto r = recoverRun(256, {"", {{0, 11.0, 11.02, 2, 0}}, {}, {}, {}, {}, false}, 500);
+        const U drops = r.s->p[0].eng->peerStats(0).excessDrops;
+        std::printf("INFO recover-burst: %.1f ms, bursts dropped %llu\n", double(r.longest) / 48, (unsigned long long)drops);
+        expect(r.heard.size() == 1 && r.clean && r.lag1 <= r.lag0 + 2 && drops == 1, "recover-burst: the burst is dropped, the delay is as before");
+        expect(r.longest <= sec(0.040), "recover-burst: one resync of silence, not two");
+    };
+    // A sender whose callbacks span several network blocks delivers a burst in
+    // every period. That is its normal arrival and must not keep it out.
+    tests["recover-callbacks"] = [recoverRun] {
+        struct { unsigned block, sender; } const sizes[]{{64, 256}, {128, 512}, {256, 480}};
+        for (const auto& c : sizes)
+            for (const unsigned peers : {2u, 3u})
+                for (const int mode : {1, 2}) {
+                    const auto r = recoverRun(c.block, {"", {{0, 11.0, 11.04, mode, 0}}, {}, {}, {}, {}, false}, 500, 15, {}, peers, c.sender);
+                    U out = 0;
+                    bool back = !r.heard.empty();
+                    for (const auto& o : r.heard) if (o.slot == 0) { out = std::max(out, o.frames); back &= o.recovered(); }
+                    const std::string n = "recover-callbacks " + std::to_string(c.sender) + " on " + std::to_string(c.block) + ", " + std::to_string(peers) + " peers, " + (mode == 1 ? "lost" : "late") + ": ";
+                    std::printf("INFO %sout %.1f ms, %zu logged, drops %llu\n", n.c_str(), double(out) / 48, r.heard.size(), (unsigned long long)r.s->p[0].eng->peerStats(0).excessDrops.load());
+                    expect(r.ends == 0 && back && r.clean && out <= sec(0.1), n + "back by itself within 100 ms");
+                }
+    };
+    // How an interruption ends when it does not simply pass. None of these
+    // opens the output again, whatever the stream does afterwards.
+    tests["recover-ends"] = [recoverRun] {
+        const auto silentAfter = [](const Recovered& r, double t) {
+            const auto& o = r.s->p[0].dev->left;
+            for (U f = sec(t); f < o.size(); ++f) if (o[f] != 0.f) return false;
+            return o.size() > sec(t);
+        };
+        const Inject shortOne{"", {{0, 11.0, 11.3, 1, 0}}, {}, {}, {}, {}, false};
+        const auto once = [](double when, std::function<void(Sim&)> what) {
+            return [=, done = false](double t, Sim& m) mutable { if (!done && t >= when) { done = true; what(m); } };
+        };
+        const auto check = [&](const char* n, const Recovered& r, Outage::Result res, OutputEnd end, double ms) {
+            const bool one = r.heard.size() == 1;
+            const auto o = one ? r.heard[0] : Outage{};
+            std::printf("INFO recover-ends %s: %zu logged, %s, %s, %.1f ms\n", n, r.heard.size(), outageResultName(o.result), outputEndName(o.end), double(o.frames) / 48);
+            expect(one && o.result == res && o.end == end && std::fabs(double(o.frames) / 48 - ms) <= 15 && !o.recovered(), std::string("recover-ends: ") + n);
+        };
+        const auto out = recoverRun(128, {"", {{0, 11.0, 11.8, 1, 0}}, {}, {}, {}, {}, false}, 500, 14);
+        check("budget used up", out, Outage::Result::locked, OutputEnd::noReadySources, 500);
+        expect(silentAfter(out, 11.6), "recover-ends: the stream is back at 11.8 s, the output stays locked");
+        const auto stop = recoverRun(128, shortOne, 500, 14, once(11.15, [](Sim& m) { m.p[0].eng->emergencyStop(); }));
+        check("Stop", stop, Outage::Result::locked, OutputEnd::stopped, 140);
+        expect(silentAfter(stop, 11.02), "recover-ends: Stop, silent for good");
+        const auto fault = recoverRun(128, shortOne, 500, 14, once(11.15, [](Sim& m) { m.p[0].dev->fail(); }));
+        check("device fault", fault, Outage::Result::locked, OutputEnd::fault, 140);
+        const auto closed = recoverRun(128, shortOne, 500, 11.15);
+        check("device closed", closed, Outage::Result::closed, OutputEnd::none, 140);
+        // Beside another participant: the output stays open, no silence.
+        const auto left = recoverRun(128, shortOne, 500, 14, once(11.15, [](Sim& m) { m.p[0].eng->removePeer(0); }), 3);
+        check("participant removed", left, Outage::Result::left, OutputEnd::none, 140);
+        expect(left.ends == 0 && left.held == 0 && left.heard.size() == 1 && left.heard[0].silent == 0, "recover-ends: removed, the other one played on");
+    };
+    // What was not heard is not counted: out before the output opened, and out
+    // across a Stop and the Recover after it.
+    tests["recover-unheard"] = [recoverRun] {
+        const auto early = recoverRun(256, {"", {{0, 10.0, 12.1, 1, 0}}, {}, {}, {}, {}, false}, 500, 16, {}, 3, 0, 12.0);
+        expect(early.heard.size() == 1 && early.heard[0].recovered() && early.heard[0].from >= sec(11.99) && early.heard[0].frames < sec(0.2),
+               "recover-unheard: out since 10 s, the output opened at 12 s: counted from there");
+        int step = 0;
+        const auto again = recoverRun(256, {"", {{0, 11.0, 13.0, 1, 0}}, {}, {}, {}, {}, false}, 500, 16, [&](double t, Sim& m) {
+            if (step == 0 && t >= 11.2) { step = 1; m.p[0].eng->emergencyStop(); }
+            if (step == 1 && t >= 11.5) { step = 2; m.p[0].own.recover(); }
+        }, 3);
+        const auto& h = again.heard;
+        const bool two = h.size() == 2;
+        if (two) std::printf("INFO recover-unheard: %.1f ms %s, then %.1f ms %s\n", double(h[0].frames) / 48, outputEndName(h[0].end), double(h[1].frames) / 48, outageResultName(h[1].result));
+        expect(two && h[0].lasting() && h[0].end == OutputEnd::stopped && h[1].recovered() && h[1].from >= sec(11.49) && h[1].from + h[1].frames >= sec(12.99) &&
+                   h[1].from + h[1].frames <= sec(13.1), "recover-unheard: still out after Stop and Recover: a second entry until it is back");
+    };
+    // Three participants: one out beside another that plays, and a stall of
+    // the listener's own RX worker, which takes both away.
+    tests["recover-three"] = [recoverRun] {
+        for (const unsigned hold : {0u, 500u}) {
+            const auto one = recoverRun(256, {"", {{0, 11.0, 11.05, 1, 0}}, {}, {}, {}, {}, false}, hold, 16, {}, 3);
+            expect(one.ends == 0 && one.held == 0 && one.heard.size() == 1 && one.heard[0].slot == 0 && one.heard[0].silent == 0 && one.heard[0].recovered(),
+                   "recover-three: one participant out, logged, no silence, no hold");
+            // 1 may come back at another delay: it is searched again there, or its
+            // mistimed reference would be counted against 2.
+            const auto a = analyse(*one.s, 0, {1, 2}, sec(10.5), sec(15), 0, true);
+            print("recover-three", 0, {1, 2}, a);
+            const auto& st = one.s->p[0].eng->peerStats(1);
+            std::printf("INFO recover-three: participant 2 gaps %llu, output ends %llu\n", (unsigned long long)st.gaps.load(), (unsigned long long)one.ends);
+            expect(clean(a.src[1]) && a.src[1].lag == analyse(*one.s, 0, {1, 2}, sec(9), sec(10.9)).src[1].lag, "recover-three: the other one is heard throughout, at the same delay");
+        }
+        const auto both = recoverRun(256, {"", {}, {}, {{11.0, 11.05}}, {}, Shortage::notWritten, false}, 500, 16, {}, 3);
+        expect(both.ends == 0 && both.holds == 1 && both.heard.size() == 2 && both.clean,
+               "recover-three: the own worker stalls, both are back without Recover");
+        for (const auto& o : both.heard) expect(o.why == Shortage::notWritten && o.recovered() && o.silent > 0, "recover-three: logged as the own worker's delay");
+    };
+    tests["recover-log"] = [] {
+        OutageLog log;
+        Outage o{};
+        for (U i = 0; i < OutageLog::size + 10; ++i) { o.from = i; log.add(o); }
+        U n = 0;
+        bool order = true;
+        while (log.take(o)) order &= o.from == n++;
+        expect(n == OutageLog::size && log.lost() == 10 && order, "recover-log: a full log keeps the oldest and counts the rest");
+        o.from = 7;
+        log.add(o);
+        expect(log.take(o) && o.from == 7 && !log.take(o), "recover-log: goes on after it was read");
     };
 
     // Silence the sender sends is a stream, not a shortage.

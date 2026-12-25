@@ -155,6 +155,7 @@ struct Side {
     Snap atOpen, atStop;
     std::unique_ptr<StreamLog> streamLog;  // BL-001
     silence::Ends ends;
+    silence::Outages outages;  // BL-010
     std::vector<int> slotOf;              // sender index -> slot (-1: none)
     std::vector<SlotSnap> slotOpen, slotStop;
     U nonZeroAfterStop{};
@@ -437,6 +438,7 @@ int main(int argc, char** argv) {
             for (auto& s : S) {
                 s.atStop = snap(s);
                 s.ends = silence::ends(*s.eng);
+                s.outages = silence::outages(*s.eng);
                 for (int j = 0; j < engines; ++j)
                     if (s.slotOf[std::size_t(j)] >= 0) s.slotStop[std::size_t(j)] = snapSlot(s, s.slotOf[std::size_t(j)]);
                 s.stopAck = s.eng->emergencyStop();
@@ -455,6 +457,7 @@ int main(int argc, char** argv) {
 #endif
     for (auto& s : S) s.eng->stopWorkers();
     for (auto& s : S) s.eng->close();
+    for (auto& s : S) silence::finish(*s.eng, s.outages);
     long peakKb = 0;  // before the analysis buffers
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS pmc{};
@@ -770,6 +773,7 @@ int main(int argc, char** argv) {
         // BL-001 / BL-003 (two participants: the one sender's stalls are shown too)
         silence::print(s.name.c_str(), s.ends, s.tr.output, U(9.5 * 48000), endF, *s.streamLog, s.tr,
                        engines == 2 ? &S[std::size_t(1 - i)].tr : nullptr, t0);
+        silence::print(s.name.c_str(), s.outages);
         // 4.5.5f CP8: the virtual device's own wake (entry after its due time)
         // apart from the engine's time in render.
         const U cb = s.dev->callbacks.load();

@@ -460,6 +460,7 @@ private:
         packet_.supplyOut = false;
         packet_.deadlineUs = start + n * 1000000ULL / static_cast<std::uint64_t>(negotiated_.rate);
         if (feed_.fill && n <= maxFrames) feed_.fill(feed_.data, packet_, n);
+        const auto revision = device_.revision();
         const auto receipt = device_.callback(packet_, scratch_, boundary_, boundaryData_);
         // 4.5.4c latency lab: the common Audio Core mixed this callback.
         if (auto* tc = traceCore_.load(std::memory_order_relaxed)) tc->add(trace::nowNs(), number_, n);
@@ -467,7 +468,11 @@ private:
         // 4.5.5j.1 (counted only): the core missed this block's deadline and stopped its output.
         if (receipt.delivery == Delivery::missedDeadline) noteLock(start);
         if (receipt.delivery != Delivery::submitted || !deliverable()) {
-            noteEnd(receipt.delivery == Delivery::submitted ? refusal_ : endOf(receipt), packet_.stamp.firstFrame, entry);
+            auto why = receipt.delivery == Delivery::submitted ? refusal_ : endOf(receipt);
+            // BL-010 (report only): stopped between two callbacks; that no
+            // source was ready either (a supply hold) is not the reason.
+            if (why == OutputEnd::noReadySources && delivered_.load() != revision) why = OutputEnd::stopped;
+            noteEnd(why, packet_.stamp.firstFrame, entry);
             delivered_.store(0);
             silence(outs, 2, frames);
             silenced_.fetch_add(1);

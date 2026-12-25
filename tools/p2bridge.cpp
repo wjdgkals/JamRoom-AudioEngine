@@ -209,6 +209,7 @@ struct Side {
     bool requested{}, applied{}, stopAck{};
     std::unique_ptr<StreamLog> streamLog;  // BL-001
     silence::Ends ends;
+    silence::Outages outages;  // BL-010
     U silencedAtOpen{}, silencedAtStop{}, notReadyAtOpen{}, notReadyAtStop{}, missingAtOpen{}, missingAtStop{};
 };
 
@@ -585,6 +586,7 @@ int main(int argc, char** argv) {
             stopped = true;
             for (auto* s : S) {
                 s->ends = silence::ends(*s->eng);
+                s->outages = silence::outages(*s->eng);
                 s->silencedAtStop = s->eng->session().silenced();
                 s->notReadyAtStop = s->eng->stats().notReady;
                 s->missingAtStop = s->eng->stats().framesMissing;
@@ -640,6 +642,7 @@ int main(int argc, char** argv) {
                   e.session().axisRejected(), e.stats().rxWakeLateMaxUs.load(), e.stats().rxWakeLateTicks.load()};
     }
     for (auto* s : S) s->eng->close();
+    for (auto* s : S) silence::finish(*s->eng, s->outages);
     // BL-020: the backend thread writes the histograms (not atomic) and stores
     // its CPU time when it ends, so these are read only after close() joined it.
     const auto wakeQ = [&](double p) { return bridge ? A.host->wake().q(p) : 0; };
@@ -696,6 +699,8 @@ int main(int argc, char** argv) {
     }
     silence::print("a", A.ends, outA, from, to, *A.streamLog, A.tr, &B.tr, t0);
     silence::print("b", B.ends, B.tr.output, from, to, *B.streamLog, B.tr, &A.tr, t0);
+    silence::print("a", A.outages);
+    silence::print("b", B.outages);
     if (bridge) {
         // The same two directions at the body's device (HostBackend callbacks):
         // the engine's own result; the difference to the lines above is the bridge.

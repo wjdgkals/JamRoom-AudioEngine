@@ -58,18 +58,18 @@
 |---|---|---|
 | 정상 네트워크 | 전체 | `engine_vdev`, `engine_multi_*`, 실시간 벤치 |
 | 송신 작업자 순간 지연 | A, B | `txlate-stall`, `txlate-limit` |
-| 수신 작업자 순간 지연 | A, B | `slack-hold`, `slack-stall`, `slack-limit`, `slack-other`, `slot-wait` |
+| 수신 작업자 순간 지연 | A, B | `slack-hold`, `slack-stall`, `slack-limit`, `slack-other`, `slot-wait`, `recover-*`(own worker) |
 | 패킷 손실 | D | `engine_recovery_*`(5 % 손실) |
 | 패킷 순서 변경 | C, D | 없음(추가 대상) |
-| 네트워크 지터 | B, C, D | p2lat WAN 조건(4.5.5i), 결정적 추가 대상(BL-010 R1, BL-024) |
+| 네트워크 지터 | B, C, D | p2lat WAN 조건(4.5.5i), `recover-irregular-*` |
 | 장치 클록 편차 | C, E | `engine_clock_clock-*` |
 | 적응형 버퍼 크기 변경 | C | 없음(구현과 함께) |
 | 클록 보정과 버퍼 변경 동시 | C | 없음(구현과 함께) |
 | 점유 보정 과다 배출 | A, C | `guard-dose` |
 | 장치를 연 직후(1 s) Recover | A | `early-recover`, 두 장치 동시 시작은 `refill-start` |
-| 짧은 통신 장애 | A, D | `pair-gap`, `pair-stall`, `hold-return`, `engine_recovery_*` |
+| 짧은 통신 장애 | A, D | `pair-gap`, `pair-stall`, `hold-return`, `recover-256/128/64`, `engine_recovery_*` |
 | 장시간 통신 장애 | A, D | `hold-timeout`, `engine_recovery_*`(3 s) |
-| 복구 중 추가 장애 | A, D | `hold-repeat` |
+| 복구 중 추가 장애 | A, D | `hold-repeat`, `recover-irregular-*` |
 | 복구 중 사용자 Stop | A, D | `hold-stop`, `engine_recovery_*`(재동기 중 정지) |
 | 참가자 입장·퇴장 | 전체 | `engine_multi_*`, `hold-leave` |
 | 다른 참가자 장애가 정상 참가자에 미치는 영향 | A, D | `engine_recovery_*`, `slack-other`, `slot-wait`, `slot-limit` |

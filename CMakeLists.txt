@@ -194,7 +194,9 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               refill-mix-3-128 refill-mix-4-256 refill-mix-4-128 refill-short refill-loss  # BL-027
               slot-wait slot-two slot-same slot-limit  # BL-012 B2
               txlate-stall txlate-limit txlate-variable  # BL-019
-              hold-return hold-old hold-timeout hold-repeat hold-stop hold-fault hold-leave hold-stale)  # APR-002
+              hold-return hold-old hold-timeout hold-repeat hold-stop hold-fault hold-leave hold-stale  # APR-002
+              recover-256 recover-128 recover-64 recover-irregular-256 recover-irregular-128 recover-irregular-64
+              recover-burst recover-callbacks recover-ends recover-unheard recover-three recover-log)  # BL-010
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT 900 LABELS engine)
     endforeach()

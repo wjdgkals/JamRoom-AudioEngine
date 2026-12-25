@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace jamroom::audio::p2::silence {
 
@@ -30,6 +31,46 @@ inline Ends ends(const P2Engine& e) {
     return {s.supplyHolds(), s.supplyHeldFrames(), e.stats().rxSlackTicks.load(), e.stats().rxSlackExpired.load(), e.stats().rxSlackMaxUs.load(),
             s.outputEndCount(OutputEnd::noReadySources), s.outputEndCount(OutputEnd::deadline), s.outputEndCount(OutputEnd::stopped),
             s.outputEndCount(OutputEnd::fault), s.outputEndCount(OutputEnd::other), s.lastOutputEndFrame(), s.lastOutputEndUs(), s.lastOutputEnd()};
+}
+
+// BL-010: the engine's own interruption log (docs/RECOVERY_BL010.md), read
+// together with ends(). Only what was out while the output was open. A short
+// interruption went by without the user; a lasting one is silent until an
+// explicit Recover (end: why). They are never added up.
+// atEnd: still out when the bench stopped the output.
+struct Outages { std::vector<Outage> v, atEnd; U lost{}; };
+inline Outages outages(P2Engine& e) {
+    Outages r;
+    Outage o{};
+    while (e.takeOutage(o)) if (o.heard) r.v.push_back(o);
+    r.lost = e.outagesLost();
+    return r;
+}
+// After close(): what had not ended at outages(). The bench's own Stop (or the
+// close) ended it, except a device fault, which is a lasting one.
+inline void finish(P2Engine& e, Outages& r) {
+    auto more = outages(e);
+    for (const auto& o : more.v)
+        (o.end == OutputEnd::stopped || o.result == Outage::Result::closed ? r.atEnd : r.v).push_back(o);
+    r.lost = more.lost;
+}
+inline void print(const char* name, const Outages& x) {
+    U shortN = 0, shortMax = 0, shortSum = 0, silent = 0, lasting = 0;
+    for (const auto& o : x.v) {
+        if (o.recovered()) { ++shortN; shortSum += o.frames; shortMax = std::max(shortMax, o.frames); silent += o.silent; }
+        lasting += o.lasting();
+    }
+    std::printf("outages peer=%s short=%llu short_max_ms=%.1f short_total_ms=%.1f short_silent_ms=%.1f lasting=%llu other=%llu out_at_end=%zu log_lost=%llu\n", name, (ull)shortN,
+                double(shortMax) / 48, double(shortSum) / 48, double(silent) / 48, (ull)lasting, (ull)(x.v.size() - shortN - lasting), x.atEnd.size(), (ull)x.lost);
+    for (const auto& o : x.atEnd)
+        std::printf("outage peer=%s slot=%u at_s=%.3f ms=%.1f kind=%s result=out_at_end\n", name, o.slot, double(o.from) / 48000, double(o.frames) / 48, shortageName(o.why));
+    std::size_t shown = 0;
+    for (const auto& o : x.v) {  // the lasting ones always
+        if (!o.lasting() && shown >= 8) continue;
+        ++shown;
+        std::printf("outage peer=%s slot=%u at_s=%.3f ms=%.1f silent_ms=%.1f kind=%s result=%s end=%s\n", name, o.slot, double(o.from) / 48000, double(o.frames) / 48,
+                    double(o.silent) / 48, shortageName(o.why), outageResultName(o.result), outputEndName(o.end));
+    }
 }
 
 // Exactly-zero runs of at least `minRun` frames in the output PCM [from, to).

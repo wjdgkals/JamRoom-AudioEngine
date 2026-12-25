@@ -29,8 +29,10 @@ level: 3 (구현 뒤 독립 리뷰 1명)
 goal: 복구 관련 전이를 정리하고, 결정적 장애 주입으로 무음 유지 끔·켬을 비교하고, 끊김 사건을 한 형식으로 기록한다
 done_when: BACKLOG.md BL-010 "R1 완료 기준"
 plan: ① 전이 표와 빠진 전이 찾기 ② mdev에 recover-* 장애 주입(송신 정지 13.5 ms, 불규칙 지각 8조건, 손실 버스트, RX 작업자 정지, 반복) ③ 끊김 사건 기록 ④ 짧은 끊김·지속 무음 집계 ⑤ 회귀·새니타이저·리뷰·CI
-waiting: APR-004·BL-028 확인(CI 51695012338, 51695015488 진행 중. Windows multi의 n4_very_long end_reason을 먼저 본다)
-candidate_commit: 5188f9c
+done: 전이 표, 끊김 기록, 이른 폐기(유지 켬에서만), recover-* 시험, 독립 리뷰 1명(심각 1건 포함 반영), docs/RECOVERY_BL010.md
+checkpoint: 코드 커밋됨. 전체 결정적 회귀·새니타이저·실시간·CI는 아직 확인 전
+next_command: ctest --test-dir build -LE "realtime|long", 새니타이저 recover-*, 그다음 CI(linux: sanitizers, bridge, multi / windows: bridge, multi)
+candidate_commit: 5188f9c(CI 전부 성공, BL-028 원인 미확정이라 승격 보류)
 ```
 
 ## 진행 중 CI
@@ -44,6 +46,8 @@ candidate_commit: 5188f9c
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-25 | Linux | 51695012338 | `5188f9c` | sanitizers, bridge, bench 30 s 256 direct·bridge | **전체 성공**(결정적 188, 실시간 7, ASan/UBSan·TSan. 지난 TSan 시간 초과 해소), 벤치 P/P |
+| 2026-12-25 | Windows | 51695015488 | 같음 | bridge, multi, 같은 bench | **전체 성공**(결정적 187, JUCE 3, 실시간 7), 벤치 P/P. multi: 2~4명과 6명 3/3, **4명 600 s P**(전달 100 %, 성장 0.80 ms). BL-028의 재시험 1/2회. 지난 실패는 재현되지 않아 원인은 미확정 |
 | 2026-12-24 | Linux | 51684467976 | `a0d3a2a` | bridge, multi, sanitizers, refill_ab, 120 s 256·128 direct·bridge | build-test(184, 실시간 7), 벤치 4개 P, **multi 전부 성공**(2~6명, 4명 600 s, 장애·교체 12/12), ASan/UBSan 성공. TSan **F**: 새 시험 `refill-mix-4`가 900 s 제한 초과(경합 보고 0, 시험을 나눔). refill A/B(128, 각 5회): 끔 실패 1/20·가짜 끊김 7, 켬 실패 0/20·가짜 끊김 0 |
 | 2026-12-24 | Windows | 51684470337 | 같음 | bridge, multi, defaults_ab(refill), 같은 bench | msvc(183, JUCE 3, 실시간 7), 벤치 4개 P. refill A/B: 끔·켬 모두 실패 0/20, 가짜 끊김 5 → 0. multi **F**: 2·3명과 4명 20·120 s는 전부 P. **4명 600 s F**(두 명의 출력이 1분대에 잠김, 이전 두 후보는 통과), `churn_n4_r2` F(`deadline`), 6명 3/3·장애 2건·진단 5/8 F |
 | 2026-12-24 | Linux | 51675861569 | `ca5d719` | bridge, 120 s 256 poll, 128 poll·event | build-test 성공. 벤치 256 poll P, 128 poll P, 128 event **F**(언더런 2: 본체 기상 5.3 ms와 그에 따른 밀림, 5.3 ms 무음, 출력 유지. BL-002) |
