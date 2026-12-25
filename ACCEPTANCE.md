@@ -65,6 +65,7 @@
 | 네트워크 지터 | B, C, D | p2lat WAN 조건(4.5.5i), `recover-irregular-*`, `margin-hold-*`, `margin-advice-*` |
 | 자기 장치 콜백 정지 | A, F | `device-held-*` |
 | 장치 클록 편차 | C, E | `engine_clock_clock-*` |
+| 두 컴퓨터의 시계 차이 | C | `headroom-*`, `engine_clock_clock-host` |
 | 적응형 버퍼 크기 변경 | C | `adapt-late-*`, `adapt-once-*`, `adapt-ramp`, `adapt-again`, `adapt-same`, `adapt-three` |
 | 클록 보정과 버퍼 변경 동시 | C | `adapt-mixed`(100 ppm), `adapt-once-*`(점유 보정으로 줄이기) |
 | 점유 보정 과다 배출 | A, C | `guard-dose`, `goal-256/128/64`, `goal-rhythm` |
