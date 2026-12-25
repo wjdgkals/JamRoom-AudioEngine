@@ -3841,6 +3841,11 @@ int main(int argc, char** argv) {
             show("5 % loss", loss);
             expect(loss.m().tooLate == 0 && loss.advised() <= usual(block), n + "loss is not lateness");
             f = {};
+            f.rules = {{0, 11.0, 13.5, 1, 0}, {0, 16.0, 16.05, 1, 0}};  // longer than the seconds it compares
+            const auto away = marginRun(block, usual(block), f, 24);
+            show("2.5 s and 50 ms lost", away);
+            expect(away.gaps() >= 2 && away.m().tooLate == 0 && away.advised() <= usual(block), n + "nor is a long outage");
+            f = {};
             f.rx = {{11.0, 11.04}};
             const auto own = marginRun(block, usual(block), f, 24);
             show("own worker 40 ms", own);

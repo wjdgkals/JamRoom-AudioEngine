@@ -1727,6 +1727,7 @@ private:
         if (sl.marginSeen) sl.stats.margin.second(sl.marginMin);
         sl.marginSeen = sl.marginSkip = false;
         sl.marginTicks = 0;
+        if (sl.shift == INT64_MIN) return;  // nothing played in this second: the last one that did stays
         sl.shiftBefore = sl.shift;
         sl.shift = INT64_MIN;
     }
