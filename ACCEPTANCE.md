@@ -59,8 +59,8 @@
 | 정상 네트워크 | 전체 | `engine_vdev`, `engine_multi_*`, 실시간 벤치 |
 | 송신 작업자 순간 지연 | A, B | `txlate-stall`, `txlate-limit` |
 | 수신 작업자 순간 지연 | A, B | `slack-hold`, `slack-stall`, `slack-limit`, `slack-other`, `slot-wait`, `recover-*`(own worker) |
-| 패킷 손실 | D | `engine_recovery_*`(5 % 손실) |
-| 패킷 순서 변경 | C, D | 없음(추가 대상) |
+| 패킷 손실 | D | `engine_recovery_*`(5 % 손실), `resend-loss-*`, `resend-three` |
+| 패킷 순서 변경 | C, D | `resend-order` |
 | 네트워크 지터 | B, C, D | p2lat WAN 조건(4.5.5i), `recover-irregular-*` |
 | 장치 클록 편차 | C, E | `engine_clock_clock-*` |
 | 적응형 버퍼 크기 변경 | C | 없음(구현과 함께) |

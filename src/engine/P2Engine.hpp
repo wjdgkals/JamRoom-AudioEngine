@@ -66,6 +66,10 @@ bool jamroom_aoo_discard(bool on) noexcept;
 // APR-004: why the last failed aoo_sink_process() on this thread played nothing
 // (Shortage below). Report only.
 int jamroom_aoo_shortage() noexcept;
+// BL-029: a missing block with others behind it is given up by
+// aoo_sink_process() on this thread when it must play; returns how many were
+// since the last call.
+int jamroom_aoo_deadline(bool on) noexcept;
 
 namespace jamroom::audio::p2 {
 
@@ -502,6 +506,13 @@ struct P2Config {
     // While a missing block is still resendable AOO waits for it, the buffer
     // runs dry, and its underrun recovery then drops the blocks queued behind
     // it; with 0 the missing block becomes one zero block (counted as lost).
+    // -2 (BL-029, research, docs/RESEND_BL029.md): AOO's default (5) for every
+    // buffer, but a missing block with later ones queued behind it is waited
+    // for only until the RX tick that needs it (not into the lead as leadSlack
+    // does). Then it becomes one zero block (counted as lost) and the blocks
+    // behind it play on time; a resent or reordered block that comes before
+    // that is played. The delay is that of 0 and no round-trip time has to be
+    // known. A run of losses longer than the buffer still interrupts, as with 0.
     int aooResendLimit{-1};
     // BL-001 (default on, APR-003): let the lead absorb late data too.
     // RX tick k produces the block the device needs `lead` blocks later, but
@@ -702,6 +713,7 @@ struct PeerStats {
     std::atomic<U> occRef{}, corrTicks{}, guardActs{}, excessDrops{};
     std::atomic<U> startTrims{};  // BL-012 B3: blocks removed while the output was locked
     std::atomic<U> refills{};     // BL-027: ticks saved from a false underrun by taking the next block
+    std::atomic<U> givenUp{};     // BL-029: blocks (of aooLost) still waited for when they had to play
     std::atomic<U> falseGaps{};   // interruptions (of `gaps`) with a playable block still queued (Shortage::falseUnderrun)
     void reset() {
         for (auto* a : {&callbacks, &notReady, &framesPresent, &framesMissing, &framesPlayed, &framesHeld, &framesConcealed, &ramps,
@@ -719,6 +731,7 @@ struct PeerStats {
         startTrims.store(0);
         refills.store(0);
         falseGaps.store(0);
+        givenUp.store(0);
         aheadMin.store(~U(0));
     }
 };
@@ -857,6 +870,8 @@ public:
         cfg_.recovery.concealFrames = std::clamp(cfg_.recovery.concealFrames, 1u, cfg_.block);  // at most one block
         shape_ = {cfg_.recovery.rampFrames, cfg_.recovery.conceal ? cfg_.recovery.concealFrames : 0u};
         resendLimit_ = cfg_.aooResendLimit;
+        toDeadline_ = resendLimit_ == -2;
+        if (toDeadline_) resendLimit_ = 5;
         if (resendLimit_ < 0) resendLimit_ = unsigned(std::max(0, cfg_.aooBufferMs)) * 48 < 3 * cfg_.block ? 0 : 5;
         aooCapacity_ = std::max<U>(1, (U(std::max(0, cfg_.aooBufferMs)) * 48 + cfg_.block - 1) / cfg_.block) * cfg_.block;
         resyncNeed_ = cfg_.recovery.resyncBlocks;
@@ -1406,7 +1421,9 @@ private:
         const bool trim = sl.trimDue && !session_.delivering();
         sl.trimDue = false;
         if (trim) jamroom_aoo_discard(true);
+        if (toDeadline_) jamroom_aoo_deadline(true);
         const bool playable = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
+        if (toDeadline_) sl.stats.givenUp.fetch_add(U(jamroom_aoo_deadline(false)), std::memory_order_relaxed);
         const auto why = playable ? Shortage::data : Shortage(jamroom_aoo_shortage());
         sl.stats.refills.fetch_add(jamroom_aoo_ratio_refill(false), std::memory_order_relaxed);
         if (trim && !jamroom_aoo_discard(false)) {
@@ -2205,6 +2222,7 @@ private:
     FrameQueue::Shape shape_{};
     unsigned resyncNeed_{1};
     int32_t resendLimit_{};
+    bool toDeadline_{};  // BL-029: aooResendLimit -2
     U aooCapacity_{};  // 4.5.5f: AOO sink audio queue (samples): whole blocks of its buffer
     OutageLog outages_;  // BL-010
     // 4.5.5e research fault injection (RX worker after start)

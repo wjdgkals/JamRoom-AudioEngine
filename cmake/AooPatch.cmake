@@ -55,6 +55,15 @@
 # playable block was still queued (the false underrun above), 2 blocks were
 # queued behind a missing one that may still be resent (packet loss).
 #
+# BL-029, sink.cpp: with resend on, process_blocks() waits for a lost block as
+# long as requests are left, also when it had to be played: the audio queue
+# ran dry with later blocks waiting behind it, and the underrun recovery threw
+# those away. If the caller switched it on for its thread
+# (jamroom_aoo_deadline, off by default: the engine's aooResendLimit = -2),
+# process() gives such a block up at the moment it needs it, one block at a
+# time: it plays as zeros and counts as lost, like any block AOO gives up. The
+# switch returns how many were given up since its last call.
+#
 # The fetched tree stays as verified by its manifest; the patched copy of
 # source.cpp is written to the build tree and compiled instead. The
 # configure fails if the original text is not found exactly once.
@@ -88,7 +97,7 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     endif()
     string(REPLACE "${old}" "${new}" text "${text}")
     set(old2 "    while (audioqueue_.read_available() && infoqueue_.read_available()\n")
-    set(new2 "    while (readsamples > resampler_.read_available()  // JamRoom BL-001: refill an empty queue\n           && (audioqueue_.read_available() || (process_blocks(), audioqueue_.read_available())) && infoqueue_.read_available()\n")
+    set(new2 "    while (readsamples > resampler_.read_available()  // JamRoom BL-001: refill an empty queue\n           && (audioqueue_.read_available() || (process_blocks(), audioqueue_.read_available()) || jamroomGiveUp()) && infoqueue_.read_available()\n")
     string(FIND "${text}" "${old2}" first)
     string(FIND "${text}" "${old2}" last REVERSE)
     if(first EQUAL -1 OR NOT first EQUAL last)
@@ -98,7 +107,7 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     set(old3 "    resampler_.update(samplerate_, s.real_samplerate());\n")
     set(new3 "${old3}    // JamRoom APR-002: the new ratio can make the samples counted above one short
     if (jamroomRatioRefill && resampler_.read_available() < readsamples && resampler_.write_available() >= nsamples
-        && (audioqueue_.read_available() || (process_blocks(), audioqueue_.read_available())) && infoqueue_.read_available()){
+        && (audioqueue_.read_available() || (process_blocks(), audioqueue_.read_available()) || jamroomGiveUp()) && infoqueue_.read_available()){
         block_info info;
         infoqueue_.read(info);
         channel_ = info.channel;
@@ -115,7 +124,15 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     endif()
     string(REPLACE "${old3}" "${new3}" text "${text}")
     set(old4 "    int32_t nsamples = audioqueue_.blocksize();\n\n    // read samples from resampler\n")
-    set(new4 "${old4}    // JamRoom BL-012: drop one surplus block, cross-faded into the next
+    set(new4 "${old4}    // JamRoom BL-029: the block to play now is missing and others wait behind it
+    const auto jamroomGiveUp = [this]() -> bool {
+        if (!jamroomDeadline || blockqueue_.empty()) return false;
+        jamroomSkip = true;
+        process_blocks();
+        jamroomSkip = false;
+        return audioqueue_.read_available() > 0;
+    };
+    // JamRoom BL-012: drop one surplus block, cross-faded into the next
     if (jamroomDiscard && audioqueue_.read_available() >= 2 && infoqueue_.read_available() >= 2){
         auto old = (aoo_sample *)alloca(nsamples * sizeof(aoo_sample));
         std::copy(audioqueue_.read_data(), audioqueue_.read_data() + nsamples, old);
@@ -147,10 +164,19 @@ function(jae_aoo_patched_sink aoo_dir out_var)
         message(FATAL_ERROR "AOO patch: expected text (underrun) not found exactly once in ${src}")
     endif()
     string(REPLACE "${old5}" "${new5}" text "${text}")
+    set(old6 "        } else if (!ack_list_.get(next).remaining()){\n")
+    set(new6 "        } else if (jamroomTakeSkip() || !ack_list_.get(next).remaining()){ // JamRoom BL-029\n")
+    string(FIND "${text}" "${old6}" first)
+    string(FIND "${text}" "${old6}" last REVERSE)
+    if(first EQUAL -1 OR NOT first EQUAL last)
+        message(FATAL_ERROR "AOO patch: expected text (missing block) not found exactly once in ${src}")
+    endif()
+    string(REPLACE "${old6}" "${new6}" text "${text}")
     # The switches: before the function that uses them, outside any namespace.
     string(PREPEND text "static thread_local bool jamroomDiscard = false; // JamRoom BL-012\nbool jamroom_aoo_discard(bool on) noexcept { const bool was = jamroomDiscard; jamroomDiscard = on; return was; }\n")
     string(PREPEND text "static thread_local bool jamroomRatioRefill = false, jamroomRefilled = false; // JamRoom APR-002\nbool jamroom_aoo_ratio_refill(bool on) noexcept { const bool did = jamroomRefilled; jamroomRefilled = false; jamroomRatioRefill = on; return did; }\n")
     string(PREPEND text "static thread_local int jamroomShortage = 0; // JamRoom APR-004\nint jamroom_aoo_shortage() noexcept { return jamroomShortage; }\n")
+    string(PREPEND text "static thread_local bool jamroomDeadline = false, jamroomSkip = false; // JamRoom BL-029\nstatic thread_local int jamroomSkipped = 0;\nstatic bool jamroomTakeSkip() noexcept { if (!jamroomSkip) return false; jamroomSkip = false; ++jamroomSkipped; return true; }\nint jamroom_aoo_deadline(bool on) noexcept { const int n = jamroomSkipped; jamroomSkipped = 0; jamroomDeadline = on; return n; }\n")
     set(dir "${CMAKE_BINARY_DIR}/aoo_patched")
     file(MAKE_DIRECTORY "${dir}")
     file(WRITE "${dir}/sink.cpp.new" "${text}")
