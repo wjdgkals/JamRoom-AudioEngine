@@ -24,14 +24,13 @@
 ## 현재 작업
 
 ```
-id: APR-004 (BL-027 기본 켬)
+id: BL-010 R1 (통합 복구 구조)
 level: 3 (구현 뒤 독립 리뷰 1명)
-goal: steadyRefill을 개발 브랜치 기본값으로 켜고, 가짜 언더런과 실제 데이터 부족을 구분해 검증한다
-done_when: 결정적 회귀, 2~4명 비교, 지연·여유 측정, 독립 리뷰, 양 OS CI(256·128 direct·bridge, multi, 새니타이저, refill A/B)
-done: 기본 켬(a0d3a2a), 원인 표시와 리뷰 반영(75f733d), 결정적 185/185, 문서
+goal: 복구 관련 전이를 정리하고, 결정적 장애 주입으로 무음 유지 끔·켬을 비교하고, 끊김 사건을 한 형식으로 기록한다
+done_when: BACKLOG.md BL-010 "R1 완료 기준"
+plan: ① 전이 표와 빠진 전이 찾기 ② mdev에 recover-* 장애 주입(송신 정지 13.5 ms, 불규칙 지각 8조건, 손실 버스트, RX 작업자 정지, 반복) ③ 끊김 사건 기록 ④ 짧은 끊김·지속 무음 집계 ⑤ 회귀·새니타이저·리뷰·CI
+waiting: APR-004·BL-028 확인(CI 51695012338, 51695015488 진행 중. Windows multi의 n4_very_long end_reason을 먼저 본다)
 candidate_commit: 5188f9c
-next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51695012338 (Linux), 51695015488 (Windows). Windows multi의 n4_very_long과 silence 줄의 end_reason을 먼저 본다
-open_questions: Windows 4명 600 s 실패(51684470337)가 실행기 정지인지. 근거: 잠긴 두 명은 not_ready 0·missing 0(데이터는 있었음), 가상 장치 콜백이 최대 20.5·18.7 ms 늦음, 가짜 끊김 0, 같은 실행의 다른 두 명은 정상. 잠금 이유는 로그에 없어 미확정. 다시 실패하고 end_reason이 deadline이 아니면 refill=0과 비교하고, 원인이 이 전환이면 되돌린다
 ```
 
 ## 진행 중 CI
