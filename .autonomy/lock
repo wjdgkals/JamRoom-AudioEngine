@@ -1,5 +1,5 @@
-state=held
-holder=run-20261225-1157
-started=2026-12-25T11:57:46Z
-heartbeat=2026-12-25T12:31:54Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261225-1157 2026-12-25T12:32:24Z BL-014 드럼·심벌 보완(96f627e, 기본 꺼짐). Windows CI 51785533201, Linux 51779808188(앞 후보) 진행 중
