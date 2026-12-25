@@ -2,6 +2,7 @@
 // BL-014 (docs/CONCEAL_BL014.md): FrameQueue and Concealer without a network.
 //   quality    synthetic instruments with 5 % of the blocks lost: the error
 //              against the original, and its curvature (clicks), filled or not
+//   drums      drums, cymbals and a kit with a band, the same way
 //   callbacks  the same output for every callback size, holes at any offset
 //   limits     length, level, silence, and a new participant
 #include "P2Engine.hpp"
@@ -113,30 +114,96 @@ std::vector<Lost> losses(std::size_t frames, unsigned block, unsigned offset, un
     return v;
 }
 
+// Noise made as a drummer makes it. 0 kick, 1 snare, 2 hi-hat, 3 tom, 4 ride, 5 all, 6 with a band.
+const char* const kitNames[]{"kick", "snare", "hi-hat", "tom", "ride", "drum kit", "drum kit and band"};
+std::vector<float> kit(int which, std::size_t frames) {
+    std::vector<float> x(frames), band(frames);
+    if (which == 6)
+        for (const int k : {0, 2, 5}) {
+            const auto part = instrument(k, frames);
+            for (std::size_t i = 0; i < frames; ++i) band[i] += part[i];
+        }
+    std::mt19937 rng(3);
+    double low = 0, before = 0;
+    for (std::size_t i = 0; i < frames; ++i) {
+        const double at = double(i) / 48000, w = double(rng()) / 2147483648.0 - 1, high = w - before;
+        before = w;
+        low += 0.45 * (w - low);
+        const auto since = [&](double every, double first) { return at < first ? 9.0 : at - first - every * std::floor((at - first) / every); };
+        const auto wave = [](double turns) { return std::sin(tau * turns); };
+        const auto kick = [&] { const double t = since(0.5, 0.01); return 0.4 * std::exp(-t * 10) * wave(50 * t + 3.5 * (1 - std::exp(-t * 35))) + 0.1 * std::exp(-t * 400) * w; };
+        const auto snare = [&] { const double t = since(1, 0.51); return 0.15 * std::exp(-t * 22) * (wave(190 * t) + 0.6 * wave(331 * t)) + 0.22 * std::exp(-t * 16) * low; };
+        const auto hat = [&] { return 0.06 * std::exp(-since(0.25, 0.01) * 50) * high + 0.05 * std::exp(-since(2, 1.76) * 8) * high; };
+        const auto tom = [&] { const double t = since(0.5, 0.26); return 0.3 * std::exp(-t * 9) * wave(110 * t + 0.8 * (1 - std::exp(-t * 20))) + 0.05 * std::exp(-t * 200) * w; };
+        const auto ride = [&] {
+            const double t = since(0.5, 0.01);
+            double v = 0;
+            for (int k = 0; k < 14; ++k) v += wave((410 * std::pow(1.23, k) + 37 * (k * k % 7)) * t + 0.13 * k);
+            return 0.015 * std::exp(-t * 3) * v + 0.02 * std::exp(-t * 4) * high;
+        };
+        double v = 0;
+        switch (which) {
+        case 0: v = kick(); break;
+        case 1: v = snare(); break;
+        case 2: v = hat(); break;
+        case 3: v = tom(); break;
+        case 4: v = ride(); break;
+        case 5: v = kick() + snare() + hat(); break;
+        default: v = 0.6 * (kick() + snare() + hat() + double(band[i]));
+        }
+        x[i] = float(v);
+    }
+    return x;
+}
+
+struct Errors { double error[2], curvature[2]; };  // over the signal, dB; 0: zeros, 1: filled
+Errors compare(const std::vector<float>& x, unsigned block, std::initializer_list<unsigned> seeds, unsigned oneIn = 20) {
+    double sig = 0, e[2]{}, c[2]{};
+    for (const unsigned seed : seeds) {
+        const auto lost = losses(x.size(), block, block / 3, oneIn, seed);
+        const std::vector<float> y[2]{play(x, lost, block, {block}, {64, 0}), play(x, lost, block, {block}, {64, 480})};
+        for (const auto& l : lost)
+            for (std::size_t i = l.from; i < std::min(l.to + 64, x.size() - 1024); ++i) {
+                sig += double(x[i]) * double(x[i]);
+                for (int m = 0; m < 2; ++m) {
+                    const auto err = [&](std::size_t j) { return double(y[m][j]) - double(x[j]); };
+                    e[m] += err(i) * err(i);
+                    const double b = err(i + 1) - 2 * err(i) + err(i - 1);
+                    c[m] += b * b;
+                }
+            }
+    }
+    const auto db = [&](double v) { return 10 * std::log10(v / sig); };
+    return {{db(e[0]), db(e[1])}, {db(c[0]), db(c[1])}};
+}
+
+// What cannot be predicted must not get worse by filling it: another noise in
+// place of the lost one is farther from the original than silence.
+void drums() {
+    std::printf("INFO drums: as in quality\n");
+    for (int k = 0; k < 7; ++k) {
+        const auto x = kit(k, 48000 * 8);
+        for (const unsigned block : {64u, 128u, 256u})
+            for (const unsigned oneIn : {20u, 4u}) {
+                const auto r = compare(x, block, {9, 21}, oneIn);
+                const std::string n = std::string(kitNames[k]) + ", " + std::to_string(block) + ", one in " + std::to_string(oneIn) + " lost";
+                std::printf("INFO drums %-40s error %6.1f -> %6.1f, curvature %6.1f -> %6.1f\n", n.c_str(), r.error[0], r.error[1], r.curvature[0], r.curvature[1]);
+                expect(r.curvature[1] < r.curvature[0] + 0.75, "drums: " + n + ": no more clicks and hiss than zeros");
+                if (k != 2 && k != 4) expect(r.error[1] < r.error[0], "drums: " + n + ": nearer to the original than zeros");
+            }
+    }
+}
+
 void quality() {
     std::printf("INFO quality: error over the signal in lost blocks and the 64 frames after, dB; the same for its curvature\n");
     for (const unsigned block : {64u, 128u, 256u})
         for (int k = 0; k < 7; ++k) {
             const auto x = instrument(k, 48000 * 6);
-            const auto lost = losses(x.size(), block, block / 3, 20, 9);
-            const auto y = play(x, lost, block, {block}, {64, 0}), z = play(x, lost, block, {block}, {64, 480});
-            double sig = 0, e[2]{}, c[2]{};
-            for (const auto& l : lost)
-                for (std::size_t i = l.from; i < std::min(l.to + 64, x.size() - 1024); ++i) {
-                    sig += double(x[i]) * double(x[i]);
-                    for (int m = 0; m < 2; ++m) {
-                        const auto& o = m ? z : y;
-                        const auto err = [&](std::size_t j) { return double(o[j]) - double(x[j]); };
-                        e[m] += err(i) * err(i);
-                        const double b = err(i + 1) - 2 * err(i) + err(i - 1);
-                        c[m] += b * b;
-                    }
-                }
-            const auto db = [&](double v) { return 10 * std::log10(v / sig); };
-            std::printf("INFO quality %3u %-16s error %6.1f -> %6.1f, curvature %6.1f -> %6.1f\n", block, names[k], db(e[0]), db(e[1]), db(c[0]), db(c[1]));
-            // Drums and a full mix cannot be predicted: no worse than zeros.
+            const auto r = compare(x, block, {9});
+            std::printf("INFO quality %3u %-16s error %6.1f -> %6.1f, curvature %6.1f -> %6.1f\n", block, names[k], r.error[0], r.error[1], r.curvature[0], r.curvature[1]);
+            // Drums and a full mix cannot be predicted: no worse than zeros (0.75 dB: the cross-fade).
             const bool tonal = k < 4 || k == 5;
-            expect(tonal ? e[1] * 2 < e[0] && c[1] < c[0] : e[1] < e[0] && c[1] < 2.5 * c[0],
+            expect(tonal ? r.error[1] < r.error[0] - 3 && r.curvature[1] < r.curvature[0] : r.error[1] < r.error[0] && r.curvature[1] < r.curvature[0] + 0.75,
                    std::string("quality: ") + names[k] + ", " + std::to_string(block) + (tonal ? ": at least 3 dB nearer to the original, fewer clicks" : ": nearer to the original than zeros"));
         }
 }
@@ -203,6 +270,14 @@ void limits() {
         const auto y = play(b, lost, 64, {64}, {64, 480});
         for (std::size_t i = 0; i < y.size() - 2048; ++i) seen += !std::isfinite(y[i]);
         expect(put > 10 && seen <= put, "limits: a non-finite sample does not spread");
+    }
+    // Numbers far out of range (another process or the network) do not overflow
+    // into something that is no number, and later sound is repeated as ever.
+    {
+        auto b = instrument(0, 48000);
+        for (std::size_t i = 20000; i < 20200; ++i) b[i] = i % 3 ? 3e38f : -3e38f;
+        const auto y = play(b, losses(b.size(), 64, 0, 4, 5), 64, {64}, {64, 480});
+        expect(std::all_of(y.begin(), y.end(), [](float v) { return std::isfinite(v); }), "limits: enormous samples stay numbers");
     }
     // A stream whose first blocks are lost counts as heard, filled or not.
     for (const unsigned conceal : {0u, 480u}) {
@@ -293,6 +368,7 @@ void limits() {
 int main(int argc, char** argv) {
     const std::string s = argc > 1 ? argv[1] : "";
     if (s == "quality" || s.empty()) quality();
+    if (s == "drums" || s.empty()) drums();
     if (s == "callbacks" || s.empty()) callbacks();
     if (s == "limits" || s.empty()) limits();
     std::printf("SUMMARY failures=%d\n", failures);

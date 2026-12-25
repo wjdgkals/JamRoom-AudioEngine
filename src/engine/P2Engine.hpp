@@ -245,6 +245,7 @@ public:
         bool has{};          // it has played
         bool gap{true};      // the previous frame was not played (stream start counts)
         unsigned rampLeft{}; // fade-in frames still to apply
+        unsigned ramp{};     // how many there were
         // BL-014, shape.conceal only: the original is missing (a gap, or a lost
         // block while the stream goes on), and the sound that takes its place.
         bool missing{true};
@@ -403,13 +404,14 @@ private:
         if (!n) return;
         if (t.missing) {
             t.missing = false;
-            t.rampLeft = shape.ramp;
             t.cross = t.fill.active();  // from silence: the ramp without concealment
+            t.ramp = std::min(shape.ramp, t.fill.fade());
+            t.rampLeft = t.ramp;
             r.ramps += shape.ramp > 0;
         }
         std::size_t i = 0;
         for (; i < n && t.rampLeft; ++i, --t.rampLeft) {
-            float w = float(shape.ramp - t.rampLeft + 1) / float(shape.ramp);
+            float w = float(t.ramp - t.rampLeft + 1) / float(t.ramp);
             if (t.cross) w = Concealer::bend(w);
             t.fill.original(x[i], w);  // before the cross-fade changes it
             x[i] = x[i] * w + t.fill.next() * (1.f - w);

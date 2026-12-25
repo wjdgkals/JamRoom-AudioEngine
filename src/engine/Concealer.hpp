@@ -5,8 +5,12 @@
 // participant's stream cannot supply, whether a lost block played as zeros or a
 // stream that stopped. The last cycle of the sender's own sound goes on and
 // fades out; the caller cross-fades from it into the first original frames that
-// follow. Device thread: fixed memory, no allocation, bounded work (one search,
-// about 40 000 multiply-adds at most, when a hole begins).
+// follow. Device thread: fixed memory, no allocation, bounded work (one search
+// and one filter, about 70 000 additions at most, when a hole begins).
+//
+// Below and above about 2 kHz, each is repeated only as far as it did repeat:
+// a string goes on whole, of a drum its tone goes on and its noise does not.
+// Noise repeated is another noise beside the lost one: worse than none.
 //
 // What it may use and for how long:
 // - Only original frames that were played, of the last `memory` frames. Holes
@@ -33,8 +37,9 @@ public:
     static constexpr unsigned match = 256;                 // original frames compared,
     static constexpr unsigned reach = 512;                 // out of at most so many
     static constexpr unsigned join = 64;                   // a step into or within the repeated cycle is spread over this many
+    static constexpr unsigned quick = 16;                  // the shortest cross-fade into the originals
 
-    void reset() noexcept { known_ = credit_ = 0; stop(); }
+    void reset() noexcept { known_ = credit_ = 0; fade_ = join; stop(); }
     // The fill going on ends here.
     void stop() noexcept { length_ = pos_ = 0; }
     // 0 to 1 without a corner at either end: a change of level or slope made
@@ -47,15 +52,17 @@ public:
     // An original frame, played at this level (it may be fading in). A sample
     // that is no number must not spread from here (the core skips it), and one
     // too small to hear would only make the search slow (denormals).
+    // Far above full scale it is held there, so that no sum overflows.
     void original(float x, float level = 1.f) noexcept {
         const float a = std::fabs(x);
-        put(a > 1e-9f && a <= std::numeric_limits<float>::max() ? x : 0.f, 1.f, level);
+        put(a > 1e-9f && a <= std::numeric_limits<float>::max() ? std::clamp(x, -16.f, 16.f) : 0.f, 1.f, level);
         credit_ += credit_ < longest;
     }
     // Frames without an original went by, `filled` of them filled.
     void missing(std::size_t n, std::size_t filled) noexcept {
         for (std::size_t i = std::min<std::size_t>(n, memory); i; --i) put(0.f, 0.f, 0.f);
         credit_ -= unsigned(std::min<std::size_t>(credit_, filled));
+        gone_ += unsigned(std::min<std::size_t>(n, longest + 1 - std::min(gone_, longest + 1)));
     }
 
     // The next frame has no original: fill at most `frames`. `last`: the frame
@@ -68,8 +75,9 @@ public:
             x[i] = on ? past_[k] : 0.f;
             have[i] = on ? have_[k] : 0.f;
         }
-        bool alike = false;
-        lag_ = cycle(x, have, alike);
+        const Cycle found = cycle(x, have);
+        lag_ = found.lag;
+        fade_ = keepRepeating(x, have, found);
         peak_ = std::fabs(last);
         // The last cycle; where it has holes, the cycle before it, and so on.
         const auto source = [&](unsigned t) noexcept {
@@ -102,10 +110,13 @@ public:
         start_ = {last - before};
         wrap_ = {y - before};
         // Nothing repeats (a drum hit, noise): only a short fade.
-        length_ = std::min({frames, credit_, alike ? longest : 2 * join});
-        pos_ = 0;
+        length_ = std::min({frames, credit_, found.repeats ? longest : 2 * join});
+        pos_ = gone_ = 0;
     }
     bool active() const noexcept { return pos_ < length_; }
+    // How long the cross-fade into the originals should be. It takes from them,
+    // so it is short where noise hides the seam. After a longer hole nothing does.
+    unsigned fade() const noexcept { return gone_ <= longest ? fade_ : join; }
     float next() noexcept {
         if (!active()) return 0.f;
         const unsigned j = pos_ % lag_;
@@ -143,8 +154,43 @@ private:
         }
         return both >= std::max(4.f, all / 4) ? ab / std::sqrt(aa * bb) - 0.02f * (1.f - both / all) : -1.f;
     }
+    struct Cycle { unsigned lag, window; float originals; bool repeats; };
+    // Takes out of `x` what does not repeat at this lag; how long to cross-fade.
+    static unsigned keepRepeating(Past& x, const Past& have, const Cycle& c) noexcept {
+        // The frames within 7 of each, the nearest most (a triangle: about
+        // 2 kHz, no delay), over originals only.
+        std::array<float, memory + 16> sum{}, weight{};
+        std::copy(x.begin(), x.end(), sum.begin() + 7);
+        std::copy(have.begin(), have.end(), weight.begin() + 7);
+        spread(sum);
+        spread(weight);
+        Past low, high;
+        for (unsigned i = 0; i < memory; ++i) {
+            low[i] = sum[i] / std::max(weight[i], 1.f) * have[i];
+            high[i] = x[i] - low[i];
+        }
+        const unsigned at = memory - c.window;
+        const auto gain = [&](const Past& p) noexcept {
+            return std::clamp((alike(&p[at], &have[at], &p[at - c.lag], &have[at - c.lag], c.window, c.originals) - 0.3f) / 0.6f, 0.f, 1.f);
+        };
+        const float gl = gain(low), gh = gain(high);
+        float noise = 0, all = 1e-9f;
+        for (unsigned i = at; i < memory; ++i) {
+            noise += high[i] * high[i];
+            all += x[i] * x[i];
+        }
+        for (unsigned i = 0; i < memory; ++i) x[i] = gl * low[i] + gh * high[i];
+        // A quarter of the level that is noise hides it.
+        return join - unsigned(float(join - quick) * std::min(1.f, 4 * (1 - gh) * std::sqrt(noise / all)));
+    }
+    template <std::size_t step> static void add(std::array<float, memory + 16>& v) noexcept {
+        for (std::size_t i = 0; i < memory + 12; ++i) v[i] += v[i + step];  // zeros after memory + 7
+    }
+    static void spread(std::array<float, memory + 16>& v) noexcept {
+        for (int twice = 0; twice < 2; ++twice) { add<1>(v); add<2>(v); add<4>(v); }
+    }
     // The lag at which the last frames were played before.
-    static unsigned cycle(const Past& x, const Past& have, bool& like) noexcept {
+    static Cycle cycle(const Past& x, const Past& have) noexcept {
         constexpr unsigned d = 8, m = memory / d;
         std::array<float, m> c, h;  // every eighth frame (the sum of eight)
         for (unsigned i = 0; i < m; ++i) {
@@ -172,15 +218,15 @@ private:
             const unsigned a = memory - w * d;
             if (const float v = alike(&x[a], &have[a], &x[a - k], &have[a - k], w * d, n * d); v > top) { top = v; at = k; }
         }
-        like = top > 0.5f;
-        return at;
+        return {at, w * d, n * d, top > 0.5f};
     }
     Past past_{}, have_{}, level_{};      // the last frames; have_: 1 original, 0 a hole; level_: how loud they were played
     std::array<float, maxLag> cycle_{};   // the cycle being repeated
     Joint start_{}, wrap_{};
     float peak_{};
     unsigned at_{}, known_{};             // past_: where the next goes, how many are of this stream
-    unsigned lag_{minLag}, length_{}, pos_{}, credit_{};
+    unsigned lag_{minLag}, length_{}, pos_{}, credit_{}, fade_{join};
+    unsigned gone_{};                     // frames of this hole so far, up to longest + 1
 };
 
 }  // namespace jamroom::audio::p2

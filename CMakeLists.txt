@@ -187,7 +187,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_executable(conceal_test tests/engine/conceal_test.cpp)
     target_link_libraries(conceal_test PRIVATE jae_engine)
     target_compile_options(conceal_test PRIVATE ${jae_warnings})
-    foreach(s quality callbacks limits)
+    foreach(s quality drums callbacks limits)
         add_test(NAME engine_conceal_${s} COMMAND conceal_test ${s})
     endforeach()
     # Stage 4.5.5e: per-participant faults, resync and concealment (docs/RECOVERY_455E.md).
