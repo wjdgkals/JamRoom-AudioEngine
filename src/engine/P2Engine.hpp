@@ -1610,6 +1610,7 @@ private:
         U cameTicks{};                   // in how many ticks
         double refBefore{};              // mean queue (occF) when the last outage began (0: not known)
         bool watching{};                 // that resync goes on for a while: is what is queued needed?
+        U watched{};                     // for how many ticks since it joined
         double lowest{-1};               // least frames queued in this resync, before it was ever heard
         // BL-030: ticks in a row with 3 or more datagrams, each after as many ticks
         // of silence and at most three smaller ones between; how many the last of
@@ -1872,7 +1873,8 @@ private:
     // only what stays queued beyond the block or so that a normal start leaves.
     // The resync is too short to tell (data in clumps, one per 30 ms, needs what
     // is queued just after one): if there seems to be more, it goes on, silent,
-    // until 100 ms have shown the least there is, or that there is no more.
+    // until 100 ms have shown the least there is, or that there is no more. At
+    // most 300 ms in all, also if it begins anew: then all of it stays.
     void dropLate(Slot& sl, bool playable, float** out, double rate, float& fill) noexcept {
         const double B = double(cfg_.block), nominal = double(aooCapacity_), queued = double(fill) * nominal;
         sl.watching = false;
@@ -1882,7 +1884,13 @@ private:
         if (!sl.down) {
             sl.lowest = sl.st == StreamState::resync && sl.okRun && sl.lowest >= 0 ? std::min(sl.lowest, queued) : queued;
             if (sl.okRun + 1 < resyncNeed_ || sl.lowest <= nominal + 1.5 * B) return;
-            if (double(sl.okRun + 1 - resyncNeed_) * B < 0.1 * (rate_ > 0 ? rate_ : 48000.0)) { sl.watching = true; return; }
+            const double second = rate_ > 0 ? rate_ : 48000.0;
+            if (double(sl.watched) * B >= 0.3 * second) return;
+            if (double(sl.okRun + 1 - resyncNeed_) * B < 0.1 * second) {
+                ++sl.watched;
+                sl.watching = true;
+                return;
+            }
             top = nominal + 1.5 * B + queued - sl.lowest;
         }
         while (fill >= 0.f && double(fill) * nominal > top) {
@@ -2063,6 +2071,7 @@ private:
             sl.cameTicks = sl.bursts = sl.burstSize = sl.between = sl.arrivedAt = 0;
             sl.fillWas = sl.lowest = -1;
             sl.watching = false;
+            sl.watched = 0;
             sl.refBefore = 0;
             setExtra(sl, 0);
             sl.owed = sl.kept = sl.back = 0;
@@ -2361,7 +2370,8 @@ private:
         if (arrived) burstRhythm(sl, arrived);
         // A backlog, delivered faster than real time (adaptive, after an
         // outage: dropLate). Not what a sender with large callbacks always does.
-        const bool stale = (!adaptive_ || !sl.down) && arrived > R.staleArrivals && !rhythmic(sl, arrived);
+        // Nor while it is watched (BL-031): what is not needed goes at the end.
+        const bool stale = (!adaptive_ || !sl.down) && !sl.watching && arrived > R.staleArrivals && !rhythmic(sl, arrived);
         sl.arrived = 0;
         if (sl.down && arrived > sl.burst) sl.burst = arrived;
         if (sl.st == StreamState::playing && playable && arrived > sl.usual) sl.usual = arrived;
