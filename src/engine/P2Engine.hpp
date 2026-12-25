@@ -813,6 +813,10 @@ struct P2Config {
     //   queue, which the occupancy control (mode 3) drains by resampling. That
     //   stays the only control that takes sound away. calmSec doubles (to
     //   calmMaxSec) each time that turns out to have been too soon.
+    // - With aooResendLimit -2 a lost block may use the same time (C4,
+    //   docs/ADAPTIVE_BL013.md 10): while an answer to its request can still
+    //   come, its tick waits to the same last moment. Then it is given up as
+    //   before: nothing is added to the reserve for it.
     // Needs leadSlack and occupancy mode 3 or 4; each participant waits for itself,
     // as with slackPerPeer. Nothing late: the same output as without it
     // (`stability`: the same, later by its floor).
@@ -961,6 +965,7 @@ struct PeerStats {
     // lost in the end (not played as zeros on top), and blocks handed back.
     std::atomic<U> extraNow{}, extraMax{}, waits{}, waitBlocks{}, waitLost{}, extraBack{};
     std::atomic<U> waitDropped{};  // BL-013 C4: blocks that came in a wait and were dropped (keepMs)
+    std::atomic<U> resendWaits{};  // BL-013 C4: ticks that waited for an answer to a request
     std::atomic<U> lateDropped{};  // BL-010 R2, BL-031: blocks that came too late in a burst, taken out while silent
     // RX worker
     std::atomic<U> ticks{}, playing{}, late{}, busy{}, overflow{}, aheadSum{}, aheadMin{~U(0)}, aheadMax{}, aheadN{};
@@ -1009,7 +1014,7 @@ struct PeerStats {
         givenUp.store(0);
         framesZeroed.store(0);
         framesSilent.store(0);
-        for (auto* a : {&extraNow, &extraMax, &waits, &waitBlocks, &waitLost, &extraBack, &waitDropped, &lateDropped}) a->store(0);
+        for (auto* a : {&extraNow, &extraMax, &waits, &waitBlocks, &waitLost, &extraBack, &waitDropped, &lateDropped, &resendWaits}) a->store(0);
         resendAsked.store(0);
         resendCame.store(0);
         margin.reset();
@@ -1159,6 +1164,10 @@ public:
         budget_ = P2Config::Adaptive::budget(cfg_.adaptive.policy);
         resendLimit_ = cfg_.aooResendLimit;
         toDeadline_ = resendLimit_ == -2;
+        // C4: 3 later blocks (AOO's rule, for blocks merely out of order) are 4 ms
+        // with 64 frames but 16 ms with 256: there the time to answer would be
+        // gone. The same time for every size of the sender's blocks instead.
+        askAfter_ = adaptive_ && toDeadline_ ? 192 : 0;
         if (toDeadline_) resendLimit_ = 5;
         if (resendLimit_ < 0) resendLimit_ = unsigned(std::max(0, cfg_.aooBufferMs)) * 48 < 3 * cfg_.block ? 0 : 5;
         aooCapacity_ = std::max<U>(1, (U(std::max(0, cfg_.aooBufferMs)) * 48 + cfg_.block - 1) / cfg_.block) * cfg_.block;
@@ -1611,6 +1620,10 @@ private:
         unsigned kept{};      // the extra when the wait going on (or the outage it became) began
         unsigned owed{};      // blocks waited for that may turn out to be lost ones
         unsigned back{};      // blocks being handed back to AOO's queue: ticks to leave out
+        int32_t missTo{-1};   // C4: the newest block that was missing when a later one came
+        int32_t held{-1};     // C4: the missing block the last try of tick k stopped at
+        bool holding{};       // C4: tick k has waited for it
+        U lagWas{};           // ticks that were due but had not run after the last one
         bool silent{};        // since the last wait nothing but lost blocks has come
         bool waiting{};       // tick k has waited past its limit
         bool again{};         // tick k was tried and had too little: its tag is tagUs
@@ -1797,6 +1810,15 @@ private:
             // of a burst: the rest has until the limit to show it.
             if (!none && sl.waiting && sl.st == StreamState::playing && sl.extra > mayStay(sl) && double(now) < limit && behind(sl, queued(sl), 0))
                 return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(limit))));
+            // C4: the block to play is lost, but the answer to its request may
+            // still come in time.
+            if (!none && double(now) < limit && mayMiss(sl)) {
+                if (slotTick(i, sl, due, rate, now, wakeLate, true, true)) return 0;
+                if (sl.held >= 0 && worthWaiting(sl, sl.held)) {
+                    if (!std::exchange(sl.holding, true)) sl.stats.resendWaits.fetch_add(1, std::memory_order_relaxed);
+                    return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(limit))));
+                }
+            }
             if (const U look = waitUntil(none, limit, now, sl.slackSince)) return look;
             sl.slackSince = 0;
             // Also while it comes back after an outage (dry): silent anyway, and
@@ -1809,6 +1831,18 @@ private:
             blank(sl);
             sl.stats.waitBlocks.fetch_add(1, std::memory_order_relaxed);
         }
+    }
+    // C4: can the block tick k plays be one that is missing? Its sequence is at
+    // least that of playAt(). Not in a wait for late data: what is lost then is
+    // part of that interruption (endWait).
+    bool mayMiss(const Slot& sl) const noexcept {
+        return adaptive_ && toDeadline_ && sl.rxOn && sl.st == StreamState::playing && !sl.waiting && sl.needSet &&
+               std::int64_t(sl.k) - std::max(sl.plays, sl.playsBefore) <= std::int64_t(sl.missTo);
+    }
+    // Asked for and not answered, or it will be once enough blocks wait behind it.
+    bool worthWaiting(const Slot& sl, int32_t seq) const noexcept {
+        for (const auto& a : sl.asks) if (a.seq == seq && !a.done) return true;
+        return mayAsk(sl, seq);
     }
     // The device gets a block without an original; the reserve is one larger.
     void blank(Slot& sl) noexcept {
@@ -1871,9 +1905,11 @@ private:
     double tickDue(U k) const noexcept { return rxClock_.timeUs(double(k * cfg_.block)) + cfg_.rxPhase * double(periodUs()); }
     // Runs tick sl.k of one participant (RX worker) and moves it to the next.
     // attempt: false if there was too little for it; it may be run again.
-    bool slotTick(unsigned i, Slot& sl, double due, double rate, U now, U wakeLate, bool attempt = false) {
-        const bool plays = slotBlock(i, sl, due, rate, now, wakeLate, attempt);
+    // hold: also if its block is missing but not given up yet (sl.held).
+    bool slotTick(unsigned i, Slot& sl, double due, double rate, U now, U wakeLate, bool attempt = false, bool hold = false) {
+        const bool plays = slotBlock(i, sl, due, rate, now, wakeLate, attempt, hold);
         if (sl.again) return false;
+        sl.holding = false;
         if (plays && sl.k >= playedTo_) {
             stats_.rxPlaying.fetch_add(1, std::memory_order_relaxed);  // once per tick (a tick only a late participant plays, after a later one played, is not counted)
             playedTo_ = sl.k + 1;
@@ -1892,7 +1928,7 @@ private:
     // The occupancy control is at work, or what it did still reaches the queue.
     bool draining(const Slot& sl) const noexcept { return sl.occDir || sl.occWait || (cfg_.occupancy.mode == 4 && sl.u != 0); }
     // One block of one participant. Returns whether it plays.
-    bool slotBlock(unsigned i, Slot& sl, double due, double rate, U now, U wakeLate, bool attempt) {
+    bool slotBlock(unsigned i, Slot& sl, double due, double rate, U now, U wakeLate, bool attempt, bool hold) {
         const bool again = std::exchange(sl.again, false);
         const double tagUs = again ? sl.tagUs : nextTag(sl, due, rate);
         sl.tagUs = tagUs;
@@ -1914,8 +1950,10 @@ private:
         (void)jamroom_aoo_holes(&lost);  // another slot's
         attempt = attempt && !trim;
         if (attempt || again) jamroom_aoo_attempt(attempt, again);
+        if (attempt && hold) (void)jamroom_aoo_hold(true);
         const bool playable = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
         if (attempt || again) jamroom_aoo_attempt(false, false);
+        sl.held = attempt && hold ? jamroom_aoo_hold(false) : -1;
         sl.again = attempt && !playable;
         for (int j = 0, taken = jamroom_aoo_holes(&lost); j < taken; ++j) addHole(sl, lost[j]);
         if (toDeadline_) sl.stats.givenUp.fetch_add(U(jamroom_aoo_deadline(false)), std::memory_order_relaxed);
@@ -1953,7 +1991,9 @@ private:
                              sl.stats.resets.load(std::memory_order_relaxed)});
         if (adaptive_) {
             const double queued = playing && fill >= 0.f ? double(fill) * double(aooCapacity_) : -1.0;
-            const double in = queued - sl.fillWas + double(cfg_.block);
+            // Per block of time: a tick that runs late finds more, those after it less.
+            const U lag = rxK_ > sl.k + 1 ? rxK_ - sl.k - 1 : 0;
+            const double in = queued - sl.fillWas + double(cfg_.block) - (double(lag) - double(std::exchange(sl.lagWas, lag))) * double(cfg_.block);
             if (queued >= 0 && sl.fillWas >= 0 && in > double(cfg_.block) / 2) {
                 sl.came += in;
                 if (++sl.cameTicks == 4096) { sl.came /= 2; sl.cameTicks /= 2; }
@@ -2211,7 +2251,9 @@ private:
             sl.resetDone = false;
             sl.okRun = 0;
             sl.srcId = -1;
-            sl.newest = -1;
+            sl.newest = sl.missTo = sl.held = -1;
+            sl.holding = false;
+            sl.lagWas = 0;
             sl.asks.fill({});
             sl.askNeed = -1e9;
             sl.askCredit = askBurst;
@@ -2294,11 +2336,12 @@ private:
             behind = seq <= sl.newest;
             if (!behind) sl.askCredit = std::min(double(askBurst), sl.askCredit + 1.0 / 16);
             measure(sl, seq);
+            if (sl.newest >= 0 && seq > sl.newest + 1) sl.missTo = seq - 1;
             if (seq > sl.newest) sl.newest = seq;
         }
         struct Ctx { P2Engine* e; Slot* sl; } ctx{this, &sl};
         const JamroomResend hooks{&ctx, [](void* d, int32_t q) noexcept { auto& c = *static_cast<Ctx*>(d); return c.e->mayAsk(*c.sl, q); },
-                                  [](void* d, int32_t q) noexcept { auto& c = *static_cast<Ctx*>(d); c.e->asked(*c.sl, q); }};
+                                  [](void* d, int32_t q) noexcept { auto& c = *static_cast<Ctx*>(d); c.e->asked(*c.sl, q); }, askAfter_};
         jamroom_aoo_resend(&hooks);
         const bool taken = aoo_sink_handle_message(sl.sink, x, l, &sl.rxEp, Port::reply);
         if (!taken) sl.stats.aooRejected.fetch_add(1, std::memory_order_relaxed);
@@ -2311,18 +2354,20 @@ private:
     // ---- APR-005 (docs/RESEND_BL029.md 6): when to ask for a missing block
     // again (RX worker, aooResendLimit -2 only). How long it is waited for does
     // not depend on this: a wrong guess costs one repair, never an interruption.
-    // The time (us) the tick runs that plays block `seq`, from the margin
+    // The time (us) the tick runs, at the latest, that plays block `seq`, from the margin
     // measurement; < 0: unknown. A queue of whole blocks lasts for as many
     // ticks here; the margin takes one less (a sample can be short).
     double playAt(const Slot& sl, int32_t seq) const noexcept {
         const auto shift = std::max(sl.plays, sl.playsBefore);
-        return sl.needSet && std::int64_t(seq) + shift > 0 ? tickDue(U(std::int64_t(seq) + shift)) : -1;
+        if (!sl.needSet || std::int64_t(seq) + shift <= 0) return -1;
+        const U k = U(std::int64_t(seq) + shift);
+        return adaptive_ ? slackLimit(k + sl.extra) : tickDue(k);  // C4: it is waited for until then
     }
     // The time left until a block plays decides, against what the answers
     // taught: one that came too late although `left` was left, that this is not
     // enough; one that was played, that it is. Once a second a hopeless one is
     // asked for all the same, to see whether the line has become faster.
-    bool mayAsk(Slot& sl, int32_t seq) noexcept {
+    bool mayAsk(const Slot& sl, int32_t seq) const noexcept {
         if (!toDeadline_) return true;
         const double at = playAt(sl, seq), now = double(lookUs_);
         if (at >= 0 && at - now < sl.askNeed && now < sl.probeAt) return false;
@@ -2372,7 +2417,7 @@ private:
     void measure(Slot& sl, int32_t seq) noexcept {
         auto& m = sl.stats.margin;
         if (seq < sl.newest - 1000) {  // the sender started again
-            sl.newest = -1;
+            sl.newest = sl.missTo = -1;
             sl.needSet = false;
         }
         if (!sl.needSet) return;
@@ -3193,6 +3238,7 @@ private:
     int32_t resendLimit_{};
     bool toDeadline_{};  // BL-029: aooResendLimit -2
     bool adaptive_{};    // BL-013 C2
+    int askAfter_{};     // C4: JamroomResend::after
     std::atomic<int> policy_{};  // C4: as asked for; policyIn_, budget_: in use (RX worker)
     int policyIn_{-1};
     P2Config::Adaptive::Budget budget_{};

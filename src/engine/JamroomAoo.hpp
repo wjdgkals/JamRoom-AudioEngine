@@ -14,10 +14,16 @@ void jamroom_aoo_attempt(bool on, bool again) noexcept;
 // all that was held up can come at once. The same value before every call.
 void jamroom_aoo_room(int blocks) noexcept;
 
+// BL-013 C4: until switched off, an attempt does not give up a missing block that
+// others wait behind, either (jamroom_aoo_deadline). Returns the sequence of the
+// block the calls since the last one of this stopped at (-1: none).
+std::int32_t jamroom_aoo_hold(bool on) noexcept;
+
 struct JamroomResend {
     void* data{};
     bool (*may)(void* data, std::int32_t sequence) noexcept {};
     void (*asked)(void* data, std::int32_t sequence) noexcept {};
+    int after{};  // BL-013 C4: asked for once so many frames wait behind it, 1 to 3 blocks (0: AOO's own rule, 3 blocks)
 };
 // The hooks for this thread (nullptr: none, AOO's own behaviour).
 void jamroom_aoo_resend(const JamroomResend* hooks) noexcept;
