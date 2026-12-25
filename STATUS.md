@@ -11,40 +11,41 @@
 |---|---|
 | 활성 브랜치 | `research/autonomous-audio` |
 | 출발 커밋 | `76248c2`(`research/stage455j1-bridge`, 4.5.5j.1 승인) |
-| 검증된 기준선 | `8bc3099`(APR-005, run-20261225-0627에서 승격): Linux 51732443939·Windows 51732373299에서 결정적·실시간, 새니타이저 2종, pluginval, 2~4명과 4명 600 s, 120 s 256 direct·bridge 통과. 128 120 s는 Windows direct·bridge와 Linux direct 통과, **Linux 128 브릿지는 불합격(언더런 1, BL-002 미해결)**. 개발 기준선이며 최종 제품 설정도, 128·64 장시간 안정 기준선도 아니다. 이전: `4cb0ec4`, `71552d0`, `80d471f` |
-| 후보 커밋 | ① `3ec9297`(BL-014 첫 단계, APR-006, BL-013 C2, BL-010 R2, BL-030): Windows CI 끝남(F 2건: 128 브릿지 BL-002, 6명 multi), Linux 새니타이저 2종 진행 중. ② `96f627e`(① + BL-014 드럼·심벌, 기본 꺼짐): 로컬 검증 완료, Windows 51785533201 진행 중, **Linux 미실행**(①의 새니타이저를 취소하지 않으려고 미룸) |
+| 검증된 기준선 | `3ec9297`(run-20261225-1257에서 승격. BL-014 첫 단계, APR-006, BL-013 C2, BL-010 R2, BL-030): Linux 51779808188 전체 성공(결정적·실시간, 새니타이저 2종, 벤치 30 s 8/8, 2~4명과 4명 600 s, 6명), Windows 51779810352에서 msvc·pluginval, 2~4명과 4명 600 s, 벤치 7/8. **예외 2건:** Windows 128 브릿지 F(언더런 3, BL-002 미해결), Windows 6명 F(느린 실행기. 같은 엔진 코드를 포함한 `96f627e`는 빠른 실행기에서 6명 3/3 통과. 6명은 기준선 범위 밖). 120 s 벤치는 이전 기준선 `8bc3099`에서만 돌렸다. 개발 기준선이며 최종 제품 설정도, 128·64 장시간 안정 기준선도 아니다. 이전: `8bc3099`, `4cb0ec4`, `71552d0`, `80d471f` |
+| 후보 커밋 | `1c9f1ab`(`96f627e`의 드럼·심벌 보완(기본 꺼짐) + **BL-031**, 기본 경로 결함 수정). Linux 51797264536·Windows 51797267042 진행 중. `96f627e` 자체는 Windows 51785533201에서 `churn_n6`과 6명 진단만 F, Linux는 새 후보의 실행이 겸한다 |
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | Development Strategy V3(D-029) + **2026-12-25 우선순위 조정(D-040, D-041)**: Phase C·D 연계, 예방과 복구의 분리, BL-010 앞당김. 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md` 3.2–3.3절, 순서 `ROADMAP.md` 3절 |
 | 진행 단계 | **Phase C·D 연계 개발 중.** Phase A의 BL-028은 분류 완료. Phase B 구현 완료. 완료: BL-010 R1, BL-013 C1, BL-029(APR-005로 기본 적용). 128·64 브릿지 언더런은 미해결이고 최적화는 실제 장치 측정 뒤로 보류(BL-002) |
-| 현재 작업 | BL-014 드럼·심벌 구현과 리뷰 완료(`96f627e`). **앞 후보의 Linux CI가 끝나면 새 후보의 Linux CI 시작** |
-| 다음 작업 | CI 확인과 기준선 판단 → BL-031(늦은 첫 데이터의 지연) → BL-011 |
+| 현재 작업 | BL-031 구현·리뷰 완료(`1c9f1ab`). **CI 결과 반영** |
+| 다음 작업 | CI 확인과 기준선 판단 → BL-011(클록·점유 보정의 목표 기반 재설계) → BL-013 C4 |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032·D-037·D-046, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 모드 3, `txLateBlocks`=리드, `steadyRefill` 켬, `aooResendLimit=-2`. `supplyHoldMs` 0, `trimStart`·`slackPerPeer` 꺼짐 |
 | 미해결 문제 | **실제 데이터 부족 한 번이 Recover까지의 무음이 되는 문제**(2명 128에서 불규칙 지각 최대 16 ms면 8/8 잠김. BL-013, BL-010), 공유 실행기에서 콜백이 마감을 넘기면 잠김(BL-028, 분류 완료·회귀 근거 없음, 선점 원인은 실제 장치에서 확인), 128·64 브릿지 언더런(BL-002, 보류·미해결), 반복 장치 정지 뒤 모드 3의 느린 지연 회복(BL-011), 128 장시간 지연 변화(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
 
 ## 현재 작업
 
 ```
-id: BL-014 드럼·심벌(Level 3), 후보 96f627e의 CI
-done: 되풀이되는 부분만 잇는 보완(1ab80f3), 독립 리뷰 1명의 결함 수정(96f627e). 문서 반영
-checkpoint: 결정적 331/331(1ab80f3), 수정 뒤 관련 110/110, 실시간 7/7, ASan/UBSan·TSan 각 17개 보고 0
-next_command: ① gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51779808188/jobs 로 새니타이저 2종 확인. 성공이면 3ec9297의 기준선 승격을 판단(128 브릿지는 BL-002 예외, Windows 6명 실패는 느린 실행기와 같은 모양이나 미확정)하고 BL-013 C2·BL-010 R2·BL-030·APR-006 완료 여부 기록 ② 그 실행이 끝난 뒤에만 Linux CI를 96f627e로 시작(sanitizers, bridge, bench는 Windows와 같음) ③ 51785533201 반영. 6명 multi가 또 실패하면 4명 CPU(전에 통과한 날 68–74 %, 실패한 날 90–100 %)를 먼저 비교하고, 빠른 실행기에서도 실패하면 BL-030의 회귀를 의심
-next_task: BL-031
-candidate_commit: 96f627e
+id: BL-031(Level 3), 후보 1c9f1ab의 CI
+done: 늦게 온 첫 데이터가 지연으로 남는 결함을 기본 경로에서 수정. 독립 리뷰 1명이 두 차례 검토, 첫 규칙의 심각한 결함(필요한 여유까지 버림)을 찾아 재설계
+checkpoint: 결정적 336/336, 실시간 7/7, ASan/UBSan·TSan 각 5개 시나리오 보고 0. 두 OS의 bridge 작업은 성공(벤치 30 s 8/8 P, 언더런 0), 나머지 CI 작업 진행 중
+next_command: ① gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51797264536/jobs, 51797267042/jobs 확인. Linux 새니타이저(thread)는 지난번 100분(제한 120분)이었다. 시간 초과면 작업을 둘로 나눈다 ② 성공이면 1c9f1ab를 기준선으로 승격할지 판단하고(128 브릿지는 BL-002 예외) BL-014 드럼·BL-031을 완료로 기록 ③ churn_n6·6명 진단 실패는 과거부터 있던 종류(BL-107)
+next_task: BL-011
+candidate_commit: 1c9f1ab
 ```
 
 ## 진행 중 CI
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 51779808188 | `3ec9297` | sanitizers, bridge, multi, bench `30\|256 128\|direct bridge direct:conceal=1,hold_ms=500,adapt=1 bridge:conceal=1,hold_ms=500,adapt=1` | 후보 전체 | 2026-12-25 11:44 |
-| Windows | 51785533201 | `cce3b8a`(엔진 `96f627e`) | bridge, multi, bench `30\|256 128\|direct bridge direct:conceal=1,hold_ms=500 bridge:conceal=1,hold_ms=500` | 드럼·심벌 보완, 6명 재확인(1/2회) | 2026-12-25 12:35 |
+| Linux | 51797264536 | `997a38a`(엔진 `1c9f1ab`) | sanitizers, bridge, multi, bench `30\|256 128\|direct bridge direct:conceal=1,hold_ms=500,adapt=1 bridge:conceal=1,hold_ms=500,adapt=1` | BL-031과 드럼·심벌 보완 | 2026-12-25 14:08 |
+| Windows | 51797267042 | 같음 | bridge, multi, bench `30\|256 128\|direct bridge direct:conceal=1,hold_ms=500,adapt=1 bridge:conceal=1,hold_ms=500,adapt=1` | 같음 | 2026-12-25 14:08 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-25 | Windows | 51785533201 | `cce3b8a`(엔진 `96f627e`) | bridge, multi, bench 30 s | msvc 성공(결정적 330, JUCE 3, 실시간 7), bridge 성공(벤치 8/8 P). multi **F**: 2~4명과 4명 600 s, **6명 3/3 P**(4명 CPU 57–70 %의 빠른 실행기). 실패는 `churn_n6`(전달 부족, 약 22 ms 데이터 부족, 1명은 출력 잠김 `no_ready_sources`)과 6명 진단 3/8. 앞 실행의 6명 0/3은 느린 실행기와 맞고 BL-030의 회귀 근거는 없다 |
+| 2026-12-25 | Linux | 51779808188 | `3ec9297` | sanitizers, bridge, multi, bench 30 s | **전체 성공**(build-test, bridge 벤치 8/8 P, multi, ASan/UBSan, TSan). TSan은 100분 걸림 |
 | 2026-12-25 | Windows | 51779810352 | `3ec9297` | bridge, multi, bench 30 s | msvc 성공. 벤치 7/8 P, **128 브릿지(기본 옵션) F**(언더런 3, 원인 모두 `daw_interval`, 출력 잠금·무음 0, BL-002). multi **F**: 2~4명은 600 s까지 전부 P, **6명 0/3, `gap100_n6`·`churn_n6` F**(상대 송신이 최대 약 22 ms 늦은 데이터 부족과 `deadline` 잠금 2건). 같은 날 4명 CPU 90–94 %로, 6명이 실패했던 51609953428(90–100 %)과 같고 통과한 51732373299(68–74 %)보다 높다. 느린 실행기로 추정하나 **미확정** |
-| 2026-12-25 | Linux(일부) | 51779808188 | 같음 | 같음 + sanitizers | build-test(지난 시간 초과 해소), bridge(벤치 8/8 P), multi 성공. 새니타이저 2종 진행 중 |
 | 2026-12-25 | Linux | 51754029024 | `6e31c9c` | sanitizers, bridge, multi, bench 30 s 256·128 direct·bridge, `conceal`+`hold` 끔·켬 | ASan/UBSan, TSan, multi 성공. **build-test 취소**(시험을 하나씩 돌려 30분 제한 초과, 275/286까지 통과. 4개씩 돌리게 고침). 벤치 7 P, 128 `conceal`+`hold` 브릿지 **F**(언더런 1, 원인 `daw_interval`, BL-002) |
 | 2026-12-25 | Windows | 51754031492 | 같음 | bridge, 같은 bench | bridge 성공(벤치 8개 P). **msvc 컴파일 실패**(시험의 변수 이름이 Windows 매크로 `near`와 충돌, 고침) |
 | 2026-12-25 | Windows | 51738274763 | `59ad7c2`(엔진 `ae79009`) | bridge, bench 30 s 256·128 direct·bridge, `conceal` 끔·켬 | **전체 성공**(msvc, bridge). 벤치 8개 P. BL-014 첫 단계 |
@@ -110,6 +111,7 @@ candidate_commit: 96f627e
 
 | 실행 ID | 시작 → 끝 커밋 | 잠금 | 항목 | 결과 요약 |
 |---|---|---|---|---|
+| run-20261225-1257 | `9f23c6f` → `1c9f1ab` + 문서 | 정상 획득·해제 | BL-031 | 앞 후보의 CI 2개 반영(Linux 전부 성공, Windows 6명 3/3 회복), `3ec9297` 기준선 승격. 들어오다 회선이 멈춘 참가자의 지연이 몇 분 남던 결함을 기본 경로에서 수정(256에서 최대 62.7 → 25.3 ms, 가상). 독립 리뷰 1명이 첫 규칙의 결함(끊김 0 → 278회)을 찾아 재설계, 2차 검토에서 관찰 시간 상한 추가. 시험 5개 추가. CI 2개 진행 중 |
 | run-20261225-1157 | `9593f44` → `96f627e` + 문서 | 정상 획득·해제 | BL-014 드럼·심벌 | 실제에 가까운 드럼 신호로 재니 보완이 0보다 나쁜 경우가 많았다(72개 판정 중 34개 실패). 되풀이되는 부분만 이어 해결(기본 꺼짐). 독립 리뷰 1명이 크기 상한 위반을 찾아 재현 뒤 수정. 하이햇·라이드 오차와 청취는 남음. Windows CI 진행 중, Linux는 앞 CI가 끝난 뒤 시작 |
 | run-20261225-0627(대화형) | `036f65e` → `3ec9297` + 문서 | 정상 획득·해제 | APR-006, BL-013 C2, BL-010 R2, BL-030 | 조건부 승인 기록. 2인 끊김의 시작을 최대 10 ms 보완 소리로 이음. 늦은 만큼만 늘리는 여유와 통합 복구(기본 꺼짐). 큰 콜백의 상대가 들리지 않던 결함을 기본 경로에서 수정. 독립 리뷰 2건(3명, 2명)의 결함을 재현 뒤 수정. `8bc3099` 기준선 승격. BL-031 등록. 앞 후보의 CI 실패 2건(시간 제한, 시험 컴파일) 수정. CI 2개 진행 중 |
 | run-20261225-0535 | `a4a3196` → `ae79009` + 문서 | 정상 획득·해제 | BL-014 첫 단계 | APR-005의 Windows CI 전부 성공, Linux는 128 브릿지 F(BL-002) 반영. 잃은 블록과 끊김을 메우는 보완 단계(기본 꺼짐). 독립 리뷰 1명이 결함 4건(NaN 번짐으로 출력 잠김, 재동기 끝의 빈 구간 누락, 블록 크기 혼합, 끊김 기록 누락)을 찾아 재현 뒤 수정. 시험 26개 추가. APR-006 등록. CI 진행 중 |

@@ -78,6 +78,7 @@
 | 가변 DAW 콜백 | F | `bridge_*`(가변 블록), `engine_clock_clock-variable*` |
 | 모노·스테레오 혼합 | E | 없음(구현과 함께) |
 | 버퍼 변경 중 장애, 복구 중 버퍼 변경 | C, D | `adapt-trouble`, `adapt-stop`, `adapt-long`, `adapt-lost` |
+| 들어오는 중의 회선 멈춤 | C, D | `first-late-*`, `adapt-first` |
 | 상대의 큰 장치 콜백 | D, F | `resync-bursts-*`, `resync-twice`, `recover-callbacks` |
 | 장시간 지연 누적 | C | `engine_clock_hour`(long), 120 s·600 s 벤치 |
 
