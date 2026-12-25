@@ -65,8 +65,8 @@
 | 네트워크 지터 | B, C, D | p2lat WAN 조건(4.5.5i), `recover-irregular-*`, `margin-hold-*`, `margin-advice-*` |
 | 자기 장치 콜백 정지 | A, F | `device-held-*` |
 | 장치 클록 편차 | C, E | `engine_clock_clock-*` |
-| 적응형 버퍼 크기 변경 | C | 없음(구현과 함께) |
-| 클록 보정과 버퍼 변경 동시 | C | 없음(구현과 함께) |
+| 적응형 버퍼 크기 변경 | C | `adapt-late-*`, `adapt-once-*`, `adapt-ramp`, `adapt-again`, `adapt-same`, `adapt-three` |
+| 클록 보정과 버퍼 변경 동시 | C | `adapt-mixed`(100 ppm), `adapt-once-*`(점유 보정으로 줄이기) |
 | 점유 보정 과다 배출 | A, C | `guard-dose` |
 | 장치를 연 직후(1 s) Recover | A | `early-recover`, 두 장치 동시 시작은 `refill-start` |
 | 짧은 통신 장애 | A, D | `pair-gap`, `pair-stall`, `hold-return`, `fill-return-*`, `fill-variable`, `fill-rate`, `recover-256/128/64`, `engine_recovery_*` |
@@ -77,7 +77,8 @@
 | 다른 참가자 장애가 정상 참가자에 미치는 영향 | A, D | `engine_recovery_*`, `slack-other`, `slot-wait`, `slot-limit` |
 | 가변 DAW 콜백 | F | `bridge_*`(가변 블록), `engine_clock_clock-variable*` |
 | 모노·스테레오 혼합 | E | 없음(구현과 함께) |
-| 버퍼 변경 중 장애, 복구 중 버퍼 변경 | C, D | 없음(BL-010 R2) |
+| 버퍼 변경 중 장애, 복구 중 버퍼 변경 | C, D | `adapt-trouble`, `adapt-stop`, `adapt-long`, `adapt-lost` |
+| 상대의 큰 장치 콜백 | D, F | `resync-bursts-*`, `resync-twice`, `recover-callbacks` |
 | 장시간 지연 누적 | C | `engine_clock_hour`(long), 120 s·600 s 벤치 |
 
 ### 3.2 짧은 끊김과 지속 무음의 구분
