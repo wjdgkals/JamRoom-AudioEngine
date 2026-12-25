@@ -2954,16 +2954,16 @@ int main(int argc, char** argv) {
             return p.aooLost - before;
         };
         long one = 0, two = 0;  // the latest arrival (us) that still plays
-        for (U late = 250; late <= 16000; late += 250) {
+        for (U late = 4500; late <= 7000; late += 250) {  // around the limit: the sanitizer runs are slow
             if (lost(false, late) == 0) one = long(late);
             if (lost(true, late) == 1) two = long(late);
         }
         std::printf("INFO resend-two: plays when at most %ld us late alone, %ld us behind a lost block\n", one, two);
-        expect(one > 5334 && one < 16000 && std::labs(one - two) <= 250, "resend-two: the second block is waited for as long as if it were the only one");
+        expect(one > 5334 && one < 7000 && two > 4500 && std::labs(one - two) <= 250, "resend-two: the second block is waited for as long as if it were the only one");
     };
     // With clock differences, uneven callbacks, slackPerPeer and trimStart.
-    tests["resend-mix"] = [lossRun, lossLine] {
-        for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}, {64, 4, 10}})
+    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}, {64, 4, 10}})
+        tests["resend-mix-" + std::to_string(block) + "-" + std::to_string(aoo)] = [lossRun, lossLine, block = block, lead = lead, aoo = aoo] {
             for (const double ppm : {-80.0, 80.0}) {
                 const Line c{block, lead, aoo, 20, 0.05, 0, 0, ppm, true};
                 const std::string n = "resend-mix " + std::to_string(block) + ", " + std::to_string(aoo) + " ms, " + std::to_string(int(ppm)) + " ppm: ";
@@ -2972,7 +2972,7 @@ int main(int argc, char** argv) {
                 expect(upTo.gaps <= never.gaps && upTo.lost <= never.lost && upTo.ends == 0 && upTo.clean, n + "-2: no worse than without waiting, every participant heard afterwards");
                 expect(std::labs(upTo.lag1 - never.lag1) <= long(block) + 2, n + "-2: the delay is within a block of not waiting");
             }
-    };
+        };
     tests["resend-same"] = [lossRun] {  // nothing lost: nothing changes
         for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}}) {
             const Line c{block, lead, aoo, 0, 0};

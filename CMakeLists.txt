@@ -198,7 +198,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               recover-256 recover-128 recover-64 recover-irregular-256 recover-irregular-128 recover-irregular-64
               recover-burst recover-callbacks recover-ends recover-unheard recover-three recover-log  # BL-010
               resend-loss-256-10 resend-loss-128-5 resend-loss-128-10 resend-loss-64-5 resend-loss-64-10
-              resend-order resend-two resend-mix resend-same resend-three)  # BL-029
+              resend-order resend-two resend-mix-256-10 resend-mix-128-5 resend-mix-64-5 resend-mix-64-10 resend-same resend-three)  # BL-029
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT 900 LABELS engine)
     endforeach()
