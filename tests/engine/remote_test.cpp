@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// BL-017: two engines that know each other by address only, as on two
+// computers. Deterministic virtual time, one thread, UDP on 127.0.0.1, no
+// audio device. The second one starts later, goes away and comes back as a new
+// engine on the same ports, while the first goes on.
+//
+//   remote_test late|restart|strangers|ports|clock|messages
+#include "PeerProbe.hpp"
+
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <random>
+#include <string>
+
+using namespace jamroom::audio;
+using namespace jamroom::audio::p2;
+using U = std::uint64_t;
+
+static U vnow = 1000000000;
+static U vclock(void*) noexcept { return vnow; }
+static void vsleep(void*, U, Wake) {}
+static int failures = 0;
+static void expect(bool ok, const std::string& what) {
+    std::printf("%s %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    failures += !ok;
+}
+
+struct Device final : DeviceBackend {
+    U seed{}, frame{}, pos{}, due{}, start_{};
+    unsigned n{128};
+    DeviceSink* sink{};
+    std::vector<float> out;  // left channel, from this device's start on
+    std::vector<std::string> outputs() override { return {"manual"}; }
+    bool open(const DeviceRequest& r, Negotiated& a) override {
+        a = {48000, int(n), 2, true, r.inputs == 0};
+        a.inputs = r.inputs;
+        a.exactInputs = true;
+        return true;
+    }
+    bool start(DeviceSink& s) override {
+        sink = &s;
+        s.started(48000, int(n));
+        start_ = due = vnow;
+        pos = 0;
+        return true;
+    }
+    void stop() override {}
+    void close() override { sink = nullptr; }
+    void tick() {
+        float in[maxFrames], l[maxFrames], r[maxFrames];
+        for (unsigned i = 0; i < n; ++i) in[i] = trace::ident(seed, frame + i, 0.05f);
+        const float* ins[]{in};
+        sink->capture(ins, 1, int(n));
+        float* outs[]{l, r};
+        sink->render(outs, 2, int(n));
+        out.insert(out.end(), l, l + n);
+        frame += n;
+        pos += n;
+        due = start_ + U(double(pos) * 1e6 / 48000);
+    }
+};
+
+static sockaddr_in loopback(std::uint16_t port) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    return a;
+}
+// Four ports nobody uses now. Under the ranges the systems hand out themselves
+// (other tests running at the same time get theirs there), another start per scenario.
+static std::uint16_t nextPort = 21000;
+static std::array<std::uint16_t, 4> freePorts() {
+    std::array<std::uint16_t, 4> n{};
+    for (int i = 0; i < 4; ++nextPort) {
+        Port p;
+        if (p.open(true, nextPort)) n[std::size_t(i++)] = nextPort;
+    }
+    return n;
+}
+
+struct Side {
+    Device dev;
+    std::unique_ptr<P2Engine> eng;
+    bool asked{}, applied{};
+    U nextId{};
+    void make(U seed, unsigned block, std::uint16_t tx, std::uint16_t rx, std::uint16_t peerTx, std::uint16_t peerRx, bool any) {
+        dev.seed = seed;
+        dev.n = block;
+        P2Config c{};
+        c.block = block;
+        c.aooBufferMs = block == 256 ? 10 : 5;
+        c.net = {any, tx, rx};
+        eng = std::make_unique<P2Engine>(dev, c, MonotonicClock{nullptr, vclock}, Sleeper{nullptr, vsleep});
+        expect(eng->portsOpen(), "ports open");
+        expect(eng->addRemote(loopback(peerRx), loopback(peerTx), 1) == 0, "peer added by address");
+        expect(eng->open({"manual", 48000, int(block), 0, 1, 0, ""}) == OpenError::none, "device open");
+    }
+    void step() {
+        if (!eng) return;
+        if (dev.sink && vnow >= dev.due) dev.tick();
+        eng->txStep();
+        while (eng->rxStep() == 0) {}
+    }
+    void owner(bool mayRecover) {
+        if (!eng) return;
+        eng->heartbeat();
+        eng->service();
+        Result r{};
+        while (eng->poll(r)) {
+            if (r.command.kind != CommandKind::recover) continue;
+            if (r.outcome == Outcome::applied) applied = eng->enableSend();
+            if (r.reason == Reason::streamNotReady) asked = false;  // the operator presses again
+        }
+        if (mayRecover && !asked && eng->peerStream(0) == StreamState::playing) {
+            asked = true;
+            (void)eng->submitRecover(++nextId);
+        }
+    }
+    U played() const { return eng->peerStats(0).framesPlayed.load(); }
+};
+
+// Part of the last second of `heard` that is the sender's own signal, in order.
+static double identified(const Side& listener, const Side& sender) {
+    const auto& o = listener.dev.out;
+    if (o.size() < 48000) return 0;
+    const std::size_t from = o.size() - 48000;
+    // The lag on the first block, then the rest at it (+-2 frames of resampling per block).
+    const unsigned B = 256;
+    double best = 0;
+    std::int64_t lag = 0;
+    const auto corr = [&](std::size_t at, std::int64_t f0) {
+        double xy = 0, xx = 0, yy = 0;
+        for (unsigned i = 0; i < B; ++i) {
+            const double a = o[at + i], b = f0 + i >= 0 ? trace::ident(sender.dev.seed, U(f0 + i), 0.05f) : 0;
+            xy += a * b; xx += a * a; yy += b * b;
+        }
+        return xx > 0 && yy > 0 ? xy / std::sqrt(xx * yy) : 0;
+    };
+    const std::int64_t newest = std::int64_t(sender.dev.frame) - 48000;  // the sender's frame at `from`
+    for (std::int64_t d = 0; d < 4800; ++d)
+        if (const double c = corr(from, newest - d); c > best) { best = c; lag = d; }
+    unsigned ok = 0, n = 0;
+    for (std::size_t at = from; at + B <= o.size(); at += B, ++n) {
+        double c = 0;
+        std::int64_t next = lag;
+        for (std::int64_t d = lag - 2; d <= lag + 2; ++d)
+            if (const double x = corr(at, newest + std::int64_t(at - from) - d); x > c) { c = x; next = d; }
+        lag = next;
+        ok += c >= 0.5;  // white noise through a linear resampler between two frames
+    }
+    return n ? double(ok) / n : 0;
+}
+
+static void until(double seconds, U t0, std::vector<Side*> sides, bool recover = true) {
+    U owner = 0;
+    for (; vnow < t0 + U(seconds * 1e6); vnow += 100) {
+        for (auto* s : sides) s->step();
+        if (vnow >= owner) {
+            owner = vnow + 2000;
+            for (auto* s : sides) s->owner(recover);
+        }
+    }
+}
+
+static void lateOrRestart(bool restart) {
+    for (const unsigned block : {256u, 128u, 64u})
+        for (const bool any : {false, true}) {
+            const std::string n = std::to_string(block) + (any ? " every interface: " : " loopback: ");
+            const auto p = freePorts();
+            const U t0 = vnow;
+            Side a;
+            auto b = std::make_unique<Side>();
+            a.make(1001, block, p[0], p[1], p[2], p[3], any);
+            until(6, t0, {&a, b.get()});  // nobody there
+            expect(a.played() == 0 && !a.asked && a.eng->peerStream(0) == StreamState::absent, n + "alone: nothing heard, no stream");
+            b->make(2002, block, p[2], p[3], p[0], p[1], any);
+            until(16, t0, {&a, b.get()});
+            expect(a.applied && b->applied, n + "both outputs opened after the second one started");
+            expect(a.eng->session().outputOpen() && b->eng->session().outputOpen(), n + "and stay open");
+            const double ab = identified(*b, a), ba = identified(a, *b);
+            std::printf("INFO %sidentified a->b %.3f b->a %.3f unknown a %llu/%llu b %llu/%llu\n", n.c_str(), ab, ba,
+                        (unsigned long long)a.eng->stats().rxUnknown.load(), (unsigned long long)a.eng->stats().txUnknown.load(),
+                        (unsigned long long)b->eng->stats().rxUnknown.load(), (unsigned long long)b->eng->stats().txUnknown.load());
+            for (auto* x : {&a, b.get()}) {
+                const auto& q = x->eng->peerStats(0);
+                std::printf("INFO %s%c: stream %s arrivals %llu rejected %llu ticks %llu playing %llu asked %d applied %d ends no_ready %llu deadline %llu\n", n.c_str(), x == &a ? 'a' : 'b',
+                            streamStateName(x->eng->peerStream(0)), (unsigned long long)q.arrivals.load(), (unsigned long long)q.aooRejected.load(), (unsigned long long)q.ticks.load(),
+                            (unsigned long long)q.playing.load(), x->asked, x->applied, (unsigned long long)x->eng->session().outputEndCount(OutputEnd::noReadySources),
+                            (unsigned long long)x->eng->session().outputEndCount(OutputEnd::deadline));
+            }
+            expect(ab > 0.99 && ba > 0.99, n + "both hear the other's signal");
+            if (!restart) continue;
+            b->eng->close();
+            b->eng.reset();
+            b = std::make_unique<Side>();
+            until(21, t0, {&a, b.get()});
+            expect(!a.eng->session().outputOpen(), n + "the peer is gone: the output is locked (contract S7)");
+            const std::size_t was = a.dev.out.size();
+            b->make(3003, block, p[2], p[3], p[0], p[1], any);
+            until(26, t0, {&a, b.get()});
+            const bool silent = a.dev.out.size() > was + 4 * 48000 && std::all_of(a.dev.out.begin() + std::ptrdiff_t(was), a.dev.out.end(), [](float v) { return v == 0.f; });
+            expect(!a.eng->session().outputOpen() && silent && a.eng->peerStream(0) == StreamState::playing, n + "it is back: still locked, no automatic start (contract S2)");
+            a.asked = a.applied = false;
+            until(36, t0, {&a, b.get()});
+            expect(a.applied && b->applied, n + "an explicit Recover opens it again");
+            const double ab2 = identified(*b, a), ba2 = identified(a, *b);
+            std::printf("INFO %safter the restart: identified a->b %.3f b->a %.3f\n", n.c_str(), ab2, ba2);
+            expect(ab2 > 0.99 && ba2 > 0.99, n + "both hear the other's signal again, the new one's");
+        }
+}
+
+static void strangers() {
+    const auto p = freePorts();
+    const U t0 = vnow;
+    Side a, b;
+    a.make(1001, 128, p[0], p[1], p[2], p[3], true);
+    b.make(2002, 128, p[2], p[3], p[0], p[1], true);
+    until(8, t0, {&a, &b});
+    // A third engine on other ports that sends to a, as an unknown sender would.
+    const auto q = freePorts();
+    Side c;
+    c.make(4004, 128, q[0], q[1], p[0], p[1], true);
+    until(14, t0, {&a, &b, &c});
+    expect(a.eng->stats().rxUnknown > 100, "packets of an unknown address arrive");
+    expect(a.eng->session().outputOpen() && a.eng->peerStats(0).gaps == 0 && identified(a, b) > 0.99, "they are dropped, the peer is heard whole");
+    expect(c.played() == 0, "the unknown one hears nothing");
+}
+
+static void ports() {
+    Device d;
+    P2Config c{};
+    {
+        P2Engine e(d, c, {nullptr, vclock}, {nullptr, vsleep});
+        expect(e.txPort().address().sin_addr.s_addr == htonl(INADDR_LOOPBACK) && e.rxPort().address().sin_addr.s_addr == htonl(INADDR_LOOPBACK),
+               "default: loopback only");
+        const auto ok = e.txPort().address();
+        auto none = ok, any = ok, family = ok;
+        none.sin_port = 0;
+        any.sin_addr.s_addr = htonl(INADDR_ANY);
+        family.sin_family = 0;
+        expect(e.addRemote(none, ok, 1) < 0 && e.addRemote(ok, any, 1) < 0 && e.addRemote(family, ok, 1) < 0, "addresses that cannot be a peer are refused");
+        c.net = {true, ntohs(e.txPort().address().sin_port), 0};
+        P2Engine f(d, c, {nullptr, vclock}, {nullptr, vsleep});
+        expect(!f.portsOpen() && f.addRemote(ok, ok, 1) < 0, "a port in use: no peer can be added");
+    }
+    c.net = {true, 0, 0};
+    P2Engine g(d, c, {nullptr, vclock}, {nullptr, vsleep}), h(d, P2Config{}, {nullptr, vclock}, {nullptr, vsleep});
+    expect(g.portsOpen() && h.addPeer(g, 1) < 0, "a peer on every interface has no address of its own: addRemote only");
+}
+
+// The clock difference from question and answer over a line with changing delay.
+static void clockDifference() {
+    for (const double ppm : {-60.0, -20.0, 0.0, 35.0, 100.0})
+        for (int line = 0; line < 4; ++line) {
+            // 0 quiet, 1 up to 8 ms of jitter each way, 2 the same with one way 15 ms longer, 3 busy for 1 of every 3 minutes
+            std::mt19937_64 rng(7 + line);
+            std::exponential_distribution<double> jitter(1.0 / (line ? 2500.0 : 60.0));
+            probe::Peer a, b;
+            const auto theirs = [&](double t) { return U(5e11 + t * (1 + ppm * 1e-6)); };
+            std::uint64_t dropped = 0;
+            for (double t = 1e9; t < 1e9 + 600e6; t += 100000) {
+                char q[probe::Message::size], r[probe::Message::size];
+                a.ask(U(t)).write(q);
+                if (line && rng() % 50 == 0) { ++dropped; continue; }
+                const double busy = line == 3 && std::fmod(t, 180e6) < 60e6 ? 30000 : 0;
+                const double there = 5000 + std::min(jitter(rng), 8000.0) + busy, back = 5000 + std::min(jitter(rng), 8000.0) + (line == 2 ? 15000 : 0);
+                probe::Message m;
+                if (!b.take(q, sizeof q, theirs(t + there), m)) { expect(false, "question answered"); return; }
+                m.t3 = theirs(t + there + 300);
+                m.write(r);
+                (void)a.take(r, sizeof r, U(t + there + 300 + back), m);
+            }
+            const auto f = a.clock.fit();
+            std::printf("INFO clock %.0f ppm, line %d: measured %.2f over %.0f s, residual %.0f us, round trip %.1f/%.1f ms, lost %llu of %llu\n", ppm, line, f.ppm, f.spanS,
+                        f.residualUs, a.all.ms(0.5), a.all.ms(0.99), (unsigned long long)a.lost, (unsigned long long)dropped);
+            expect(f.valid && std::fabs(f.ppm - ppm) < (line ? 2.0 : 0.2), "the clock difference is measured within 2 ppm (quiet: 0.2)");
+            expect(a.lost <= dropped && a.lost + 64 >= dropped && a.bad == 0, "unanswered questions are counted");
+        }
+    probe::ClockDiff d;
+    expect(!d.fit().valid, "nothing measured: no value");
+    for (int i = 0; i < 100; ++i) d.add(i * 1e6, i * 1e6 + 9e9, i * 1e6 + 9e9, i * 1e6 + 100);
+    for (int i = 100; i < 200; ++i) d.add(i * 1e6, i * 1e6 * 1.00005, i * 1e6 * 1.00005, i * 1e6 + 100);
+    expect(std::fabs(d.fit().ppm - 50) < 1 && d.fit().spanS < 100, "the other computer restarted: only what came since counts");
+}
+
+static void messages() {
+    probe::Peer p;
+    probe::Message m, r;
+    char b[probe::Message::size];
+    p.ask(1000).write(b);
+    probe::Message in;
+    expect(in.read(b, sizeof b) && in.kind == 1 && in.seq == 1, "a question reads back");
+    expect(!p.take(b, 10, 2000, r) && p.bad == 1, "a short one is refused");
+    b[0] = 'x';
+    expect(!p.take(b, sizeof b, 2000, r) && p.bad == 2, "another format is refused");
+    const auto answer = [&](std::uint32_t seq, U t2, U t3, U now) {
+        m.kind = 2; m.seq = seq; m.t2 = t2; m.t3 = t3;
+        m.about = {-12345, 128, 1};
+        m.write(b);
+        return p.take(b, sizeof b, now, r);
+    };
+    answer(9, 5, 6, 2000);
+    answer(1, 6, 5, 2000);
+    answer(1, 0, ~U(0), 2000);
+    answer(1, 0, 5000, 2000);
+    answer(1, 5, 6, 500);
+    expect(p.bad == 7 && p.answers == 0 && !p.contact, "answers to nothing, or with impossible times, are refused");
+    answer(1, 5, 105, 2000);
+    expect(p.answers == 1 && p.contact && p.all.maxUs == 900 && p.about.milliPpm == -12345 && p.about.block == 128 && p.about.flags == 1, "a real one counts");
+    answer(1, 5, 105, 2100);
+    expect(p.answers == 1 && p.bad == 8, "but only once");
+}
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 2;
+#endif
+    aoo_initialize();
+    const std::string s = argc > 1 ? argv[1] : "";
+    nextPort = std::uint16_t(21000 + 100 * (s.size() + (s == "restart" ? 20 : 0)));
+    if (s == "late") lateOrRestart(false);
+    else if (s == "restart") lateOrRestart(true);
+    else if (s == "strangers") strangers();
+    else if (s == "ports") ports();
+    else if (s == "clock") clockDifference();
+    else if (s == "messages") messages();
+    else return 2;
+    std::printf("SUMMARY failures=%d\n", failures);
+    return failures ? 1 : 0;
+}

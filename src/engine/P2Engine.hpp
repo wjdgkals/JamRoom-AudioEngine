@@ -52,11 +52,16 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #else
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -87,7 +92,7 @@ inline U oscAt(U ns) noexcept {
 
 // ------------------------------------------------------------------ port
 
-// One loopback UDP endpoint, non-blocking, unconnected (Stage 4.5.5d: it
+// One UDP endpoint (loopback unless asked otherwise), non-blocking, unconnected (Stage 4.5.5d: it
 // sends to and receives from several peers; the sender's address selects the
 // participant slot). Owned by one worker after setup.
 class Port {
@@ -107,19 +112,29 @@ public:
     Port& operator=(const Port&) = delete;
     ~Port() { close(); }
 
-    bool open() noexcept {
+    // BL-017: `anyInterface` binds to every interface instead of loopback only;
+    // port 0: one the system picks.
+    bool open(bool anyInterface = false, std::uint16_t port = 0) noexcept {
         fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
         if (fd_ == invalid) return false;
 #ifdef _WIN32
         u_long nb = 1;
         if (ioctlsocket(fd_, FIONBIO, &nb) != 0) return false;
+        if (anyInterface) {
+            // Else sending to a computer whose program is not running yet makes
+            // recvfrom() fail (WSAECONNRESET) and ends a drain early.
+            BOOL report = FALSE;
+            DWORD got = 0;
+            (void)WSAIoctl(fd_, SIO_UDP_CONNRESET, &report, sizeof report, nullptr, 0, &got, nullptr, nullptr);
+        }
 #else
         const int fl = fcntl(fd_, F_GETFL, 0);
         if (fl < 0 || fcntl(fd_, F_SETFL, fl | O_NONBLOCK) < 0) return false;
 #endif
         addr_ = {};
         addr_.sin_family = AF_INET;
-        addr_.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr_.sin_addr.s_addr = htonl(anyInterface ? INADDR_ANY : INADDR_LOOPBACK);
+        addr_.sin_port = htons(port);
         socklen_t len = sizeof(addr_);
         return ::bind(fd_, reinterpret_cast<sockaddr*>(&addr_), len) == 0 &&
                ::getsockname(fd_, reinterpret_cast<sockaddr*>(&addr_), &len) == 0;
@@ -136,6 +151,16 @@ public:
         ::close(fd_);
 #endif
         fd_ = invalid;
+    }
+    // Tools only, never an engine worker: blocks until a datagram is there, at most `ms`.
+    void wait(int ms) const noexcept {
+#ifdef _WIN32
+        WSAPOLLFD p{fd_, POLLRDNORM, 0};
+        (void)::WSAPoll(&p, 1, ms);
+#else
+        pollfd p{fd_, POLLIN, 0};
+        (void)::poll(&p, 1, ms);
+#endif
     }
     // AOO endpoint: this port, sending to one peer address.
     struct Endpoint {
@@ -602,6 +627,15 @@ struct P2Config {
     // Stage 4.5.5d: participant slots = Audio Core sources of the personal
     // mix (1..packetSources). 1 is the Stage 4.5.5c one-peer engine.
     unsigned peers{1};
+    // BL-017 (docs/PAIR_TEST_GUIDE_KO.md): this engine's two UDP ports. Default:
+    // loopback only, ports the system picks. `anyInterface` lets an engine on
+    // another computer reach them (addRemote); that computer has to know the
+    // ports, so they are fixed. No encryption and no authentication: packets are taken from
+    // the peers' addresses only, which can be forged. For tests between known peers.
+    struct Net {
+        bool anyInterface{false};
+        std::uint16_t txPort{0}, rxPort{0};
+    } net{};
     // Stage 4.5.5e: per-participant stream recovery (docs/RECOVERY_455E.md).
     // It changes only what one participant's slot contributes inside an
     // output that is already open; the global locks and Recover are untouched.
@@ -899,6 +933,8 @@ struct P2Stats {
     // RX worker
     std::atomic<U> rxTicks{}, rxPlaying{}, rxLate{}, rxBusy{}, rxOverflow{}, rxWakeLateMaxUs{}, rxNoClock{};
     std::atomic<U> clockSteps{}, clockSkipped{};
+    // BL-017: the device's rate against this computer's clock (ppm x 1000), INT64_MIN: not known yet.
+    std::atomic<std::int64_t> clockMilliPpm{INT64_MIN};
     std::atomic<U> rxUnknown{}, rxTickMaxUs{}, rxTickSumUs{};  // 4.5.5d: drops from unknown senders, tick cost
     std::atomic<U> rxWakeLateTicks{};  // 4.5.5e: RX ticks that ran more than half a period late
     // BL-001 leadSlack: ticks that waited for data, those whose data did not
@@ -911,6 +947,7 @@ struct P2Stats {
                         &rxTickMaxUs, &rxTickSumUs, &rxWakeLateTicks, &rxSlackTicks, &rxSlackExpired, &rxSlackMaxUs,
                         &txLateSent, &txLateMaxUs})
             a->store(0);
+        clockMilliPpm.store(INT64_MIN);
         minCallback.store(~U(0));
     }
 };
@@ -1193,23 +1230,33 @@ public:
         for (auto& sl : *slots_) sl.queue.reset(cfg_.block, adaptive_ ? FrameQueue::slots : FrameQueue::normal);
         input_.setInputOpen(true);
         session_.setTimeline(&timeline_);
-        ports_ = tx_.open() && rx_.open();
+        ports_ = tx_.open(cfg_.net.anyInterface, cfg_.net.txPort) && rx_.open(cfg_.net.anyInterface, cfg_.net.rxPort);
     }
     ~P2Engine() { close(); }
     P2Engine(const P2Engine&) = delete;
     P2Engine& operator=(const P2Engine&) = delete;
 
-    // ---- participants (owner thread). Loopback only: the peer is another
-    // engine in this process; its TX and RX sockets are the slot's addresses.
-    // Returns the slot, or -1 (no vacant slot, ports not open).
+    // Both UDP ports are open (a fixed port can be in use by another program).
+    bool portsOpen() const noexcept { return ports_; }
+    // ---- participants (owner thread). The peer is another engine in this
+    // process (loopback); its TX and RX sockets are the slot's addresses.
+    // Returns the slot, or -1 (no vacant slot, ports not open, no address: a
+    // peer bound to every interface is reached with addRemote).
     int addPeer(const P2Engine& peer, U peerId) {
-        if (!ports_ || !peer.ports_) return -1;
+        if (!peer.ports_ || peer.cfg_.net.anyInterface) return -1;
+        return addRemote(peer.rx_.address(), peer.tx_.address(), peerId);
+    }
+    // BL-017: an engine in another process or on another computer, which adds
+    // this one the same way. peerRx: where it receives; peerTx: where it
+    // sends from, as seen from here. Either side may start first or restart.
+    int addRemote(const sockaddr_in& peerRx, const sockaddr_in& peerTx, U peerId) {
+        if (!ports_ || !usable(peerRx) || !usable(peerTx)) return -1;
         for (unsigned i = 0; i < cfg_.peers; ++i) {
             auto& sl = (*slots_)[i];
             const U c = sl.ctl.load(std::memory_order_acquire);
             if (PeerState(c & 3) != PeerState::vacant) continue;
-            sl.peerRx = peer.rx_.address();  // where our source sends
-            sl.peerTx = peer.tx_.address();  // where the peer's source sends from
+            sl.peerRx = peerRx;  // where our source sends
+            sl.peerTx = peerTx;  // where the peer's source sends from
             sl.peerId = peerId;
             sl.who.store(++nextWho_, std::memory_order_relaxed);
             sl.stats.reset();
@@ -1599,6 +1646,7 @@ public:
         stats_.rxTicks.fetch_add(1, std::memory_order_relaxed);
         stats_.clockSteps.store(rxClock_.steps(), std::memory_order_relaxed);
         stats_.clockSkipped.store(rxClock_.skipped(), std::memory_order_relaxed);
+        if (rxClock_.valid()) stats_.clockMilliPpm.store(std::llround((rxClock_.rate() / rate_ - 1) * 1e9), std::memory_order_relaxed);
         countCost(now);  // this tick's work, all slots
         return 0;
     }
@@ -1610,6 +1658,7 @@ public:
 
 private:
     static constexpr unsigned askBurst = 8;  // APR-005
+    static bool usable(const sockaddr_in& a) noexcept { return a.sin_family == AF_INET && a.sin_port && a.sin_addr.s_addr != htonl(INADDR_ANY); }
     struct Slot {
         // Control word: epoch << 2 | PeerState. Owner writes, release.
         std::atomic<U> ctl{0};

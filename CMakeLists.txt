@@ -190,6 +190,14 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     foreach(s quality drums callbacks limits)
         add_test(NAME engine_conceal_${s} COMMAND conceal_test ${s})
     endforeach()
+    # BL-017: two engines that know each other by address (docs/PAIR_TEST_GUIDE_KO.md).
+    add_executable(remote_test tests/engine/remote_test.cpp)
+    target_link_libraries(remote_test PRIVATE jae_engine)
+    target_compile_options(remote_test PRIVATE ${jae_warnings})
+    foreach(s late restart strangers ports clock messages)
+        add_test(NAME engine_remote_${s} COMMAND remote_test ${s})
+        set_tests_properties(engine_remote_${s} PROPERTIES TIMEOUT 900 LABELS engine)
+    endforeach()
     # Stage 4.5.5e: per-participant faults, resync and concealment (docs/RECOVERY_455E.md).
     foreach(s gap1 gap2 gap5 gap10 gap50ms gap100ms gap500ms gap3s conceal1 conceal10 conceal500ms conceal-shape loss5
               conceal-loss-256 conceal-loss-256-slow conceal-loss-256-fast conceal-loss-128 conceal-loss-128-slow conceal-loss-128-fast  # BL-014
@@ -261,6 +269,19 @@ if(JAE_BUILD_TOOLS)
     target_compile_options(p2dev PRIVATE ${jae_warnings})
     if(WIN32)
         target_link_libraries(p2dev PRIVATE winmm)  # timeBeginPeriod (tools/WinTimer.hpp)
+    endif()
+    # BL-017: one side of a session between two processes or computers.
+    add_executable(p2pair tools/p2pair.cpp)
+    target_link_libraries(p2pair PRIVATE jae_engine)
+    target_compile_options(p2pair PRIVATE ${jae_warnings})
+    if(WIN32)
+        target_link_libraries(p2pair PRIVATE ws2_32 winmm)
+    endif()
+    if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
+        # Two processes on this computer; the second starts 3 s after the first.
+        add_test(NAME engine_pair_realtime COMMAND ${CMAKE_COMMAND} -DP2PAIR=$<TARGET_FILE:p2pair> -DDIR=${CMAKE_CURRENT_BINARY_DIR}
+            -P ${PROJECT_SOURCE_DIR}/tests/engine/pair_test.cmake)
+        set_tests_properties(engine_pair_realtime PROPERTIES TIMEOUT 120 LABELS realtime)
     endif()
     # Stage 4.5.5d: N participants in a full mesh, same fixture and criteria.
     add_executable(p2lat tools/p2lat.cpp)  # 4.5.5i: latency decomposition, virtual time

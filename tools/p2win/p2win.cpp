@@ -13,13 +13,19 @@
 //     (console only), then closes it.
 //   p2win run --allow-loopback-and-recover type=wasapi-shared device="<exact output name>" [key=value ...]
 //
-// One process, two P2 engines over loopback UDP (127.0.0.1) only:
+//   p2win pair --allow-network-and-recover peer=<IPv4 address> type=... device="<exact output name>" [key=value ...]
+//     (BL-017) one side of a session between two computers, on the real
+//     device: docs/PAIR_TEST_GUIDE_KO.md, keys in tools/PairSession.hpp. The
+//     only mode that sends anything to another computer: to the one address
+//     given, unencrypted.
+//
+// run: one process, two P2 engines over loopback UDP (127.0.0.1) only:
 //   A: the selected real device. Its input is synthetic by default
 //      (input=ident|tone|silence, generated on the device thread at the
 //      device's pace) or, only with input=device inputs=1, the device input.
 //   B: an in-process virtual device (no sound) whose identification signal
 //      is A's received stream: A's real output plays B's signal at level_db.
-// Nothing leaves the machine. A's output starts locked; it opens only when
+// Nothing leaves the machine (run). A's output starts locked; it opens only when
 // the operator types `r` (explicit Recover). Faults and `s` (emergency Stop)
 // never reopen by themselves; `t` restarts the device (new generation,
 // locked again). Logs carry no device names, user names or paths.
@@ -49,6 +55,7 @@
 #include "device/JuceWasapi.hpp"
 #include "WinTimer.hpp"
 #include "bridge/PcmBridge.hpp"
+#include "PairSession.hpp"
 
 #include <timeapi.h>
 #include <avrt.h>
@@ -164,6 +171,52 @@ int probe(int argc, char** argv) {
     return 0;
 }
 
+// BL-017: one side of a session between two computers.
+int runPair(int argc, char** argv) {
+    pair::Options::Map kv{{"type", ""}, {"device", ""}, {"input_device", ""}, {"rate", "48000"}, {"buffer", ""},
+                          {"inputs", "0"}, {"first_out", "0"}, {"first_in", "0"}};
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        const auto eq = a.find('=');
+        const auto k = a.substr(0, eq);
+        if (eq == std::string::npos || (!kv.count(k) && !pair::Options::keys().count(k))) { std::fprintf(stderr, "unknown argument %s\n", argv[i]); return 1; }
+        kv[k] = a.substr(eq + 1);
+    }
+    pair::Options o;
+    if (!o.parse(kv)) { std::fprintf(stderr, "bad argument: %s\n", o.error.c_str()); return 1; }
+    const int inputs = std::atoi(kv["inputs"].c_str());
+    if (o.cfg.input == InputSource::device && inputs != 1) { std::fprintf(stderr, "input=device needs inputs=1\n"); return 1; }
+    if (kv["rate"] != "48000") { std::fprintf(stderr, "pair runs at rate=48000 only\n"); return 1; }
+    const int buffer = kv["buffer"].empty() ? int(o.cfg.block) : std::atoi(kv["buffer"].c_str());
+    pair::Log log;
+    if (!log.open(o.log)) { std::fprintf(stderr, "log file cannot be written\n"); return 1; }
+    auto type = makeType(kv["type"]);
+    if (!type) { log.line("PAIR error=type %s not available in this build\n", kv["type"].c_str()); return 1; }
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { std::fprintf(stderr, "winsock\n"); return 1; }
+    const wintimer::TimerResolution timerResolution;
+    aoo_initialize();
+    wl::JuceBackend dev(std::move(type));
+    static std::atomic<char> key{0};
+    std::thread([] {
+        std::string s;
+        while (std::getline(std::cin, s)) if (!s.empty()) key = s[0];
+    }).detach();
+    pair::Host host;
+    host.sleeper = {nullptr, winSleep};
+    host.threadInit = joinMmcss;
+    host.command = [] { return key.exchange(0); };
+    host.deviceIsFree = [] { return !jamroom::bridge::bridgePluginActive(); };
+    host.opened = [&](pair::Log& l) {
+        const int il = dev.inputLatency(), ol = dev.outputLatency();
+        l.line("PAIR driver type=%s input_latency_frames=%d (%.2f ms) output_latency_frames=%d (%.2f ms) bit_depth=%d\n", kv["type"].c_str(), il, il / 48.0, ol, ol / 48.0, dev.bitDepth());
+    };
+    const wl::DeviceRequest req{kv["device"], 48000, buffer, std::atoi(kv["first_out"].c_str()), inputs, std::atoi(kv["first_in"].c_str()), kv["input_device"]};
+    const auto v = pair::run(dev, req, o, host, log);
+    WSACleanup();
+    return v.ran ? 0 : 1;
+}
+
 const char* stateName(wl::DeviceState s) {
     switch (s) {
     case wl::DeviceState::closed: return "closed";
@@ -179,8 +232,10 @@ int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI juceInit;
     if (argc >= 2 && std::string(argv[1]) == "list") return list();
     if (argc >= 2 && std::string(argv[1]) == "probe") return probe(argc, argv);
+    if (argc >= 3 && std::string(argv[1]) == "pair" && std::string(argv[2]) == "--allow-network-and-recover") return runPair(argc, argv);
     if (argc < 3 || std::string(argv[1]) != "run" || std::string(argv[2]) != "--allow-loopback-and-recover") {
-        std::fprintf(stderr, "usage: p2win list | p2win run --allow-loopback-and-recover type=... device=... [key=value ...]\n");
+        std::fprintf(stderr, "usage: p2win list | p2win probe ... | p2win run --allow-loopback-and-recover type=... device=... [key=value ...]\n"
+                             "       p2win pair --allow-network-and-recover peer=<IPv4 address> type=... device=... [key=value ...]\n");
         return 1;
     }
     std::map<std::string, std::string> kv{{"type", ""}, {"device", ""}, {"input_device", ""}, {"rate", "48000"},
