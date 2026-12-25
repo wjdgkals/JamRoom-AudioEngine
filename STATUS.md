@@ -24,14 +24,12 @@
 ## 현재 작업
 
 ```
-id: BL-004 모드 5(Level 3), 후보 1ff4094(기본 꺼짐)의 CI
-done: 재현, 구현, 독립 리뷰 1명의 결함 2건 재현 뒤 수정, 문서(HEADROOM_BL004.md)
-checkpoint: 로컬 결정적 378/378, 실시간 7/7, 새니타이저 보고 0, 꺼진 경로 출력 동일. Windows CI의 msvc·bridge와 Linux의 build-test·bridge 성공, Linux 새니타이저 진행 중
-baseline: 승격 보류(새니타이저 진행 중. multi는 돌리지 않음, 기본 경로 출력은 1b20a70과 같음)
-next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51848063191/jobs
-open: 리뷰 뒤 수정분은 다시 독립 리뷰하지 않았다. APR-007·APR-008 승인 대기
-next_task: BL-024 또는 BL-017(실제 두 컴퓨터 시험 준비. BL-004의 확인에 필요)
-candidate_commit: 1ff4094
+id: BL-017(Level 3): 실제 두 컴퓨터 시험 도구
+goal: 서로 다른 두 컴퓨터의 엔진이 UDP로 합주하고, 각자 로그 한 파일에 시계 차이·왕복·손실·끊김·지연 변화를 남기는 도구와 안내
+why: BL-004·BL-013·BL-029의 확인과 APR-007·008의 판단에 실제 두 컴퓨터의 근거가 필요한데, 지금 도구는 한 컴퓨터의 루프백만 된다
+done_when: 두 프로세스 시험(다른 시각에 시작, 한쪽 재시작) 통과, 기본 루프백 경로 불변, 독립 리뷰 1명, 양 OS CI, 안내 문서. 실제 두 컴퓨터 시험은 하지 않는다(BL-203)
+plan: 엔진의 원격 주소 연결 → 시계·왕복 측정 → 도구 → 시험 → 리뷰 → CI
+earlier: BL-004 모드 5(1ff4094)는 Linux 새니타이저 결과만 남음(51848063191)
 ```
 
 ## 진행 중 CI
