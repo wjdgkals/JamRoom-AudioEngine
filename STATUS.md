@@ -11,43 +11,43 @@
 |---|---|
 | 활성 브랜치 | `research/autonomous-audio` |
 | 출발 커밋 | `76248c2`(`research/stage455j1-bridge`, 4.5.5j.1 승인) |
-| 검증된 기준선 | `4cb0ec4`(run-20261225-0357에서 승격, BL-028 분류 뒤): Linux 51702313367·Windows 51702315851에서 결정적 200(Windows 199)·실시간 7, 새니타이저 2종, pluginval, 2~4명과 4명 600 s, 120 s 256 direct·bridge 통과. 128 120 s는 Windows direct·bridge와 Linux direct 통과, **Linux 128 브릿지는 불합격(언더런 1, BL-002 미해결)**. 개발 기준선이며 최종 제품 설정도, 128·64 장시간 안정 기준선도 아니다. 이전: `71552d0`, `80d471f` |
-| 후보 커밋 | ① `8bc3099`(APR-005): Windows 51732373299 전부 성공, Linux 51732443939은 128 브릿지만 F(언더런 1, BL-002), build-test·multi 성공, **새니타이저 2종 진행 중**. 둘 다 성공하면 기준선 승격을 판단한다. ② `ae79009`(BL-014 첫 단계, 옵션 기본 꺼짐): Windows 51738274763 진행 중, Linux는 아직 시작하지 않음 |
+| 검증된 기준선 | `8bc3099`(APR-005, run-20261225-0627에서 승격): Linux 51732443939·Windows 51732373299에서 결정적·실시간, 새니타이저 2종, pluginval, 2~4명과 4명 600 s, 120 s 256 direct·bridge 통과. 128 120 s는 Windows direct·bridge와 Linux direct 통과, **Linux 128 브릿지는 불합격(언더런 1, BL-002 미해결)**. 개발 기준선이며 최종 제품 설정도, 128·64 장시간 안정 기준선도 아니다. 이전: `4cb0ec4`, `71552d0`, `80d471f` |
+| 후보 커밋 | `6e31c9c`(BL-014 첫 단계 + APR-006, 옵션 기본 꺼짐): Linux 51754029024, Windows 51754031492 진행 중. 그 앞의 `ae79009`는 Windows 51738274763 전체 성공 |
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | Development Strategy V3(D-029) + **2026-12-25 우선순위 조정(D-040, D-041)**: Phase C·D 연계, 예방과 복구의 분리, BL-010 앞당김. 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md` 3.2–3.3절, 순서 `ROADMAP.md` 3절 |
 | 진행 단계 | **Phase C·D 연계 개발 중.** Phase A의 BL-028은 분류 완료. Phase B 구현 완료. 완료: BL-010 R1, BL-013 C1, BL-029(APR-005로 기본 적용). 128·64 브릿지 언더런은 미해결이고 최적화는 실제 장치 측정 뒤로 보류(BL-002) |
-| 현재 작업 | **APR-006**(2인 끊김의 시작을 최대 10 ms 감쇠하는 보완 소리로). 이어서 BL-013 C2, BL-010 R2 |
-| 다음 작업 | **BL-013 C2**(적응형 버퍼, `docs/ADAPTIVE_BL013.md` 5절) → BL-010 R2 → BL-014 다음 단계(타악기, 긴 손실) |
+| 현재 작업 | **BL-013 C2**(적응형 버퍼). APR-006은 구현 완료, CI 확인 중 |
+| 다음 작업 | BL-010 R2(통합 복구, BL-030 포함) → BL-014 다음 단계(타악기, 긴 손실) |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032·D-037·D-046, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 모드 3, `txLateBlocks`=리드, `steadyRefill` 켬, `aooResendLimit=-2`. `supplyHoldMs` 0, `trimStart`·`slackPerPeer` 꺼짐 |
 | 미해결 문제 | **실제 데이터 부족 한 번이 Recover까지의 무음이 되는 문제**(2명 128에서 불규칙 지각 최대 16 ms면 8/8 잠김. BL-013, BL-010), 공유 실행기에서 콜백이 마감을 넘기면 잠김(BL-028, 분류 완료·회귀 근거 없음, 선점 원인은 실제 장치에서 확인), 128·64 브릿지 언더런(BL-002, 보류·미해결), 반복 장치 정지 뒤 모드 3의 느린 지연 회복(BL-011), 128 장시간 지연 변화(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
 
 ## 현재 작업
 
 ```
-id: BL-014 첫 단계 (잃은 블록과 끊김을 메우는 보완 단계 하나, `conceal`, 기본 꺼짐)
-level: 3 (구현 뒤 독립 리뷰 1명)
-goal: 원본이 없는 구간의 양 끝 단차를 없애고 10 ms까지 앞 소리로 메운다. 통계·지연·출력 잠금은 그대로 둔다
+id: BL-013 C2 (적응형 버퍼: 늦으면 기다리고 그만큼만 여유를 늘린다, 기본 꺼짐)
+level: 3 (구현 뒤 독립 리뷰, 서브에이전트 3명 이하)
+goal: 재생 중 늦은 도착에서 끊김을 줄인다. 켜지 않으면 표본 단위로 같다. 스트림 재시작·쓸 수 있는 PCM 폐기 없음
 done_when: 결정적 시험, 끈 경로 동일, 새니타이저, 실시간, 독립 리뷰, 양 OS CI
-done: Concealer, AOO 빈 구간 위치·길이 보고, 시험 26개 추가, 리뷰 결함 4건 재현 뒤 수정, 0 채움 계측 누락 수정, docs/CONCEAL_BL014.md
-checkpoint: 로컬 결정적 264/264, 실시간 7/7, 새니타이저 고른 시나리오 보고 0, 끈 경로는 이전 빌드와 73회 실행 출력 동일
-next_command: ① gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51732443939/jobs (새니타이저 확인 → 8bc3099 승격 판단) ② 그 실행이 끝난 뒤에만 Linux를 시작한다: linux.yml, inputs sanitizers=true bridge=true multi=true bridge_bench='30|256 128|direct bridge direct:conceal=1 bridge:conceal=1' ③ 51738274763/jobs
-next_task: BL-013 C2
-candidate_commit: ae79009
+done(앞 작업 APR-006): 구현·리뷰 수정·문서. 결정적 287/287, 실시간 7/7, 새니타이저 보고 0. CI 진행 중
+next_command: ① gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51754029024/jobs ② 같은 방법으로 51754031492
+next_task: BL-010 R2 (BL-030 포함)
+candidate_commit: 6e31c9c
 ```
 
 ## 진행 중 CI
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 51732443939 | `77c9262`(`8bc3099`) | bridge, multi, sanitizers, bench `120\|256 128\|direct bridge` | APR-005 회귀. 남은 작업은 새니타이저 2종 | 2026-12-25 05:31 |
-| Windows | 51738274763 | `59ad7c2`(`ae79009`) | bridge, bench `30\|256 128\|direct bridge direct:conceal=1 bridge:conceal=1` | BL-014 첫 단계 | 2026-12-25 06:17 |
+| Linux | 51754029024 | `6e31c9c` | sanitizers, bridge, multi, bench `30\|256 128\|direct bridge direct:conceal=1,hold_ms=500 bridge:conceal=1,hold_ms=500` | BL-014 첫 단계 + APR-006 | 2026-12-25 08:18 |
+| Windows | 51754031492 | `6e31c9c` | bridge, 같은 bench | 같음 | 2026-12-25 08:18 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-25 | Windows | 51738274763 | `59ad7c2`(엔진 `ae79009`) | bridge, bench 30 s 256·128 direct·bridge, `conceal` 끔·켬 | **전체 성공**(msvc, bridge). 벤치 8개 P. BL-014 첫 단계 |
 | 2026-12-25 | Windows | 51732373299 | `77c9262`(엔진 `8bc3099`) | bridge, multi, bench 120 s 256·128 direct·bridge | **전체 성공**(msvc, bridge, multi). 벤치 4개 모두 P(언더런 0, 0으로 채운 블록 0). 4명 600 s P(전달 100 %, 성장 0.80 ms). APR-005 |
-| 2026-12-25 | Linux | 51732443939 | 같음 | 같음 + sanitizers | build-test, multi 성공(4명 600 s P, 성장 0.79 ms). 벤치 256 P/P, 128 direct P, 128 bridge **F**(언더런 1, 본체 기상 2.72 ms, 2.7 ms 무음 1개, 출력 유지. BL-002). 새니타이저 진행 중 |
+| 2026-12-25 | Linux | 51732443939 | 같음 | 같음 + sanitizers | build-test, multi 성공(4명 600 s P, 성장 0.79 ms). 벤치 256 P/P, 128 direct P, 128 bridge **F**(언더런 1, 본체 기상 2.72 ms, 2.7 ms 무음 1개, 출력 유지. BL-002). 새니타이저 2종 성공 |
 | 2026-12-25 | Linux | 51725406067 | `4fdf0e4`(엔진 `aac5cb0`) | sanitizers, bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(build-test, bridge, ASan/UBSan, TSan). BL-013 C1 |
 | 2026-12-25 | Windows | 51724022175 | `1dfde4c`(엔진 `4a8f908`) | bridge, 같은 bench | **전체 성공**(msvc, bridge). BL-013 C1(오버플로 수정 직전 커밋) |
 | 2026-12-25 | Linux | 51714307096 | `973cdb0`(엔진 `35f7563`) | sanitizers, bridge, bench 30 s 256·128 direct·bridge·`resend=-2` | **전체 성공**(build-test, bridge, ASan/UBSan, TSan). BL-029 완료 |
