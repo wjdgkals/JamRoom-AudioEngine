@@ -36,13 +36,14 @@ earlier: BL-004 모드 5(1ff4094)는 Linux 새니타이저 결과만 남음(5184
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Windows | 51848060948 | `1ff4094`(엔진 BL-004) | bridge, bench `30\|256 128\|direct bridge direct:occ=5 bridge:occ=5` | BL-004 모드 5 | 2026-12-25 |
+| Windows | 51856754570 | `680d73a`(코드 `433d291`, BL-017) | bridge, asio, bench `30\|256 128\|direct bridge` | `p2win pair` 컴파일(ASIO 포함)과 시험 | 2026-12-25 |
 | Linux | 51848063191 | 같음 | sanitizers, bridge, 같은 bench | BL-004 모드 5 | 2026-12-25 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-25 | Windows | 51848060948 | `1ff4094` | bridge, bench 30 s 256·128 direct·bridge, `occ=5` 끔·켬 | **전체 성공**(msvc, bridge. 벤치 8/8 P, 언더런 0). BL-004 |
 | 2026-12-25 | Linux | 51836039787 | `230f313`(엔진 `456e2ab`) | sanitizers, bridge, bench 30 s 256·128 direct·bridge, `adapt=stability` 끔·켬 | **전체 성공**(build-test, 벤치 8/8 P, 언더런 0, ASan/UBSan, TSan) |
 | 2026-12-25 | Windows | 51832211877 | `fa05def`(엔진 `456e2ab`) | bridge, bench 30 s 256·128 direct·bridge, `adapt=stability` 끔·켬 | **전체 성공**(msvc, bridge. 벤치 8/8 P, 언더런 0). multi는 돌리지 않음(기본 경로 출력이 같음) |
 | 2026-12-25 | Linux | 51823160064 | `2bfb6b0`(엔진 `ba0c978`) | sanitizers, bridge, multi, bench 30 s | **전체 성공**(build-test, ASan/UBSan, TSan, multi 6명 포함, 벤치 8/8 P) |

@@ -88,22 +88,28 @@ p2pair --allow-network-and-recover peer=127.0.0.1 port=47810 peer_port=47800 blo
 | `hint no answer from the peer` | 상대가 실행 중인지, 주소가 맞는지, **상대 컴퓨터의** 방화벽이 UDP를 허용하는지 확인한다 |
 | `hint packets come from another address or port` | 중간의 공유기가 주소나 포트를 바꾼다. VPN을 쓴다 |
 | `error=port in use` | 이미 실행 중인 프로그램이 있다. 닫거나 양쪽에서 `port=`를 바꾼다 |
+| `error=peer= is this computer's own address` | 자기 주소를 적었다. 상대의 주소로 바꾼다 |
+| `recover refused: the peer has not answered yet` | 상대가 답하기 전에는 `r`이 듣지 않는다(자기 소리가 되돌아오는 것을 막기 위해서). 세 포트가 모두 열려 있어야 한다 |
 | `error=daw_bridge_active` | DAW에서 JamRoom Bridge를 끈다 |
 
 ## 7. 로그 읽기
 
-`PAIR summary` 줄부터 본다.
+`PAIR summary` 줄부터 본다. 기간 표시가 `counted_s`인 값은 **출력이 열려 있고 상대가 끝내지 않은 동안**만 센 것이다.
 
 | 줄 | 값 | 뜻 |
 |---|---|---|
-| `network` | `rtt_ms` | 왕복 시간. **절반이 한쪽 지연이라고 볼 수 없다** |
-| | `p99`와 `p50`의 차이 | 회선의 흔들림 |
-| `clock` | `peer_clock_ppm` | 상대 컴퓨터의 시계가 내 것보다 빠른 정도(100만분율). 양쪽 로그의 부호는 반대여야 한다. `over_s`가 300초 이상일 때 믿을 만하다 |
-| | `device_ppm` | 오디오 장치가 그 컴퓨터의 시계보다 빠른 정도 |
-| `queue` | `trend_ms_per_min` | 쌓여 있는 소리가 분당 늘거나 주는 양. **한쪽이 계속 줄고 다른 쪽이 늘면** BL-004의 문제다 |
+| `locks` | `no_ready_sources`, `deadline`, `fault` | 소리가 끊기고 `r`을 누를 때까지 무음이 된 횟수와 이유(데이터 공백, 콜백 지각, 장치 결함). `on_purpose`는 `s`·`t`나 상대의 종료 때문이며 문제가 아니다 |
+| `sending` | `silent_while_open_s` | 내 출력은 열려 있는데 내 소리는 **0으로 나간** 시간. 0이 아니면 상대가 무음을 들은 것이다. 이 프로그램이 0.25초 넘게 멈추면(`program_held_up`) 안전을 위해 송신이 꺼지고, `r`을 다시 눌러야 켜진다 |
+| `network` | `rtt_ms` | 왕복 시간. **절반이 한쪽 지연이라고 볼 수 없다.** `p99`와 `p50`의 차이가 회선의 흔들림이다 |
+| | `lost`, `peer_away_s` | 답이 없던 질문 수(작은 측정용 패킷이며 소리가 아니다)와, 3초 넘게 아무 답도 없던 시간 |
+| `clock` | `peer_clock_ppm` | 상대 컴퓨터의 시계가 내 것보다 빠른 정도(100만분율). 2분 뒤부터 나온다. 양쪽 로그의 부호는 반대이고 크기는 비슷해야 한다 |
+| `devices` | `device_ppm` | 오디오 장치가 그 컴퓨터의 시계보다 빠른 정도(중앙값) |
+| `queue` | `trend_ms_per_min` | 쌓여 있는 소리가 분당 늘거나 주는 양. 끊기지 않은 가장 긴 구간에서 첫 1분을 뺀 값이다. **한쪽이 계속 줄고 다른 쪽이 늘면** BL-004의 문제다. `mean_correction_ppm`이 0이 아니면 엔진이 일부러 줄이거나 늘린 몫이 섞여 있다 |
 | `sound` | `lost_blocks`, `zeroed_ms` | 잃은 소리. 0으로 채운 시간은 원본 재생이 아니다 |
 | `interruptions` | `resumed`, `locked` | 저절로 돌아온 끊김과, `r`을 누를 때까지 이어진 무음 |
 | `engine` | `advised_buffer_blocks` | 잰 여유로 계산한 권장 버퍼(적용하지 않음) |
+
+`PAIR status` 줄의 `lost`, `late`, `breaks` 등은 그 줄이 맡은 구간(`over_s`)의 값이다. 이름이 `_total`로 끝나는 값만 누적이다. `none`과 `unknown`은 0이 아니라 **재지 못했다**는 뜻이다.
 
 참고: 시계가 60 ppm 다르면 1분에 약 3.6 ms가 어긋난다. 가상 시험에서 128은 이 조건에서 약 4분 만에 끊겼다(`docs/HEADROOM_BL004.md`).
 
@@ -115,4 +121,5 @@ p2pair --allow-network-and-recover peer=127.0.0.1 port=47810 peer_port=47800 blo
 
 - 소리의 전체 지연(입력 단자에서 상대의 출력까지)은 재지 않는다. 버퍼와 왕복 시간만 따로 나온다.
 - 두 명만 된다. 48 kHz만 된다.
+- 같은 이름의 로그가 이미 있으면 시작하지 않는다(앞 결과를 지우지 않기 위해서). 이름을 바꾼다.
 - 시계 차이는 양쪽 길의 지연 차이가 시험 도중 천천히 변하면 그만큼 틀린다. `residual_us`가 크면 값을 믿지 않는다.
