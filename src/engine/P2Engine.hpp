@@ -749,7 +749,7 @@ struct P2Config {
         // the correction, so mode 3 applies the excess found when it starts,
         // slewing back included, and then waits `doseWaitSec`; excess that
         // comes later is left to the next dose.
-        // 4 (BL-011, off by default; docs/CLOCK_455F.md 9): guard with a goal.
+        // 4 (BL-011, off by default; docs/OCCUPANCY_BL011.md): guard with a goal.
         // The tags carry the correction pre-emphasized by the inverse of AOO's
         // time filter (TagShaper), so the resampler follows it at once: what
         // is queued shows at every tick what is left to drain, whenever it
@@ -2128,6 +2128,7 @@ private:
             sl.occN = 0;
             sl.occDir = 0;
             sl.occWait = 0;
+            sl.shaper = TagShaper{};  // a new sink: its filter starts anew
             sl.trimN = sl.trimSeen = 0;
             sl.trimDue = false;
             sl.keepSurplus = false;
@@ -2567,6 +2568,8 @@ private:
         }
     }
     bool rhythmic(const Slot& sl, U arrived) const noexcept { return sl.bursts >= 3 && arrived <= sl.burstSize + 1; }
+    // Half of what always comes at once (frames): the mean queue has that much on top.
+    double halfBurst(const Slot& sl) const noexcept { return rhythmic(sl, 0) ? double((sl.burstSize - 1) * cfg_.block) / 2 : 0; }
     bool excessAfterBurst(const Slot& sl, float fill) const noexcept {
         const auto& O = cfg_.occupancy;
         return !adaptive_ && O.mode && O.dropExcess && sl.down && sl.settledBefore && sl.burst >= 3 && !rhythmic(sl, sl.burst) && fill >= 0.f &&
@@ -2591,6 +2594,13 @@ private:
             return;
         }
         const double tps = (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
+        // Mode 4: another stream of the sender, taken over without an
+        // interruption: how much it needs is not known yet.
+        if (O.mode == 4 && sl.occGoal >= 0 && sl.occStreams != sl.streams) {
+            sl.occN = 0;
+            sl.occRef = sl.occGoal = -1;
+            sl.occDir = 0;
+        }
         // BL-013 C2: after a wait several ticks run at once; what they will
         // take is no excess.
         const double occ = double(fill) * double(aooCapacity_) - (adaptive_ && rxK_ > sl.k + 1 ? double((rxK_ - sl.k - 1) * cfg_.block) : 0.0);
@@ -2598,7 +2608,7 @@ private:
         if (sl.occRef < 0) {
             if (double(sl.occN) < O.settleSec * tps) return;
             // Never hold a backlog. BL-030: half of what always comes at once is none.
-            const double atOnce = rhythmic(sl, 0) ? double((sl.burstSize - 1) * cfg_.block) / 2 : 0;
+            const double atOnce = halfBurst(sl);
             sl.occRef = std::max(0.0, std::min(sl.occF, double(aooCapacity_) + atOnce));
             sl.stats.occRef.store(U(std::lround(sl.occRef)), std::memory_order_relaxed);
             // Mode 4: the first mean within the band is the goal, else (it
@@ -2643,6 +2653,18 @@ private:
             want = sl.occDir * O.maxPpm;
         } else if (O.mode == 4) {
             if (sl.occMeasure) --sl.occMeasure;
+            // The sender's callbacks may have grown since the goal was taken:
+            // what always comes at once is needed on top of the buffer.
+            if (const double burst = halfBurst(sl); burst > 0) {
+                sl.occGoal = std::max(sl.occGoal, double(aooCapacity_) + burst);
+                sl.occStop = std::max(sl.occStop, double(aooCapacity_) + burst);
+            }
+            // Whatever the reason, less than half a block left after a tick is
+            // the end of the drain, and the goal was too low.
+            if (sl.occDir && occ < B / 2) {
+                sl.occDir = 0;
+                sl.occGoal = std::max(sl.occGoal, sl.occF);
+            }
             // The correction, slewing back from here, still drains u^2 / (2 slew).
             const double queued = sl.occF - sl.u * sl.u / (2 * O.slewPpmPerSec) * (rate_ > 0 ? rate_ : 48000.0) * 1e-6;
             // Half a block at least beyond the goal: not on and off at it.

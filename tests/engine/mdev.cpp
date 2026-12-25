@@ -5753,7 +5753,7 @@ int main(int argc, char** argv) {
         expect(!d.adaptive.on && !d.slackPerPeer, "adapt-hold-off: off by default");
     };
 
-    // BL-011 (docs/CLOCK_455F.md 9): the delay goes back to the one before, no
+    // BL-011 (docs/OCCUPANCY_BL011.md): the delay goes back to the one before, no
     // further, and what comes while it does is not left for minutes. Listener
     // 0's device stands still for 35 ms (hardware clock) at `at`; both modes.
     struct GoalRun { std::vector<std::pair<double, long>> lag; long before{}, top{}, least{}, end{}; double backAt{-1}; U acts{}, gaps{}, bad{}, ends{}, dry{}; };
@@ -5879,6 +5879,62 @@ int main(int argc, char** argv) {
         const auto b = lateRun(c, false);
         lateLine("goal-bursts: ", b);
         expect(b.gaps == 0 && b.outages.empty() && b.ends == 0 && b.played > sec(189), "goal-bursts: heard all the time");
+    };
+    // The sender's callbacks grow to many blocks while it plays (found by
+    // review): the goal from before cannot be reached any more, and draining
+    // for it took the lead until the stream broke.
+    tests["goal-rhythm"] = [] {
+        for (const auto& [lead, size, restart, stall] : {std::tuple<unsigned, unsigned, bool, double>{10, 1024, true, 0}, {10, 1024, false, 0}, {8, 768, true, 0}, {12, 1024, true, 60}}) {
+            auto s = build(2);
+            s->block = 128; s->lead = lead; s->aooMs = 5; s->noRef = true; s->seconds = 200; s->occ = 4;
+            s->sizes = {{128}, {128}};
+            s->p[0].rec.supplyHoldMs = 500;
+            make(*s, 1);
+            s->p[0].dev->stallMode = 2;
+            if (stall > 0) s->p[0].dev->stalls.push_back({stall, 35});
+            mesh(*s, 2);
+            bool changed = false, again = false;
+            U gaps = 0;
+            s->event = [&, size = size, restart = restart, after = stall > 0 ? stall + 1 : 22.0](double t, Sim& m) {
+                if (!changed && t >= 20) { changed = true; m.p[1].dev->sizes = {size}; if (restart) (void)m.p[1].eng->restart(); }
+                if (!again && t >= 21) { again = true; m.p[1].own.recover(); }
+                if (t < after) gaps = m.p[0].eng->peerStats(0).gaps;
+            };
+            run(*s, {0, 1});
+            const auto& p = s->p[0].eng->peerStats(0);
+            const std::string n = "goal-rhythm, lead " + std::to_string(lead) + ", callbacks of " + std::to_string(size) + (restart ? ", new stream: " : ": ");
+            std::printf("INFO %sgaps %llu, doses %llu, correction at the end %.1f ppm\n", n.c_str(), (unsigned long long)(p.gaps - gaps), (unsigned long long)p.guardActs, double(p.corrMilliPpm) / 1000);
+            expect(changed && p.gaps == gaps && p.corrMilliPpm == 0 && p.guardActs <= 4 && s->p[0].eng->session().outputEndCount(OutputEnd::noReadySources) == 0, n + "heard all the time, the drain ends");
+        }
+    };
+    // The next participant in the slot does not get the last one's correction
+    // (found by review: its new sink knows nothing of the shaped tags).
+    tests["goal-reuse"] = [] {
+        auto s = build(3);
+        s->block = 64; s->lead = 4; s->aooMs = 5; s->noRef = true; s->seconds = 170; s->occ = 4;
+        s->sizes = {{64}, {64}, {64}};
+        s->p[0].rec.supplyHoldMs = 500;
+        make(*s, 2);
+        s->p[0].dev->stallMode = 2;
+        for (double t = 15; t < 110; t += 10) s->p[0].dev->stalls.push_back({t, 60});
+        mesh(*s, 3);
+        bool gone = false, back = false;
+        double ppm = 0, mean[2]{};
+        U sum = 0, n = 0;
+        int window = 0;
+        s->event = [&](double t, Sim& m) {
+            auto& e = *m.p[0].eng;
+            const auto& p = e.peerStats(1);
+            if (!gone && t >= 110) { gone = true; ppm = double(p.corrMilliPpm) / 1000; e.removePeer(1); }
+            if (gone && !back && e.peerState(1) == PeerState::vacant) back = e.addPeer(*m.p[2].eng, 3) == 1;
+            for (const auto& [from, i] : {std::pair<double, int>{113, 0}, {160, 1}}) {
+                if (window == 2 * i && t >= from) { ++window; sum = p.fillSum; n = p.fillN; }
+                if (window == 2 * i + 1 && t >= from + 5) { ++window; mean[i] = double(p.fillSum - sum) / double(p.fillN - n) / 1000 * 256; }
+            }
+        };
+        run(*s, {0, 1, 2});
+        std::printf("INFO goal-reuse: %.0f ppm when it left; queue of the next one %.0f frames, %.0f after 47 s\n", ppm, mean[0], mean[1]);
+        expect(back && window == 4 && ppm > 100 && std::fabs(mean[0] - mean[1]) <= 16, "goal-reuse: the next participant's queue stays as it is");
     };
     // Research, not in CTest: mode MDEV_OCC over start phases, stalls and their distance.
     tests["goal-sweep"] = [goalRun, goalLine] {
