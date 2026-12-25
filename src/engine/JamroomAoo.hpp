@@ -16,3 +16,6 @@ void jamroom_aoo_resend(const JamroomResend* hooks) noexcept;
 // Blocks played as zeros because they never came, among those the last
 // aoo_sink_process() calls on this thread took; since the last call of this.
 int jamroom_aoo_zeroed() noexcept;
+// BL-014: where those blocks begin, in samples from the start of that
+// process() output, oldest first; returns how many since the last call of this.
+int jamroom_aoo_holes(std::int32_t (&at)[4]) noexcept;

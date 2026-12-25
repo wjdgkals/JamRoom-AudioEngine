@@ -30,6 +30,7 @@
 
 #include <aoo/aoo.h>
 #include <aoo/aoo_pcm.h>
+#include "Concealer.hpp"
 #include "JamroomAoo.hpp"
 #include "device/DeviceSession.hpp"
 #include "device/InputPath.hpp"
@@ -184,6 +185,12 @@ inline const char* shortageName(Shortage s) noexcept {
     return s == Shortage::data ? "data_short" : s == Shortage::falseUnderrun ? "false_underrun" : s == Shortage::missingBlock ? "missing_block" : "not_written";
 }
 
+// BL-014: the frames of a block that belong to lost blocks, [0, to) and
+// [from, block). A lost block seldom starts at a block boundary of the output.
+struct Hole {
+    unsigned to{0}, from{~0u};
+};
+
 // ------------------------------------------------------------ frame queue
 
 // RX -> device PCM, addressed by output frame position instead of by
@@ -206,8 +213,9 @@ public:
         std::size_t present{}, missing{};
         bool ready{};  // some present frame came from a playing AOO sink
         // Stage 4.5.5e: present = played (stream PCM) + held (written, not
-        // playable: resync or AOO not playing). concealed: gap frames that
-        // carry the hold-and-fade (not stream PCM). ramps: fade-ins started.
+        // playable: resync or AOO not playing). concealed: frames without an
+        // original (of a gap or a lost block) that were filled (BL-014, not
+        // stream PCM). ramps: fade-ins started.
         std::size_t played{}, held{}, concealed{}, ramps{};
         std::size_t zeroed{};  // APR-005: of `played`, frames of lost blocks: zeros, not the sender's sound
         // BL-010 (report only, with a tail): where a stream that has played
@@ -220,15 +228,17 @@ public:
     // callbacks (device thread only, pre-allocated in the slot).
     struct Shape {
         unsigned ramp{};     // fade-in frames when PCM plays after any unplayed frame (0: off)
-        unsigned conceal{};  // hold-and-fade frames over a gap (0: off; at most one block)
+        unsigned conceal{};  // BL-014: fill at most this many frames that have no original (0: off)
     };
     struct Tail {
         U epoch{~U(0)};      // participant incarnation the tail belongs to
-        float last{};        // last played sample
-        bool has{};          // `last` is valid
+        bool has{};          // it has played
         bool gap{true};      // the previous frame was not played (stream start counts)
-        unsigned gapPos{};   // frames into the current gap
         unsigned rampLeft{}; // fade-in frames still to apply
+        // BL-014, shape.conceal only: the original is missing (a gap, or a lost
+        // block while the stream goes on), and the sound that takes its place.
+        bool missing{true};
+        Concealer fill{};
     };
 
     // Owner, callbacks and writer quiescent.
@@ -243,7 +253,7 @@ public:
     // Writer: PCM for output frames [b*B, (b+1)*B).
     // `ahead`: frames between the device's read position and this block's
     // start (queue occupancy at write time; 0 if late).
-    Write write(U b, const float* pcm, bool playing, U inc = 0, U* ahead = nullptr, Shortage why = Shortage::data, bool zeroed = false) noexcept {
+    Write write(U b, const float* pcm, bool playing, U inc = 0, U* ahead = nullptr, Shortage why = Shortage::data, bool zeroed = false, Hole hole = Hole{}) noexcept {
         const U pos = b * block_;
         const U consumed = consumed_.load(std::memory_order_acquire);
         if (ahead) *ahead = pos > consumed ? pos - consumed : 0;
@@ -257,15 +267,17 @@ public:
         s.playing = playing;
         s.why = why;
         s.zeroed = zeroed;
+        s.hole = hole;
         s.word.store(word(b, inc, ready), std::memory_order_release);
         return Write::ok;
     }
 
     // Reader (device callback): output frames [pos, pos+n) into out[0..n).
-    // With a tail (4.5.5e), played frames after unplayed ones fade in and,
-    // if concealment is on, a gap starts with the last played sample fading
-    // to zero over at most shape.conceal frames; nothing is repeated or
-    // extrapolated, and the rest of the gap is zero.
+    // With a tail (4.5.5e), played frames after unplayed ones fade in. With
+    // concealment on (BL-014), frames without an original, in a gap or in a
+    // lost block, are filled from what was heard just before (Concealer),
+    // fading to zero over at most shape.conceal frames, and the first
+    // originals after them are cross-faded in.
     Read read(U pos, std::size_t n, float* out, U inc = 0) noexcept { return read(pos, n, out, inc, nullptr, Shape{0, 0}); }
     Read read(U pos, std::size_t n, float* out, U inc, Tail* tail, Shape shape) noexcept {
         Read r{};
@@ -279,9 +291,11 @@ public:
             U w = word(b, inc, ready);
             bool play = false;
             Shortage why = Shortage::notWritten;
+            Hole hole{};
             if (s.word.compare_exchange_strong(w, word(b, inc, reading), std::memory_order_acq_rel)) {
                 play = s.playing;
                 why = s.why;
+                hole = s.hole;
                 r.zeroed += play && s.zeroed ? take : 0;
                 if (play) std::memcpy(out + done, s.pcm.data() + off, take * sizeof(float));
                 else std::fill(out + done, out + done + take, 0.f);
@@ -298,8 +312,18 @@ public:
                     if (play) r.backAt = f;
                     else if (r.gapAt == Read::none) { r.gapAt = f; r.why = why; }
                 }
-                if (play) shapePlayed(*tail, out + done, take, shape, r);
-                else shapeGap(*tail, out + done, take, shape, r);
+                if (shape.conceal) {
+                    tail->gap = !play;
+                    const std::size_t lost = play ? std::clamp<std::size_t>(hole.to, off, off + take) - off : take;
+                    const std::size_t kept = play ? std::max(lost, std::clamp<std::size_t>(hole.from, off, off + take) - off) : take;
+                    fillMissing(*tail, out + done, lost, shape, r);
+                    keepOriginal(*tail, out + done + lost, kept - lost, shape, r);
+                    fillMissing(*tail, out + done + kept, take - kept, shape, r);
+                } else if (play) {
+                    shapePlayed(*tail, out + done, take, shape, r);
+                } else {
+                    tail->gap = true;
+                }
             }
             done += take;
         }
@@ -320,15 +344,32 @@ private:
         }
         for (std::size_t i = 0; i < take && t.rampLeft; ++i, --t.rampLeft)
             x[i] *= float(shape.ramp - t.rampLeft + 1) / float(shape.ramp);
-        t.last = x[take - 1];
         t.has = true;
-        t.gapPos = 0;
     }
-    static void shapeGap(Tail& t, float* x, std::size_t take, Shape shape, Read& r) noexcept {
-        t.gap = true;
-        if (!shape.conceal || !t.has) return;
-        for (std::size_t i = 0; i < take && t.gapPos < shape.conceal; ++i, ++t.gapPos, ++r.concealed)
-            x[i] = t.last * (1.f - float(t.gapPos + 1) / float(shape.conceal));
+    // BL-014, concealment on.
+    static void keepOriginal(Tail& t, float* x, std::size_t n, Shape shape, Read& r) noexcept {
+        if (!n) return;
+        if (t.missing) {
+            t.missing = false;
+            t.rampLeft = shape.ramp;
+            r.ramps += shape.ramp > 0;
+        }
+        for (std::size_t i = 0; i < n && t.rampLeft; ++i, --t.rampLeft) {
+            const float w = float(shape.ramp - t.rampLeft + 1) / float(shape.ramp);
+            x[i] = x[i] * w + t.fill.next() * (1.f - w);
+        }
+        t.has = true;
+        t.fill.heard(x, n);
+    }
+    static void fillMissing(Tail& t, float* x, std::size_t n, Shape shape, Read& r) noexcept {
+        if (!n) return;
+        if (!t.missing && t.has) t.fill.begin(shape.conceal);
+        t.missing = true;
+        for (std::size_t i = 0; i < n; ++i) {
+            r.concealed += t.fill.active();
+            x[i] = t.fill.next();
+        }
+        t.fill.heard(x, n);
     }
     static U word(U b, U inc, U state) noexcept { return ((inc & 0xFFFF) << 48) | ((b & blockMask) << 2) | state; }
     struct Slot {
@@ -337,6 +378,7 @@ private:
         bool playing{};  // written before the release store of `ready`
         Shortage why{};  // !playing: what the stream lacked
         bool zeroed{};   // a lost block
+        Hole hole{};     // BL-014: where the zeros are
     };
     std::array<Slot, slots> slot_{};
     std::size_t block_{256};
@@ -484,8 +526,14 @@ struct P2Config {
         unsigned staleArrivals{6}; // datagrams in one RX tick of a returning stream: a stale backlog
         bool resetOnResume{true};  // reset the participant's AOO source queue when it returns
         unsigned rampFrames{64};   // fade-in when a slot plays after unplayed frames (0: off)
-        bool conceal{false};       // hold-and-fade over a gap (research, default off)
-        unsigned concealFrames{256};  // at most one block
+        // BL-014 (docs/CONCEAL_BL014.md, research, default off): one stage for
+        // every frame without an original, in a gap or in a lost block while the
+        // stream goes on: the last cycle heard goes on, fading out over
+        // concealFrames, and the return is cross-faded over rampFrames. What it
+        // fills stays counted as lost (framesZeroed, gaps). With one sender a
+        // gap is still zeros: nothing here keeps the output open.
+        bool conceal{false};
+        unsigned concealFrames{480};  // 10 ms; at most 1024
         // Stage 4.5.5f fast resync: reset the participant's AOO source when
         // the first data datagram after an outage arrives, before AOO handles
         // it (docs/CLOCK_455F.md). AOO's own underrun recovery pads one block
@@ -741,7 +789,7 @@ struct PeerStats {
     // device thread
     std::atomic<U> callbacks{}, notReady{}, framesPresent{}, framesMissing{};
     // 4.5.5e device thread: present = played + zeroed + held; concealed frames are
-    // gap frames (never counted as played); ramps = fade-ins started
+    // gap frames or (BL-014) zeroed ones that were filled (never counted as played); ramps = fade-ins started
     std::atomic<U> framesPlayed{}, framesHeld{}, framesConcealed{}, ramps{};
     // APR-005: frames of lost blocks, heard as zeros while the stream goes on.
     // No interruption, and not the sender's sound either: not in framesPlayed.
@@ -933,7 +981,7 @@ public:
         cfg_.lead = std::max(1u, cfg_.lead);
         cfg_.peers = std::clamp<unsigned>(cfg_.peers, 1, unsigned(maxPeers));
         cfg_.recovery.rampFrames = std::min(cfg_.recovery.rampFrames, cfg_.block);
-        cfg_.recovery.concealFrames = std::clamp(cfg_.recovery.concealFrames, 1u, cfg_.block);  // at most one block
+        cfg_.recovery.concealFrames = std::clamp(cfg_.recovery.concealFrames, 1u, 1024u);
         shape_ = {cfg_.recovery.rampFrames, cfg_.recovery.conceal ? cfg_.recovery.concealFrames : 0u};
         resendLimit_ = cfg_.aooResendLimit;
         toDeadline_ = resendLimit_ == -2;
@@ -1403,6 +1451,7 @@ private:
         double askNeed{-1e9}, askCredit{askBurst}, probeAt{};
         bool askNow{};  // a request waits to be sent
         U zeros{};      // lost blocks taken from AOO, not yet handed on
+        std::array<std::pair<int, int>, 2> holes{};  // BL-014: where they are, in frames from the next block's start
         int32_t needSeq{};
         double needUs{}, marginMin{};
         U needSteps{}, marginTicks{};
@@ -1532,8 +1581,11 @@ private:
         if (trim) jamroom_aoo_discard(true);
         if (toDeadline_) jamroom_aoo_deadline(true);
         (void)jamroom_aoo_zeroed();  // another slot's
+        int32_t at[4];
+        (void)jamroom_aoo_holes(at);
         const bool playable = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
         sl.zeros += U(jamroom_aoo_zeroed());  // two can be taken in one tick: the second is heard in the next
+        for (int j = 0, holes = jamroom_aoo_holes(at); j < holes; ++j) addHole(sl, at[j]);
         if (toDeadline_) sl.stats.givenUp.fetch_add(U(jamroom_aoo_deadline(false)), std::memory_order_relaxed);
         const auto why = playable ? Shortage::data : Shortage(jamroom_aoo_shortage());
         sl.stats.refills.fetch_add(jamroom_aoo_ratio_refill(false), std::memory_order_relaxed);
@@ -1567,11 +1619,12 @@ private:
         if (!playing) std::fill(pcm, pcm + cfg_.block, 0.f);
         const bool zeroed = playing && sl.zeros;
         sl.zeros = playing ? sl.zeros - zeroed : 0;
+        const auto hole = takeHole(sl, playing);
         sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
         sl.stats.playing.fetch_add(playing, std::memory_order_relaxed);
         if (trace_ && i == 0) trace_->log[trace::produced].add(trace::nowNs(), sl.k, trace_->produced.add(pcm, cfg_.block));
         U ahead = 0;
-        const auto w = sl.queue.write(sl.k + cfg_.lead, pcm, playing, sl.rxSeen, &ahead, why, zeroed);
+        const auto w = sl.queue.write(sl.k + cfg_.lead, pcm, playing, sl.rxSeen, &ahead, why, zeroed, hole);
         if (w == FrameQueue::Write::ok) {
             sl.stats.aheadSum.fetch_add(ahead, std::memory_order_relaxed);
             sl.stats.aheadN.fetch_add(1, std::memory_order_relaxed);
@@ -1586,6 +1639,27 @@ private:
         }
         aoo_sink_send(sl.sink);
         return playing;
+    }
+    // BL-014: a lost block begins `at` frames into this tick's block. One frame
+    // more on either side: the resampler blends neighbours, and its ratio moves.
+    void addHole(Slot& sl, int at) noexcept {
+        const int from = at - 1, to = at + int(cfg_.block) + 1;
+        auto& h = sl.holes;
+        if (h[1].second > h[1].first && from <= h[1].second) h[1].second = to;
+        else { h[0] = h[1]; h[1] = {from, to}; }
+    }
+    // The part of the holes in this tick's block; the rest is due next tick.
+    Hole takeHole(Slot& sl, bool playing) noexcept {
+        Hole hole{};
+        const int size = int(cfg_.block);
+        for (auto& h : sl.holes) {
+            if (!playing) h = {};
+            if (h.second <= h.first) continue;
+            if (h.first <= 0) hole.to = unsigned(std::clamp(h.second, int(hole.to), size));
+            else if (h.first < size) hole.from = std::min(hole.from, unsigned(h.first));
+            h = h.second > size ? std::pair{h.first - size, h.second - size} : std::pair{0, 0};
+        }
+        return hole;
     }
     void countCost(U since) noexcept {
         const U cost = clock_.now(clock_.data) - since;
@@ -1657,6 +1731,7 @@ private:
             sl.probeAt = 0;
             sl.askNow = false;
             sl.zeros = 0;
+            sl.holes = {};
             sl.needSet = sl.marginSeen = sl.marginSkip = false;
             sl.marginTicks = 0;
             sl.marginExtra = 0;

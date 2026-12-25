@@ -4353,6 +4353,7 @@ int main(int argc, char** argv) {
 
     // Concealment shape (3 participants, sample-exact transport): with
     // participant 1 subtracted, listener 0's output is participant 2 alone.
+    // Its signal is noise, so nothing repeats: BL-014 fades within 128 frames.
     tests["conceal-shape"] = [] {
         for (int on = 0; on < 2; ++on) {
             auto s = build(3);
@@ -4375,21 +4376,123 @@ int main(int argc, char** argv) {
                 if (std::fabs(res(f) - double(p2.ref[f - U(lag2) - p2.dev->inOffset])) < 1e-3) lastPlayed = f;
                 else break;
             const double last = res(lastPlayed);
-            double worst = 0, zeroWorst = 0;
-            for (U i = 0; i < 256; ++i) {
-                const double want = on ? last * (1.0 - double(i + 1) / 256.0) : 0.0;
-                worst = std::max(worst, std::fabs(res(lastPlayed + 1 + i) - want));
+            double own = 0, peak = 0;  // the signal's largest step and sample just before
+            for (U i = 0; i < 1500; ++i) {
+                own = std::max(own, std::fabs(res(lastPlayed - i) - res(lastPlayed - i - 1)));
+                peak = std::max(peak, std::fabs(res(lastPlayed - i)));
             }
-            for (U i = 256; i < 2000; ++i) zeroWorst = std::max(zeroWorst, std::fabs(res(lastPlayed + 1 + i)));
+            double worst = 0, zeroWorst = 0;  // beyond the fading envelope (off: 0)
+            for (U i = 0; i < 128; ++i) worst = std::max(worst, std::fabs(res(lastPlayed + 1 + i)) - (on ? peak * (1.0 - double(i + 1) / 128.0) : 0.0));
+            for (U i = 128; i < 2000; ++i) zeroWorst = std::max(zeroWorst, std::fabs(res(lastPlayed + 1 + i)));
             const double step = std::fabs(res(lastPlayed + 1) - last);
-            std::printf("INFO conceal-shape conceal=%d: gap at %.4f s, last sample %.5f, step at gap %.5f, worst deviation %.2g, "
-                        "largest |x| 256..2000 frames into the gap %.2g, concealed %llu\n",
-                        on, double(lastPlayed + 1) / 48000, last, step, worst, zeroWorst,
+            std::printf("INFO conceal-shape conceal=%d: gap at %.4f s, last sample %.5f, step at gap %.5f (own %.5f), beyond the envelope %.2g, "
+                        "largest |x| 128..2000 frames into the gap %.2g, concealed %llu\n",
+                        on, double(lastPlayed + 1) / 48000, last, step, own, worst, zeroWorst,
                         (unsigned long long)s->p[0].eng->peerStats(1).framesConcealed.load());
             // tolerance: PCM16 transport of both participants (2 x 2^-15) plus the held sample's own rounding
-            expect(lastPlayed > sec(11) && worst < 5e-4 && zeroWorst < 1e-4 && (on ? step < 1e-3 : true),
-                   std::string("conceal-shape: ") + (on ? "hold-and-fade from the last played sample to 0 over 256 frames, then 0"
+            expect(lastPlayed > sec(11) && worst < 5e-4 && zeroWorst < 1e-4 && (on ? step <= own + 1e-3 : true),
+                   std::string("conceal-shape: ") + (on ? "no step beyond the signal's own, fading to 0 over 128 frames, then 0"
                                                        : "off: the gap is 0 from its first frame"));
+        }
+    };
+
+    // BL-014 (docs/CONCEAL_BL014.md): a played chord to listener 0 with lost
+    // blocks, three times under the same conditions: nothing lost, concealment
+    // off, on. The first is what should have been heard.
+    struct Filled { std::unique_ptr<Sim> s; U gaps{}, lost{}, zeroed{}, played{}, held{}, concealed{}, refills{}, ends{}, holds{}, heldFrames{}, notReady{}; };
+    struct FillCase { unsigned block, lead; int aoo; double ppm; bool together{}; double lateMs{}; double loss{0.05}; };
+    const auto fillRun = [](const FillCase& c, bool lossy, bool on, unsigned n = 2) {
+        Filled r;
+        r.s = build(n);
+        auto& s = *r.s;
+        s.block = c.block; s.lead = c.lead; s.aooMs = c.aoo; s.noRef = true;
+        s.sizes.assign(n, {c.block});
+        if (c.together) { s.perPeer = s.trim = true; s.sizes[0] = {c.block, c.block / 2, 3 * c.block / 2}; }
+        s.seconds = 15;
+        s.p[0].rec.supplyHoldMs = 500;
+        s.p[0].rec.conceal = on;
+        auto f = std::make_unique<FaultPlan>();
+        f->delayUs = 10000;
+        f->lossByTime = true;
+        for (double t = 11.3; lossy && c.lateMs > 0 && t < 14; t += 0.7) f->rules.push_back({0, t, t + c.lateMs / 1000, 2, 0});
+        if (lossy && c.loss > 0) f->rules.push_back({0, 11.0, 14.0, 1, c.loss});
+        s.p[0].fault = std::move(f);
+        make(s, n - 1);
+        for (std::size_t i = 0; i < n; ++i) s.p[i].dev->ppm = i % 2 ? c.ppm : -c.ppm;
+        s.p[1].dev->gen = [](U at) {
+            double v = 0;
+            for (const double hz : {110.0, 164.8, 220.0}) for (int h = 1; h <= 8; ++h) v += std::sin(2 * 3.14159265358979323846 * std::fmod(hz * h * double(at) / 48000, 1.0)) / (h * h);
+            return float(0.06 * v);
+        };
+        if (n > 2) s.p[2].dev->gen = [](U) { return 0.f; };
+        mesh(s, n);
+        std::vector<std::size_t> all(n);
+        for (std::size_t i = 0; i < n; ++i) all[i] = i;
+        run(s, all);
+        const auto& e = *s.p[0].eng;
+        const auto& p = e.peerStats(0);
+        r.gaps = p.gaps; r.lost = p.aooLost; r.zeroed = p.framesZeroed; r.played = p.framesPlayed; r.held = p.framesHeld; r.concealed = p.framesConcealed;
+        r.refills = p.refills; r.notReady = p.notReady;
+        r.ends = e.session().outputEndCount(OutputEnd::noReadySources); r.holds = e.session().supplyHolds(); r.heldFrames = e.session().supplyHeldFrames();
+        return r;
+    };
+    // Concealment is heard, never counted as original, and steers nothing.
+    const auto sameCounts = [](const Filled& a, const Filled& b) {
+        return a.gaps == b.gaps && a.lost == b.lost && a.zeroed == b.zeroed && a.played == b.played && a.held == b.held && a.refills == b.refills && a.notReady == b.notReady &&
+               a.ends == b.ends && a.holds == b.holds && a.heldFrames == b.heldFrames;
+    };
+    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}})
+        for (const int ppm : {-80, 0, 80})
+            tests["conceal-loss-" + std::to_string(block) + (ppm < 0 ? "-slow" : ppm ? "-fast" : "")] = [fillRun, sameCounts, block = block, lead = lead, aoo = aoo, ppm] {
+                const FillCase c{block, lead, aoo, double(ppm)};
+                const auto ref = fillRun(c, false, false), off = fillRun(c, true, false), on = fillRun(c, true, true);
+                const auto &x = ref.s->p[0].dev->left, &y = off.s->p[0].dev->left, &z = on.s->p[0].dev->left;
+                const auto bend = [](const std::vector<float>& v, U i) { return std::fabs(double(v[i + 1]) - 2 * double(v[i]) + double(v[i - 1])); };
+                double own = 0, bendOff = 0, bendOn = 0, sig = 0, errOff = 0, errOn = 0, early = 0;
+                for (U i = sec(9); i < sec(14.5); ++i) {
+                    if (i < sec(10.9)) early = std::max(early, std::fabs(double(z[i]) - double(y[i])));
+                    own = std::max(own, bend(x, i)); bendOff = std::max(bendOff, bend(y, i)); bendOn = std::max(bendOn, bend(z, i));
+                    const double a = double(y[i]) - double(x[i]), b = double(z[i]) - double(x[i]);
+                    if (a != 0 || b != 0) { sig += double(x[i]) * double(x[i]); errOff += a * a; errOn += b * b; }
+                }
+                const std::string n = "conceal-loss " + std::to_string(block) + ", " + std::to_string(ppm) + " ppm: ";
+                std::printf("INFO %slost %llu, zeros %.1f ms, filled %.1f ms, bend %.4f (own %.4f, unfilled %.4f), error %.1f dB (unfilled %.1f dB)\n", n.c_str(), (unsigned long long)on.lost,
+                            double(on.zeroed) / 48, double(on.concealed) / 48, bendOn, own, bendOff, 10 * std::log10(errOn / sig), 10 * std::log10(errOff / sig));
+                expect(on.lost > 10 && sameCounts(on, off) && off.concealed == 0 && early == 0, n + "the same blocks count as lost and nothing else changes");
+                // Two lost in a row can be longer than the 480 frames that are filled.
+                expect(on.concealed * 10 >= on.zeroed * 9 && on.concealed <= on.zeroed + on.lost * 4, n + "lost frames are filled, up to 10 ms at a time");
+                // What is left is the slope of the cross-fade, not a step.
+                expect(bendOff > 100 * own && bendOn * 40 < bendOff && bendOn < 5 * own, n + "no step at either end of a lost block");
+                expect(errOn * 4 < errOff, n + "at least 6 dB nearer to what was sent");
+            };
+    // With clock differences, uneven callbacks, the queue options, loss and
+    // late data together.
+    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}})
+        tests["conceal-mix-" + std::to_string(block)] = [fillRun, sameCounts, block = block, lead = lead, aoo = aoo] {
+            const FillCase c{block, lead, aoo, 60, true, 30};
+            for (unsigned n = 2; n <= 3; ++n) {
+                const auto off = fillRun(c, true, false, n), on = fillRun(c, true, true, n);
+                const std::string m = "conceal-mix " + std::to_string(block) + ", " + std::to_string(n) + " participants: ";
+                std::printf("INFO %slost %llu, interruptions %llu, holds %llu, filled %.1f ms\n", m.c_str(), (unsigned long long)on.lost, (unsigned long long)on.gaps, (unsigned long long)on.holds, double(on.concealed) / 48);
+                expect(on.gaps > 0 && on.concealed > 0 && sameCounts(on, off) && on.s->p[0].dev->overCeiling == 0 && on.s->p[0].dev->nonFinite == 0, m + "the same interruptions, losses, holds and locks");
+            }
+        };
+    // One sender: concealment neither opens nor holds the output (S7). Whole
+    // callbacks without original PCM are still zeros.
+    tests["conceal-pair"] = [fillRun, sameCounts] {
+        for (const unsigned block : {256u, 128u, 64u}) {
+            const FillCase c{block, block == 256 ? 2u : block == 128 ? 3u : 4u, block == 256 ? 10 : 5, 0, false, 40, 0};
+            const auto off = fillRun(c, true, false), on = fillRun(c, true, true);
+            const auto &y = off.s->p[0].dev->left, &z = on.s->p[0].dev->left;
+            U sounding = 0;
+            for (U i = 0; i + block <= y.size(); i += block) {
+                bool quiet = true, same = true;
+                for (U k = i; k < i + block; ++k) { quiet &= y[k] == 0; same &= z[k] == 0; }
+                sounding += quiet && !same;
+            }
+            const std::string n = "conceal-pair " + std::to_string(block) + ": ";
+            std::printf("INFO %sholds %llu, held %.1f ms, silent callbacks that sound with it %llu\n", n.c_str(), (unsigned long long)on.holds, double(on.heldFrames) / 48, (unsigned long long)sounding);
+            expect(on.holds > 0 && sameCounts(on, off) && sounding == 0, n + "the same holds, and they stay silent");
         }
     };
 

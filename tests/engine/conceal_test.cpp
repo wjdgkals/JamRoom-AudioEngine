@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// BL-014 (docs/CONCEAL_BL014.md): FrameQueue and Concealer without a network.
+//   quality    synthetic instruments with 5 % of the blocks lost: the error
+//              against the original, and its curvature (clicks), filled or not
+//   callbacks  the same output for every callback size, holes at any offset
+//   limits     length, level, silence, and a new participant
+#include "P2Engine.hpp"
+
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace jamroom::audio::p2;
+
+namespace {
+int failures = 0;
+void expect(bool ok, const std::string& what) {
+    std::printf("%s %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    failures += !ok;
+}
+constexpr double tau = 6.283185307179586;
+
+// A string: harmonics, slightly stretched, the high ones shorter.
+double pluck(double hz, double t, double stretch, double decay, int harmonics) {
+    double v = 0;
+    for (int h = 1; h <= harmonics; ++h) {
+        const double f = hz * h * std::sqrt(1 + stretch * h * h);
+        if (f > 18000) break;
+        v += std::sin(tau * f * t + h) * std::pow(h, -1.2) * std::exp(-t * decay * (1 + 0.25 * h));
+    }
+    return v;
+}
+const char* const names[]{"clean guitar", "distorted guitar", "bass", "piano", "drums", "voice", "all"};
+std::vector<float> instrument(int which, std::size_t frames) {
+    std::vector<float> x(frames);
+    std::mt19937 rng(7);
+    double low = 0;
+    const double notes[]{82.4, 110, 146.8, 196, 246.9, 329.6, 440, 220};
+    for (std::size_t i = 0; i < frames; ++i) {
+        const double at = double(i) / 48000, t = at - 0.5 * std::floor(at * 2), hz = notes[std::size_t(at * 2) % 8];
+        const auto guitar = [&] { return 0.12 * pluck(hz, t, 5e-5, 2, 24); };
+        const auto bass = [&] { return 0.2 * pluck(std::max(41.2, hz / 2), t, 2e-5, 1.5, 10); };
+        const auto drums = [&] {
+            const double w = double(rng()) / 2147483648.0 - 1;
+            low += 0.5 * (w - low);
+            return 0.2 * std::exp(-t * 25) * low + 0.3 * std::exp(-t * 12) * std::sin(tau * (55 * t + 3 * (1 - std::exp(-t * 30))));
+        };
+        const auto voice = [&] {
+            const double phase = tau * hz * 1.5 * at + 0.8 * std::sin(tau * 5.5 * at);
+            double v = 0;
+            for (int h = 1; h < 20; ++h) {
+                const double f = hz * 1.5 * h;
+                v += (std::exp(-std::pow((f - 700) / 300, 2)) + 0.6 * std::exp(-std::pow((f - 1200) / 300, 2)) + 0.3 * std::exp(-std::pow((f - 2800) / 500, 2)) + 0.05 / h) * std::sin(h * phase);
+            }
+            return 0.12 * v;
+        };
+        double v = 0;
+        switch (which) {
+        case 0: v = guitar(); break;
+        case 1: v = 0.18 * std::tanh(4 * pluck(hz, t, 5e-5, 2, 24) + 2 * pluck(hz * 1.5, t, 5e-5, 2, 24)); break;
+        case 2: v = bass(); break;
+        case 3: v = 0.08 * (pluck(hz * 2, t, 3e-4, 3, 20) + pluck(hz * 2.52, t, 3e-4, 3, 20) + pluck(hz * 3, t, 3e-4, 3, 20)); break;
+        case 4: v = drums(); break;
+        case 5: v = voice(); break;
+        default: v = 0.5 * (guitar() + bass() + drums() + voice());
+        }
+        x[i] = float(v);
+    }
+    return x;
+}
+
+struct Lost { std::size_t from, to; };
+// The device's side: blocks of `block` written one ahead, lost ranges as zeros
+// at any offset, read in callbacks of `sizes`.
+std::vector<float> play(const std::vector<float>& x, const std::vector<Lost>& lost, unsigned block, const std::vector<unsigned>& sizes, FrameQueue::Shape shape, U* filled = nullptr,
+                        const std::function<bool(U)>& stopped = {}) {
+    auto q = std::make_unique<FrameQueue>();
+    q->reset(block);
+    FrameQueue::Tail tail{};
+    std::vector<float> z = x, y(x.size());
+    for (const auto& l : lost) std::fill(z.begin() + long(l.from), z.begin() + long(l.to), 0.f);
+    U written = 0;
+    std::size_t pos = 0, l = 0;
+    for (std::size_t k = 0; pos + 1024 <= x.size(); ++k) {
+        const std::size_t n = sizes[k % sizes.size()];
+        while (written * block < pos + n) {
+            const std::size_t a = written * block, b = a + block;
+            Hole hole{};
+            while (l < lost.size() && lost[l].to <= a) ++l;
+            for (std::size_t m = l; m < lost.size() && lost[m].from < b; ++m) {
+                if (lost[m].from <= a) hole.to = unsigned(std::min(lost[m].to, b) - a);
+                else hole.from = unsigned(lost[m].from - a);
+            }
+            q->write(written, z.data() + a, !stopped || !stopped(written), 0, nullptr, Shortage::data, false, hole);
+            ++written;
+        }
+        const auto r = q->read(pos, n, y.data() + pos, 0, &tail, shape);
+        if (filled) *filled += r.concealed;
+        pos += n;
+    }
+    return y;
+}
+std::vector<Lost> losses(std::size_t frames, unsigned block, unsigned offset, unsigned oneIn, unsigned seed) {
+    std::vector<Lost> v;
+    std::mt19937 rng(seed);
+    for (std::size_t b = 4096 / block; (b + 2) * block < frames; ++b)
+        if (rng() % oneIn == 0) {
+            const std::size_t at = b * block + offset;
+            if (!v.empty() && v.back().to == at) v.back().to += block;
+            else v.push_back({at, at + block});
+        }
+    return v;
+}
+
+void quality() {
+    std::printf("INFO quality: error over the signal in lost blocks and the 64 frames after, dB; the same for its curvature\n");
+    for (const unsigned block : {64u, 128u, 256u})
+        for (int k = 0; k < 7; ++k) {
+            const auto x = instrument(k, 48000 * 6);
+            const auto lost = losses(x.size(), block, block / 3, 20, 9);
+            const auto y = play(x, lost, block, {block}, {64, 0}), z = play(x, lost, block, {block}, {64, 480});
+            double sig = 0, e[2]{}, c[2]{};
+            for (const auto& l : lost)
+                for (std::size_t i = l.from; i < std::min(l.to + 64, x.size() - 1024); ++i) {
+                    sig += double(x[i]) * double(x[i]);
+                    for (int m = 0; m < 2; ++m) {
+                        const auto& o = m ? z : y;
+                        const auto err = [&](std::size_t j) { return double(o[j]) - double(x[j]); };
+                        e[m] += err(i) * err(i);
+                        const double b = err(i + 1) - 2 * err(i) + err(i - 1);
+                        c[m] += b * b;
+                    }
+                }
+            const auto db = [&](double v) { return 10 * std::log10(v / sig); };
+            std::printf("INFO quality %3u %-16s error %6.1f -> %6.1f, curvature %6.1f -> %6.1f\n", block, names[k], db(e[0]), db(e[1]), db(c[0]), db(c[1]));
+            // Drums and a full mix cannot be predicted: no worse than zeros.
+            const bool tonal = k < 4 || k == 5;
+            expect(tonal ? e[1] * 2 < e[0] && c[1] < c[0] : e[1] < e[0] && c[1] < 2.5 * c[0],
+                   std::string("quality: ") + names[k] + ", " + std::to_string(block) + (tonal ? ": at least 3 dB nearer to the original, fewer clicks" : ": nearer to the original than zeros"));
+        }
+}
+
+void callbacks() {
+    const auto x = instrument(0, 48000 * 3);
+    for (const unsigned block : {64u, 128u, 256u})
+        for (const unsigned offset : {0u, 1u, 37u, block - 1}) {
+            const auto lost = losses(x.size(), block, offset, 8, 3);
+            const auto a = play(x, lost, block, {block}, {64, 480}), b = play(x, lost, block, {48, 160, 1, 333, 96}, {64, 480});
+            const std::string n = "callbacks: " + std::to_string(block) + ", holes at +" + std::to_string(offset);
+            const std::size_t end = x.size() - 2048;
+            expect(std::equal(a.begin(), a.begin() + long(end), b.begin()), n + ": bit-identical for every callback size");
+            // Untouched beyond the cross-fade.
+            bool same = true;
+            std::size_t l = 0;
+            for (std::size_t i = 0; i < end; ++i) {
+                while (l < lost.size() && lost[l].to + 64 <= i) ++l;
+                if ((l == lost.size() || i < lost[l].from) && i >= 64) same &= a[i] == x[i];  // 64: the stream's own fade-in
+            }
+            expect(same, n + ": every other original frame is untouched");
+        }
+}
+
+void limits() {
+    const auto x = instrument(5, 48000 * 2);
+    // One second of nothing, as lost blocks and as a stopped stream.
+    for (const bool stop : {false, true}) {
+        const std::size_t from = 256 * 100, to = from + 256 * 180;
+        U filled = 0;
+        const auto y = play(x, stop ? std::vector<Lost>{} : std::vector<Lost>{{from, to}}, 256, {128}, {64, 480}, &filled,
+                            stop ? std::function<bool(U)>([&](U b) { return b >= from / 256 && b < to / 256; }) : std::function<bool(U)>{});
+        const std::string n = stop ? "limits, stream stopped: " : "limits, blocks lost: ";
+        float before = 0, during = 0, later = 0;
+        for (std::size_t i = from - Concealer::maxLag; i < from; ++i) before = std::max(before, std::fabs(x[i]));
+        for (std::size_t i = from; i < from + 480; ++i) during = std::max(during, std::fabs(y[i]));
+        for (std::size_t i = from + 480; i < to; ++i) later = std::max(later, std::fabs(y[i]));
+        expect(filled == 480 && during > 0 && later == 0, n + "480 frames filled, then zeros");
+        expect(during <= before, n + "never louder than what was heard before");
+        bool ramp = true;
+        for (std::size_t i = 0; i < 64; ++i) ramp &= std::fabs(y[to + i] - x[to + i] * float(i + 1) / 64.f) < 1e-6f;
+        expect(ramp && y[to + 64] == x[to + 64], n + "the return fades in over 64 frames");
+    }
+    // Silence and a stream that never played make no sound.
+    {
+        const std::vector<float> none(48000, 0.f);
+        const auto y = play(none, {{9000, 9256}, {20000, 20512}}, 256, {256}, {64, 480});
+        expect(std::all_of(y.begin(), y.end(), [](float v) { return v == 0; }), "limits: silence stays silent");
+        const auto z = play(x, {}, 256, {256}, {64, 480}, nullptr, [](U b) { return b < 50; });
+        expect(std::all_of(z.begin(), z.begin() + 50 * 256, [](float v) { return v == 0; }), "limits: nothing before a stream has played");
+    }
+    // What was heard over 32 ms ago is gone.
+    {
+        Concealer c;
+        std::vector<float> loud(4000, 0.4f), quiet(Concealer::memory, 0.f);
+        c.heard(loud.data(), loud.size());
+        c.heard(quiet.data(), quiet.size());
+        c.begin(480);
+        float peak = 0;
+        for (int i = 0; i < 480; ++i) peak = std::max(peak, std::fabs(c.next()));
+        expect(peak == 0, "limits: nothing older than the memory sounds again");
+    }
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::string s = argc > 1 ? argv[1] : "";
+    if (s == "quality" || s.empty()) quality();
+    if (s == "callbacks" || s.empty()) callbacks();
+    if (s == "limits" || s.empty()) limits();
+    std::printf("SUMMARY failures=%d\n", failures);
+    return failures ? 1 : 0;
+}

@@ -73,6 +73,10 @@
 # add_packet() counted the blocks it drops in an overrun after clearing the
 # queue, i.e. none; they are now reported as lost.
 #
+# BL-014, sink.cpp: jamroom_aoo_holes() on the thread returns where in the last
+# process() output each of those blocks begins (report only; it can lie in the
+# middle, because the resampler still holds samples of the block before).
+#
 # The fetched tree stays as verified by its manifest; the patched copy of
 # source.cpp is written to the build tree and compiled instead. The
 # configure fails if the original text is not found exactly once.
@@ -130,7 +134,7 @@ function(jae_aoo_patched_sink aoo_dir out_var)
         && (audioqueue_.read_available() || (process_blocks(), audioqueue_.read_available()) || jamroomGiveUp()) && infoqueue_.read_available()){
         block_info info;
         infoqueue_.read(info);
-        channel_ = jamroomTake(info.channel);
+        channel_ = jamroomTake(info.channel, resampler_.read_available());
         samplerate_ = info.sr;
         resampler_.write(audioqueue_.read_data(), nsamples);
         audioqueue_.read_commit();
@@ -194,7 +198,7 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     string(REPLACE "${old6}" "${new6}" text "${text}")
     # APR-005: marks and hooks.
     jae_aoo_replace("        channel_ = info.channel;\n        samplerate_ = info.sr;\n\n"
-                    "        channel_ = jamroomTake(info.channel);\n        samplerate_ = info.sr;\n\n")
+                    "        channel_ = jamroomTake(info.channel, resampler_.read_available());\n        samplerate_ = info.sr;\n\n")
     jae_aoo_replace("            i.channel = channel_;\n\n            if (b->sequence == next){"
                     "            i.channel = channel_ + jamroomMark; // JamRoom APR-005\n\n            if (b->sequence == next){")
     jae_aoo_replace("                    i.channel = channel_;\n                    infoqueue_.write(i);\n                }\n                // record dropped block\n"
@@ -209,7 +213,7 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     jae_aoo_replace("                blockqueue_.clear();\n                ack_list_.clear();\n"
                     "                streamstate_.add_lost(blockqueue_.size()); // JamRoom APR-005\n                blockqueue_.clear();\n                ack_list_.clear();\n")
     # The switches: before the function that uses them, outside any namespace.
-    string(PREPEND text "#include \"JamroomAoo.hpp\"\nstatic constexpr int32_t jamroomMark = 1 << 20; // JamRoom APR-005\nstatic thread_local int jamroomZeroed = 0;\nstatic int32_t jamroomTake(int32_t channel) noexcept { if (channel < jamroomMark) return channel; ++jamroomZeroed; return channel - jamroomMark; }\nint jamroom_aoo_zeroed() noexcept { const int n = jamroomZeroed; jamroomZeroed = 0; return n; }\nstatic thread_local const JamroomResend* jamroomHooks = nullptr;\nvoid jamroom_aoo_resend(const JamroomResend* h) noexcept { jamroomHooks = h; }\nstatic bool jamroomMayAsk(int32_t seq) noexcept { return !jamroomHooks || jamroomHooks->may(jamroomHooks->data, seq); }\nstatic void jamroomAsked(int32_t seq) noexcept { if (jamroomHooks) jamroomHooks->asked(jamroomHooks->data, seq); }\n")
+    string(PREPEND text "#include \"JamroomAoo.hpp\"\nstatic constexpr int32_t jamroomMark = 1 << 20; // JamRoom APR-005\nstatic thread_local int jamroomZeroed = 0, jamroomHoles = 0; // BL-014: holes\nstatic thread_local int32_t jamroomHoleAt[4] = {};\nstatic int32_t jamroomTake(int32_t channel, int32_t at) noexcept { if (channel < jamroomMark) return channel; ++jamroomZeroed; if (jamroomHoles < 4) jamroomHoleAt[jamroomHoles++] = at; return channel - jamroomMark; }\nint jamroom_aoo_holes(int32_t (&at)[4]) noexcept { const int n = jamroomHoles; for (int i = 0; i < n; ++i) at[i] = jamroomHoleAt[i]; jamroomHoles = 0; return n; }\nint jamroom_aoo_zeroed() noexcept { const int n = jamroomZeroed; jamroomZeroed = 0; return n; }\nstatic thread_local const JamroomResend* jamroomHooks = nullptr;\nvoid jamroom_aoo_resend(const JamroomResend* h) noexcept { jamroomHooks = h; }\nstatic bool jamroomMayAsk(int32_t seq) noexcept { return !jamroomHooks || jamroomHooks->may(jamroomHooks->data, seq); }\nstatic void jamroomAsked(int32_t seq) noexcept { if (jamroomHooks) jamroomHooks->asked(jamroomHooks->data, seq); }\n")
     string(PREPEND text "static thread_local bool jamroomDiscard = false; // JamRoom BL-012\nbool jamroom_aoo_discard(bool on) noexcept { const bool was = jamroomDiscard; jamroomDiscard = on; return was; }\n")
     string(PREPEND text "static thread_local bool jamroomRatioRefill = false, jamroomRefilled = false; // JamRoom APR-002\nbool jamroom_aoo_ratio_refill(bool on) noexcept { const bool did = jamroomRefilled; jamroomRefilled = false; jamroomRatioRefill = on; return did; }\n")
     string(PREPEND text "static thread_local int jamroomShortage = 0; // JamRoom APR-004\nint jamroom_aoo_shortage() noexcept { return jamroomShortage; }\n")

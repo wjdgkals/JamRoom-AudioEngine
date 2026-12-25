@@ -183,8 +183,17 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         add_test(NAME engine_multi_${s} COMMAND mdev ${s})
         set_tests_properties(engine_multi_${s} PROPERTIES TIMEOUT 900 LABELS engine)
     endforeach()
+    # BL-014: the concealer alone (docs/CONCEAL_BL014.md).
+    add_executable(conceal_test tests/engine/conceal_test.cpp)
+    target_link_libraries(conceal_test PRIVATE jae_engine)
+    target_compile_options(conceal_test PRIVATE ${jae_warnings})
+    foreach(s quality callbacks limits)
+        add_test(NAME engine_conceal_${s} COMMAND conceal_test ${s})
+    endforeach()
     # Stage 4.5.5e: per-participant faults, resync and concealment (docs/RECOVERY_455E.md).
     foreach(s gap1 gap2 gap5 gap10 gap50ms gap100ms gap500ms gap3s conceal1 conceal10 conceal500ms conceal-shape loss5
+              conceal-loss-256 conceal-loss-256-slow conceal-loss-256-fast conceal-loss-128 conceal-loss-128-slow conceal-loss-128-fast  # BL-014
+              conceal-loss-64 conceal-loss-64-slow conceal-loss-64-fast conceal-mix-256 conceal-mix-128 conceal-mix-64 conceal-pair
               backlog multi lastone variable-gap allout silence silence-all reuse-gap stop-resync restart-gap
               lastone-plain pair-gap pair-stall pair-hold slack-hold slack-stall slack-limit slack-other guard-dose  # BL-001
               guard-step defaults  # APR-003
