@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261225-1657 2026-12-25T17:56:06Z BL-013 C4 policy modes done (off by default); CI 51823160064, 51823162364 running
+state=held
+holder=run-20261225-1757
+started=2026-12-25T17:57:41Z
+heartbeat=2026-12-25T17:57:41Z
+note=-
