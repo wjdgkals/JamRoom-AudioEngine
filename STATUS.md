@@ -24,13 +24,12 @@
 ## 현재 작업
 
 ```
-id: BL-011(Level 3), 후보 1b20a70의 CI
-done: 목표 기반 점유 보정(occ=4, 기본 꺼짐). 기본값(모드 3)이 새 장애 없이 끊는 결함을 재현. 독립 리뷰 1명의 결함 2건 수정. 음질 기준에 맞춰 변화율 12 ppm/s
-checkpoint: 결정적 346/346, 실시간 7/7, ASan/UBSan·TSan 8개 보고 0. Linux 새니타이저 작업을 절반씩 나눔(TSan 시간 초과)
-next_command: ① gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51813131613/jobs ② 성공이면 1b20a70을 기준선으로 승격할지 판단(128 브릿지는 BL-002 예외). BL-014 드럼·BL-031을 완료로 기록 ③ Windows multi는 이 후보로 돌리지 않았다. 같은 기본 경로의 1c9f1ab 결과(51797267042: 2~4명과 4명 600 s P, 6명 1/3과 churn_n6 F, 마감 잠금, BL-107)를 쓴다
-open: 리뷰 뒤 수정분(목표 갱신 규칙, 변화율)은 다시 독립 리뷰하지 않았다. APR-007 승인 전 기본값 변경 금지
-next_task: BL-013 C4 또는 BL-004
-candidate_commit: 1b20a70
+id: BL-013 C4 정책 모드(Level 3), run-20261225-1657
+goal: 같은 엔진에서 지연 예산만 다른 Low Latency·Balanced·Stability(기본 꺼짐). 실행 중 전환, 스트림 재시작 없음
+done_when: Balanced = 기존 adapt=1(표본 단위로 같음), 세 정책의 지연·끊김 비교(결정적), 전환 중 장애 시험, 독립 리뷰 1명, 새니타이저, 양 OS CI
+checkpoint: 구현 시작(CP1 코드 → CP2 시험 → CP3 리뷰 → CP4 CI)
+next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51813131613/jobs (TSan 앞 절반이 진행 중이었다. 나머지는 끝남)
+candidate_commit: 1b20a70(앞 작업)
 ```
 
 ## 진행 중 CI
