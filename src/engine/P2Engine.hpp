@@ -805,21 +805,48 @@ struct P2Config {
     //   is not there the stream is not ended. The device gets one block
     //   without an original (the recovery policy fills or holds it), the same
     //   tick waits on, and the reserve is one block larger. Nothing is lost.
-    // - A stall beyond maxExtra ends the stream as without this, and the
+    // - A stall beyond the budget's `most` ends the stream as without this, and the
     //   reserve is as before: a rare long one is not worth a lasting delay.
     //   What came late in a burst is dropped before the stream is heard again:
     //   it comes back with the delay it had.
-    // - Not needed for calmSec (with reserveMs to spare): handed back to AOO's
+    // - Not needed for calmSec (with spareMs to spare): handed back to AOO's
     //   queue, which the occupancy control (mode 3) drains by resampling. That
     //   stays the only control that takes sound away. calmSec doubles (to
     //   calmMaxSec) each time that turns out to have been too soon.
     // Needs leadSlack and occupancy mode 3 or 4; each participant waits for itself,
-    // as with slackPerPeer. Nothing late: the same output as without it.
+    // as with slackPerPeer. Nothing late: the same output as without it
+    // (`stability`: the same, later by its floor).
     struct Adaptive {
+        // BL-013 C4 (docs/ADAPTIVE_BL013.md 9): the same control with another
+        // budget of delay. P2Engine::setAdaptivePolicy() changes it while it runs.
+        enum class Policy : int { lowLatency = 0, balanced = 1, stability = 2 };
+        // ms, rounded up to whole blocks; at most what the frame queue holds.
+        struct Budget {
+            double floorMs;  // there from the start, never handed back
+            double keepMs;   // what one wait may leave: late sound beyond that is
+                             // dropped before it is heard again, once the data is on time again
+            double mostMs;   // how long a wait may last, with what there was
+            double spareMs;
+            double calmSec, calmMaxSec;
+        };
+        static constexpr Budget budget(Policy p) noexcept {
+            return p == Policy::lowLatency ? Budget{0, 5, 20, 1, 10, 40}
+                 : p == Policy::stability  ? Budget{10, 30, 30, 2, 60, 480}
+                                           : Budget{0, 20, 20, 1, 20, 160};
+        }
         bool on{false};
-        unsigned maxExtra{0};  // blocks; 0: 20 ms, rounded up. At most what the frame queue holds
-        double reserveMs{1.0};
-        double calmSec{20}, calmMaxSec{160};
+        Policy policy{Policy::balanced};
+        // The tools' option adapt=0|1|low|balanced|stability (1: balanced).
+        bool set(const std::string& v) noexcept {
+            const bool low = v == "low", stable = v == "stability";
+            if (!low && !stable && v != "balanced" && v != "0" && v != "1") return false;
+            on = v != "0";
+            policy = low ? Policy::lowLatency : stable ? Policy::stability : Policy::balanced;
+            return true;
+        }
+        const char* text() const noexcept {
+            return !on ? "0" : policy == Policy::lowLatency ? "low" : policy == Policy::stability ? "stability" : "1";
+        }
     } adaptive{};
     // The behaviour before APR-003, APR-004 and APR-005 (D-032, D-037, D-046). Kept
     // for comparison and as the way back until Phase H decides.
@@ -838,7 +865,7 @@ inline std::string optionsText(const P2Config& c) {
            std::to_string(std::min(c.txLateBlocks, c.lead)) + " hold_ms=" + std::to_string(c.recovery.supplyHoldMs) +
            " trim=" + std::to_string(int(c.trimStart)) + " refill=" + std::to_string(int(c.steadyRefill)) +
            " slack_peer=" + std::to_string(int(c.slackPerPeer)) + " resend=" + std::to_string(c.aooResendLimit) +
-           " conceal=" + std::to_string(int(c.recovery.conceal)) + " adapt=" + std::to_string(int(c.adaptive.on));
+           " conceal=" + std::to_string(int(c.recovery.conceal)) + " adapt=" + c.adaptive.text();
 }
 
 // Lock-free counters: one writer each, read by the owner.
@@ -931,6 +958,7 @@ struct PeerStats {
     // stream waited past its limit, for how many blocks, how many of them were
     // lost in the end (not played as zeros on top), and blocks handed back.
     std::atomic<U> extraNow{}, extraMax{}, waits{}, waitBlocks{}, waitLost{}, extraBack{};
+    std::atomic<U> waitDropped{};  // BL-013 C4: blocks that came in a wait and were dropped (keepMs)
     std::atomic<U> lateDropped{};  // BL-010 R2, BL-031: blocks that came too late in a burst, taken out while silent
     // RX worker
     std::atomic<U> ticks{}, playing{}, late{}, busy{}, overflow{}, aheadSum{}, aheadMin{~U(0)}, aheadMax{}, aheadN{};
@@ -979,7 +1007,7 @@ struct PeerStats {
         givenUp.store(0);
         framesZeroed.store(0);
         framesSilent.store(0);
-        for (auto* a : {&extraNow, &extraMax, &waits, &waitBlocks, &waitLost, &extraBack, &lateDropped}) a->store(0);
+        for (auto* a : {&extraNow, &extraMax, &waits, &waitBlocks, &waitLost, &extraBack, &waitDropped, &lateDropped}) a->store(0);
         resendAsked.store(0);
         resendCame.store(0);
         margin.reset();
@@ -1125,6 +1153,8 @@ public:
         cfg_.recovery.concealFrames = std::clamp(cfg_.recovery.concealFrames, 1u, Concealer::longest);
         shape_ = {cfg_.recovery.rampFrames, cfg_.recovery.conceal ? cfg_.recovery.concealFrames : 0u};
         adaptive_ = cfg_.adaptive.on && cfg_.leadSlack && cfg_.occupancy.mode >= 3;
+        policy_.store(int(cfg_.adaptive.policy), std::memory_order_relaxed);
+        budget_ = P2Config::Adaptive::budget(cfg_.adaptive.policy);
         resendLimit_ = cfg_.aooResendLimit;
         toDeadline_ = resendLimit_ == -2;
         if (toDeadline_) resendLimit_ = 5;
@@ -1365,6 +1395,13 @@ public:
     bool takeOutage(Outage& o) noexcept { return outages_.take(o); }
     U outagesLost() const noexcept { return outages_.lost(); }
 
+    // BL-013 C4, any thread, also while it plays (only if adaptive is on): the
+    // RX worker follows at its next step. No stream restarts and nothing that
+    // plays is cut: a smaller budget is reached by handing back what is not
+    // needed; a larger floor when the participant is next silent.
+    void setAdaptivePolicy(P2Config::Adaptive::Policy p) noexcept { policy_.store(int(p), std::memory_order_relaxed); }
+    P2Config::Adaptive::Policy adaptivePolicy() const noexcept { return P2Config::Adaptive::Policy(policy_.load(std::memory_order_relaxed)); }
+
     // BL-001 research log of stream events (before start; null: off).
     void setStreamLog(StreamLog* l) noexcept { streamLog_ = l; }
     // BL-013 C1, any thread: the AOO buffer (blocks, at least one) this
@@ -1452,6 +1489,14 @@ public:
     U rxStep() {
         if (!open_) return 1;  // closed: no AOO objects
         jamroom_aoo_room(adaptive_ ? int(FrameQueue::normal) : 0);
+        if (const int p = policy_.load(std::memory_order_relaxed); p != policyIn_) {
+            policyIn_ = p;
+            budget_ = P2Config::Adaptive::budget(P2Config::Adaptive::Policy(p));
+            for (auto& sl : *slots_) {
+                sl.calm = budget_.calmSec;
+                sl.calmN = 0;
+            }
+        }
         syncRx();
         lastLookUs_ = std::exchange(lookUs_, clock_.now(clock_.data));  // BL-013 C1
         if (fault_.release) releaseHeld();
@@ -1571,6 +1616,8 @@ private:
         unsigned calmN{};     // calm seconds, the least time to spare in them (us), seconds needed
         double leastLeft{}, calm{};
         bool shrunk{};        // some was handed back since the last wait
+        unsigned shed{};      // C4: late blocks still to drop
+        bool shedNow{};       // the last tick dropped one
         double secondLeft{};  // measure(): the least time to spare in this second
         bool secondSeen{};
         Port::Endpoint rxEp{};
@@ -1738,9 +1785,16 @@ private:
             ++sl.k;
             return 0;
         }
+        // C4: the floor, while the participant is silent anyway.
+        while (adaptive_ && sl.rxOn && sl.st != StreamState::playing && !sl.waiting && sl.extra < floorExtra()) blank(sl);
         for (;;) {
             const bool none = dry(sl);
-            if (const U look = waitUntil(none, slackLimit(sl.k + sl.extra), now, sl.slackSince)) return look;
+            const double limit = slackLimit(sl.k + sl.extra);
+            // C4: more was waited for than may stay. What came may be the first
+            // of a burst: the rest has until the limit to show it.
+            if (!none && sl.waiting && sl.st == StreamState::playing && sl.extra > std::max(sl.kept, keepExtra()) && double(now) < limit && behind(sl, queued(sl), 0))
+                return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(limit))));
+            if (const U look = waitUntil(none, limit, now, sl.slackSince)) return look;
             sl.slackSince = 0;
             // Also while it comes back after an outage (dry): silent anyway, and
             // better than to begin the resync anew.
@@ -1749,20 +1803,47 @@ private:
                 sl.kept = sl.extra;
                 sl.stats.waits.fetch_add(1, std::memory_order_relaxed);
             }
-            static constexpr float zeros[maxFrames]{};
-            (void)sl.queue.write(sl.k + cfg_.lead + sl.extra, zeros, false, sl.rxSeen, nullptr, Shortage::data, false, Holes{}, sl.streams);
+            blank(sl);
             sl.stats.waitBlocks.fetch_add(1, std::memory_order_relaxed);
-            sl.needUs += double(periodUs());
-            setExtra(sl, sl.extra + 1);
         }
+    }
+    // The device gets a block without an original; the reserve is one larger.
+    void blank(Slot& sl) noexcept {
+        static constexpr float zeros[maxFrames]{};
+        (void)sl.queue.write(sl.k + cfg_.lead + sl.extra, zeros, false, sl.rxSeen, nullptr, Shortage::data, false, Holes{}, sl.streams);
+        sl.needUs += double(periodUs());
+        setExtra(sl, sl.extra + 1);
+    }
+    // Frames in a participant's AOO queue (-1: not known).
+    double queued(Slot& sl) const noexcept {
+        float fill = 0.f;
+        return sl.srcId >= 0 && aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_buffer_fill_ratio, &fill, sizeof(fill)) ? double(fill) * double(aooCapacity_) : -1.0;
+    }
+    // C4: how many blocks have still not come that were queued by now before the
+    // wait. Not counted: what the ticks that are due will take (`done`: of these,
+    // sl.k has run).
+    unsigned behind(const Slot& sl, double frames, U done) const noexcept {
+        const double B = double(cfg_.block), due = rxK_ > sl.k + done ? double(rxK_ - sl.k - done) : 0.0;
+        return unsigned(std::max(0.0, std::ceil((sl.occF - B - std::max(0.0, frames)) / B + due)));
+    }
+    // After the first tick that ran after a wait: late blocks that need not stay
+    // as delay. As many stay as are still behind (it may be late for good), and
+    // the next block must be there.
+    unsigned beyondBudget(const Slot& sl) const noexcept {
+        const unsigned stays = std::max({sl.kept, keepExtra(), behind(sl, sl.fillWas, 1)});
+        const double next = std::floor((sl.fillWas - 1) / double(cfg_.block));
+        return sl.st == StreamState::playing && sl.extra > stays && next > 0 ? std::min(sl.extra - stays, unsigned(next)) : 0;
     }
     // What the frame queue holds beyond `lead`, with the device's largest
     // callback and one block of its lateness.
     unsigned maxExtra() const noexcept {
         const U B = cfg_.block, callback = (std::max<U>(stats_.maxCallback.load(std::memory_order_relaxed), 1) + B - 1) / B;
         const U holds = FrameQueue::slots - 2, used = cfg_.lead + callback;
-        return unsigned(std::min<U>(cfg_.adaptive.maxExtra ? cfg_.adaptive.maxExtra : (960 + B - 1) / B, holds > used ? holds - used : 0));
+        return unsigned(std::min<U>(blocksOf(budget_.mostMs), holds > used ? holds - used : 0));
     }
+    unsigned blocksOf(double ms) const noexcept { return (unsigned(ms * 48) + cfg_.block - 1) / cfg_.block; }
+    unsigned floorExtra() const noexcept { return budget_.floorMs > 0 ? std::min(blocksOf(budget_.floorMs), maxExtra()) : 0; }
+    unsigned keepExtra() const noexcept { return blocksOf(budget_.keepMs); }
     void setExtra(Slot& sl, unsigned blocks) noexcept {
         sl.extra = blocks;
         sl.stats.extraNow.store(blocks, std::memory_order_relaxed);
@@ -1959,6 +2040,8 @@ private:
     //   silence  a lost block after those: the interruption goes on. Handed on
     //            as a block without an original, so the hold's budget pays for
     //            it, and not as zeros of a stream that plays.
+    //   skipped  also (C4) what came late, beyond the reserve one wait may
+    //            leave (keepMs): its time went by too.
     //   sound    everything else.
     enum class Part { sound, skipped, silence };
     Part endWait(Slot& sl, const Holes& holes) noexcept {
@@ -1967,12 +2050,22 @@ private:
         const bool first = std::exchange(sl.waiting, false);
         if (first) {
             if (out) setExtra(sl, sl.kept);  // longer than the reserve can grow
-            else if (std::exchange(sl.shrunk, false)) sl.calm = std::min(2 * sl.calm, cfg_.adaptive.calmMaxSec);
-            sl.owed = sl.extra - sl.kept;
+            else if (std::exchange(sl.shrunk, false)) sl.calm = std::min(2 * sl.calm, budget_.calmMaxSec);
+            sl.shed = beyondBudget(sl);
+            sl.owed = sl.extra - sl.kept - sl.shed;
             sl.silent = !out;
         }
+        if (sl.st != StreamState::playing) sl.shed = 0;
+        const bool begins = std::exchange(sl.shedNow, sl.shed > 0) || first;
+        if (sl.shed) {
+            --sl.shed;
+            sl.needUs -= double(periodUs());
+            setExtra(sl, sl.extra - 1);
+            sl.stats.waitDropped.fetch_add(1, std::memory_order_relaxed);
+            return Part::skipped;
+        }
         if (!sl.silent || out) return Part::sound;
-        const bool lost = holes.n == 1 && holes.at[0].to == cfg_.block && (first || holes.at[0].from == 0);
+        const bool lost = holes.n == 1 && holes.at[0].to == cfg_.block && (begins || holes.at[0].from == 0);
         if (!lost) {
             sl.owed = 0;
             sl.silent = false;
@@ -1992,11 +2085,12 @@ private:
     void calmSecond(Slot& sl, double left) noexcept {
         const double tps = (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
         const bool settled = sl.occRef >= 0 && (cfg_.occupancy.mode == 4 ? !draining(sl) : !sl.occDir && double(sl.occWait) <= (cfg_.occupancy.doseWaitSec - followSec) * tps);
-        if (!sl.extra) {
+        const unsigned floor = floorExtra();
+        if (sl.extra <= floor) {
             if (sl.shrunk && !settled) return;  // what was handed back is still there
             if (double(++sl.calmN) < sl.calm) return;
             sl.calmN = 0;
-            sl.calm = std::max(cfg_.adaptive.calmSec, sl.calm / 2);
+            sl.calm = std::max(budget_.calmSec, sl.calm / 2);
             sl.shrunk = false;  // it was not too soon
             return;
         }
@@ -2004,8 +2098,8 @@ private:
         if (double(sl.calmN) < sl.calm || !settled) return;
         sl.calmN = 0;
         const double period = double(periodUs());
-        const double spare = std::floor((sl.leastLeft - cfg_.adaptive.reserveMs * 1000) / period - 0.5);
-        sl.back = unsigned(std::clamp(spare, 0.0, double(sl.extra)));
+        const double spare = std::floor((sl.leastLeft - budget_.spareMs * 1000) / period - 0.5);
+        sl.back = unsigned(std::clamp(spare, 0.0, double(sl.extra - floor)));
         if (!sl.back) return;
         sl.shrunk = true;
         sl.occDir = 1;
@@ -2120,9 +2214,10 @@ private:
             sl.watched = 0;
             sl.refBefore = 0;
             setExtra(sl, 0);
-            sl.owed = sl.kept = sl.back = 0;
+            sl.owed = sl.kept = sl.back = sl.shed = 0;
+            sl.shedNow = false;
             sl.again = sl.waiting = sl.silent = sl.shrunk = sl.secondSeen = false;
-            sl.calm = cfg_.adaptive.calmSec;
+            sl.calm = budget_.calmSec;
             sl.needSet = sl.marginSeen = sl.marginSkip = false;
             sl.marginTicks = 0;
             sl.marginExtra = 0;
@@ -3085,6 +3180,9 @@ private:
     int32_t resendLimit_{};
     bool toDeadline_{};  // BL-029: aooResendLimit -2
     bool adaptive_{};    // BL-013 C2
+    std::atomic<int> policy_{};  // C4: as asked for; policyIn_, budget_: in use (RX worker)
+    int policyIn_{-1};
+    P2Config::Adaptive::Budget budget_{};
     U aooCapacity_{};  // 4.5.5f: AOO sink audio queue (samples): whole blocks of its buffer
     OutageLog outages_;  // BL-010
     // 4.5.5e research fault injection (RX worker after start)

@@ -204,6 +204,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               adapt-trouble adapt-stop adapt-mixed adapt-hold-off adapt-often adapt-first adapt-drift
               first-late-256 first-late-128 first-late-64 first-late-join first-late-needed  # BL-031
               adapt-kept adapt-reuse adapt-account adapt-margin adapt-budget adapt-return
+              policy-same policy-late-256 policy-late-128 policy-late-64 policy-once-256 policy-once-128 policy-once-64 policy-step  # BL-013 C4
+              policy-switch policy-three policy-trouble-low policy-trouble-stability policy-stop-low policy-stop-stability
               resync-bursts-1024-128 resync-bursts-512-64 resync-bursts-512-128 resync-bursts-384-128  # BL-030
               resync-bursts-768-256 resync-bursts-768-128 resync-bursts-192-64 resync-bursts-long resync-twice
               resync-bursts-1024-128-adapt resync-bursts-512-64-adapt resync-bursts-1024-64-adapt resync-bursts-512-128-adapt

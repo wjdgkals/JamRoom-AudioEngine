@@ -260,7 +260,14 @@ struct FaultPlan {
     static void isBehind(void* d, bool yes) { static_cast<FaultPlan*>(d)->answer = yes; }
     bool lossByTime{};  // Rule::loss drawn by arrival time: the same blocks whatever else was resent
     std::deque<U> due;
+    // BL-013 C4: nothing passes in [stallAt, stallTo); then what waited comes
+    // one by one, `apartUs` apart, until the line has caught up.
+    U stallAt{}, stallTo{}, apartUs{};
     int pass(U now) {
+        if (stallTo && now >= g_t0 + stallAt && (now < g_t0 + stallTo || (!due.empty() && now < due.back()))) {
+            due.push_back(due.empty() ? g_t0 + stallTo : due.back() + apartUs);
+            return 2;
+        }
         if (answerUs && answer) {
             due.push_back(now + answerUs);
             return 2;
@@ -358,6 +365,7 @@ struct Sim {
     int resend{unset};                         // BL-029: P2Config::aooResendLimit (unset: default)
     bool perPeer{false};                       // BL-012 B2: P2Config::slackPerPeer
     bool adapt{false};                         // BL-013 C2: P2Config::adaptive
+    P2Config::Adaptive::Policy policy{P2Config::Adaptive::Policy::balanced};  // C4
     bool wakeTimes{false};                     // the RX step runs only when it asked to (rxWorker), not at every 50 us
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
     std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
@@ -400,7 +408,9 @@ static void make(Sim& s, unsigned slots) {
         if (const char* e = std::getenv("MDEV_REFILL")) c.steadyRefill = std::atoi(e) != 0;
         if (s.refill >= 0) c.steadyRefill = s.refill != 0;
         c.slackPerPeer = s.perPeer || std::getenv("MDEV_SLACK_PEER");
-        c.adaptive.on = s.adapt || std::getenv("MDEV_ADAPT");
+        c.adaptive.on = s.adapt;
+        c.adaptive.policy = s.policy;
+        if (const char* e = std::getenv("MDEV_ADAPT"); e && !s.adapt) (void)c.adaptive.set(e);
         if (s.pace) {
             c.txQuantum = c.block;
             for (auto n : q.dev->sizes) c.txQuantum = std::gcd(c.txQuantum, n);
@@ -5041,6 +5051,8 @@ int main(int argc, char** argv) {
         std::unique_ptr<Sim> s;
         std::vector<Outage> outages;
         U out{}, longest{}, filled{}, lasting{}, ends{}, waits{}, gaps{}, back{}, late{}, most{}, now{}, lost{}, played{}, silent{}, concealed{}, zeroed{}, from{};
+        U dropped{};        // C4: blocks dropped after a wait
+        double reserve{};   // C4: mean extra lead (ms) from 10.5 s on
         double bend{}, own{}, peak{};
         std::vector<std::pair<double, U>> extra;  // when it changed
         const std::vector<float>& z() const { return s->p[0].dev->left; }
@@ -5058,6 +5070,7 @@ int main(int argc, char** argv) {
         bool noise{};       // identification noise instead of the chord
         bool conceal{true};
         bool wake{};        // the RX step runs only when it asked to, as the real worker does
+        P2Config::Adaptive::Policy policy{P2Config::Adaptive::Policy::balanced};
         Event fine{};
         std::function<void(Sim&)> more{};
     };
@@ -5066,7 +5079,8 @@ int main(int argc, char** argv) {
         r.s = build(c.n);
         auto& s = *r.s;
         s.block = c.block; s.lead = c.block == 256 ? 2 : c.block == 128 ? 3 : 4; s.aooMs = c.block == 256 ? 10 : 5;
-        s.seconds = c.seconds; s.noRef = !c.noise; s.adapt = adapt; s.perPeer = true;  // off: the same waiting, but for the extra lead
+        s.seconds = c.seconds; s.noRef = !c.noise; s.adapt = adapt; s.policy = c.policy; s.perPeer = true;
+        if (const char* e = std::getenv("MDEV_BUDGET")) s.policy = P2Config::Adaptive::Policy(std::atoi(e));  // every scenario with this policy  // off: the same waiting, but for the extra lead
         s.sizes.assign(c.n, {c.block});
         if (!c.sizes.empty()) s.sizes[0] = c.sizes;
         s.p[0].rec.supplyHoldMs = c.hold;
@@ -5081,11 +5095,12 @@ int main(int argc, char** argv) {
         if (!c.noise) s.p[1].dev->gen = chord;
         for (std::size_t i = 0; i < c.n; ++i) { s.p[i].dev->ppm = i % 2 ? -c.ppm : c.ppm; s.p[i].dev->jitterUs = U(c.jitterMs * 1000); }
         mesh(s, c.n);
-        U last = 0, p0 = 0, s0 = 0, c0 = 0, z0 = 0;
+        U last = 0, p0 = 0, s0 = 0, c0 = 0, z0 = 0, sum = 0, looks = 0;
         s.fine = [&](double t, Sim& m) {
             const auto& p = m.p[0].eng->peerStats(0);
             if (const U x = p.extraNow; x != last) r.extra.push_back({t, last = x});
             if (!r.from && t >= 10.5) { r.from = m.p[0].dev->left.size(); p0 = p.framesPlayed; s0 = p.framesSilent; c0 = p.framesConcealed; z0 = p.framesZeroed; }
+            if (r.from) { sum += last; ++looks; }
             if (c.fine) c.fine(t, m);
         };
         std::vector<std::size_t> all(c.n);
@@ -5096,6 +5111,8 @@ int main(int argc, char** argv) {
         r.waits = p.waits; r.gaps = p.gaps; r.back = p.extraBack; r.late = p.lateDropped; r.most = p.extraMax; r.now = p.extraNow; r.lost = p.aooLost;
         r.played = p.framesPlayed - p0; r.silent = p.framesSilent - s0; r.concealed = p.framesConcealed - c0; r.zeroed = p.framesZeroed - z0;
         r.ends = e.session().outputEndCount(OutputEnd::noReadySources);
+        r.dropped = p.waitDropped;
+        r.reserve = looks ? double(sum) / double(looks) * c.block / 48 : 0;
         e.close();
         s.p[0].own.tick();
         for (const auto& o : s.p[0].own.outages)
@@ -5400,7 +5417,9 @@ int main(int argc, char** argv) {
     };
     // BL-010 R2: trouble while the reserve changes, more of it while the stream
     // comes back, Stop, and a participant that leaves meanwhile.
-    tests["adapt-trouble"] = [lateRun, lateLine, smooth, allAccounted] {
+    static constexpr const char* troubles[]{"policy-trouble-low", "adapt-trouble", "policy-trouble-stability"};
+    static constexpr const char* stops[]{"policy-stop-low", "adapt-stop", "policy-stop-stability"};
+    for (int k = 0; k < 3; ++k) tests[troubles[k]] = [lateRun, lateLine, smooth, allAccounted, k] {
         struct { const char* name; std::vector<Rule> rules; } const cases[]{
             {"late again while it grows", {{0, 11.003, 11.017, 2, 0}, {0, 11.03, 11.06, 2, 0}, {0, 11.07, 11.10, 2, 0}}},
             {"late again right after the wait", {{0, 11.003, 11.025, 2, 0}, {0, 11.027, 11.05, 2, 0}, {0, 11.052, 11.08, 2, 0}}},
@@ -5414,8 +5433,9 @@ int main(int argc, char** argv) {
                 c.block = block;
                 c.rules = x.rules;
                 c.seconds = x.rules.back().to > 20 ? 56 : 20;
+                c.policy = P2Config::Adaptive::Policy(k);
                 const auto a = lateRun(c, false), b = lateRun(c, true);
-                const std::string n = "adapt-trouble " + std::to_string(block) + ", " + x.name + ": ";
+                const std::string n = std::string(troubles[k]) + " " + std::to_string(block) + ", " + x.name + ": ";
                 lateLine(n + "off: ", a);
                 lateLine(n + "on: ", b);
                 expect(b.ends == 0 && b.lasting == 0 && b.out <= a.out && smooth(b) && allAccounted(b) && b.s->p[0].dev->overCeiling == 0, n + "heard again by itself, not out for longer than without, no step");
@@ -5423,14 +5443,15 @@ int main(int argc, char** argv) {
     };
     // Stop, a device fault, a lost lease, and the participant leaving, each
     // while the reserve grows, is handed back, and while the stream comes back.
-    tests["adapt-stop"] = [lateRun, lateLine] {
+    for (int k = 0; k < 3; ++k) tests[stops[k]] = [lateRun, lateLine, k] {
         const char* hows[]{"Stop", "device fault", "lease revoked", "leaves"};
         const char* whens[]{"while it waits", "while it is handed back", "while it comes back"};
         for (int when = 0; when < 3; ++when)
             for (int how = 0; how < 4; ++how) {
                 LateCase c;
-                c.rules = {{0, 11.003, 11.003 + (when == 2 ? 0.08 : 0.028), 2, 0}};
-                c.seconds = when == 1 ? 60 : 14;
+                c.rules = {{0, 11.003, 11.003 + (when == 2 ? 0.08 : k == 2 ? 0.038 : 0.028), 2, 0}};
+                c.policy = P2Config::Adaptive::Policy(k);
+                c.seconds = when == 1 ? (k == 2 ? 150 : 60) : 14;
                 U at = 0;
                 double since = 0;
                 bool recovered = false;
@@ -5454,7 +5475,7 @@ int main(int argc, char** argv) {
                 U sounding = 0, back = 0;
                 for (U i = at; i < until; ++i) sounding += z[i] != 0;
                 for (U i = until + sec(0.3); i < z.size(); ++i) back += z[i] != 0;
-                const std::string n = std::string("adapt-stop, ") + hows[how] + " " + whens[when] + ": ";
+                const std::string n = std::string(stops[k]) + ", " + hows[how] + " " + whens[when] + ": ";
                 lateLine(n, b);
                 std::printf("INFO %sat %.4f s, %llu frames sound after it, %llu later\n", n.c_str(), double(at) / 48000, (unsigned long long)sounding, (unsigned long long)back);
                 expect(at && sounding == 0 && (how != 0 || back > sec(0.9)), n + "silent from the next callback on, until an explicit Recover");
@@ -5952,6 +5973,211 @@ int main(int argc, char** argv) {
         run(*s, {0, 1, 2});
         std::printf("INFO goal-reuse: %.0f ppm when it left; queue of the next one %.0f frames, %.0f after 47 s\n", ppm, mean[0], mean[1]);
         expect(back && window == 4 && ppm > 100 && std::fabs(mean[0] - mean[1]) <= 16, "goal-reuse: the next participant's queue stays as it is");
+    };
+    // BL-013 C4 (docs/ADAPTIVE_BL013.md 9): one control, three budgets of delay.
+    using Policy = P2Config::Adaptive::Policy;
+    static constexpr Policy policies[]{Policy::lowLatency, Policy::balanced, Policy::stability};
+    static constexpr const char* policyNames[]{"low", "balanced", "stability"};
+    const auto lagOf = [](const Late& x, double from, double to) { return analyse(*x.s, 0, {1}, sec(from), sec(to)).src[0]; };
+    // Nothing late: `low` gives the same output as none, `stability` the same
+    // sound later by its floor. Both also with lost blocks.
+    tests["policy-same"] = [lateRun, lateLine, lagOf] {
+        for (const unsigned block : {256u, 128u, 64u})
+            for (const bool loss : {false, true}) {
+                LateCase c;
+                c.block = block;
+                c.seconds = 16;
+                c.noise = true;
+                c.ppm = 0;
+                if (loss) c.rules = {{0, 11, 12, 1, 0.05}};
+                const auto off = lateRun(c, false);
+                c.policy = Policy::lowLatency;
+                const auto low = lateRun(c, true);
+                c.policy = Policy::stability;
+                const auto safe = lateRun(c, true);
+                const std::string n = "policy-same " + std::to_string(block) + (loss ? ", loss: " : ": ");
+                lateLine(n + "stability: ", safe);
+                const auto w = lagOf(off, 12.5, 15.5), x = lagOf(safe, 12.5, 15.5);
+                const long floor = long((480 + block - 1) / block * block);
+                std::printf("INFO %sdelay %.1f, stability %.1f ms\n", n.c_str(), double(w.lag) / 48, double(x.lag) / 48);
+                expect(low.z() == off.z() && low.most == 0, n + "low latency: bit-identical output");
+                expect(clean(x) && x.lag == w.lag + floor && safe.now * block == U(floor) && safe.waits == 0 && safe.outages.empty() && safe.ends == 0, n + "stability: whole, later by the floor");
+                expect(safe.zeroed == off.zeroed, n + "stability: no more is lost");
+            }
+    };
+    // Uneven lateness: the larger the budget, the less time out.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["policy-late-" + std::to_string(block)] = [lateRun, lateLine, uneven, smooth, allAccounted, block] {
+            U out[4]{};
+            double reserve[4]{};
+            for (U seed = 1; seed <= 3; ++seed)
+                for (int k = -1; k < 3; ++k) {
+                    LateCase c;
+                    c.block = block;
+                    c.rules = uneven(seed, block == 64 ? 22 : 28);
+                    c.seconds = 24;
+                    if (k >= 0) c.policy = policies[k];
+                    const auto b = lateRun(c, k >= 0);
+                    const std::string n = "policy-late " + std::to_string(block) + ", " + std::to_string(seed) + ", " + (k < 0 ? "off" : policyNames[k]) + ": ";
+                    lateLine(n, b);
+                    out[k + 1] += b.out;
+                    reserve[k + 1] += b.reserve / 3;
+                    if (k >= 0) expect(b.ends == 0 && b.lasting == 0 && b.gaps == 0 && smooth(b) && allAccounted(b) && b.s->p[0].dev->overCeiling == 0, n + "the stream never stops, no step, all accounted");
+                }
+            std::printf("INFO policy-late %u: out %.1f / %.1f / %.1f / %.1f ms, mean reserve %.1f / %.1f / %.1f ms\n", block, double(out[0]) / 48, double(out[1]) / 48, double(out[2]) / 48, double(out[3]) / 48,
+                        reserve[1], reserve[2], reserve[3]);
+            expect(out[1] * 2 < out[0] && out[2] <= out[1] && out[3] < out[2], "policy-late " + std::to_string(block) + ": less time out with each larger budget");
+            expect(reserve[1] < reserve[2] && reserve[2] < reserve[3] && reserve[1] <= 6, "policy-late " + std::to_string(block) + ": and more delay");
+        };
+    // Late once: `low` is out as long as `balanced` and keeps at most its 5 ms
+    // of it if what waited comes at once; if it comes one by one, what has come
+    // when the next block must play decides: never more delay than `balanced`.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["policy-once-" + std::to_string(block)] = [lateRun, lateLine, lagOf, allAccounted, block] {
+            const double ms = block == 256 ? 31 : block == 128 ? 27 : 22;
+            const U keep = (240 + block - 1) / block;
+            for (const U apart : {U(0), U(150), U(400)}) {
+                U dropped = 0, more = 0;
+                for (int phase = 0; phase < (apart ? 4 : 1); ++phase) {
+                    LateCase c;
+                    c.block = block;
+                    c.seconds = apart ? 16 : 90;
+                    c.noise = true;
+                    c.ppm = 0;
+                    c.more = [=](Sim& s) { auto& f = *s.p[0].fault; f.stallAt = 11003000; f.stallTo = f.stallAt + U(ms * 1000) - U(phase) * s.block * 1000 / 192; f.apartUs = apart; };
+                    const auto a = lateRun(c, true);
+                    c.policy = Policy::lowLatency;
+                    const auto b = lateRun(c, true);
+                    const std::string n = "policy-once " + std::to_string(block) + ", " + std::to_string(apart) + " us apart, " + std::to_string(phase) + ": ";
+                    lateLine(n + "low: ", b);
+                    const auto was = lagOf(b, 9, 10.9), held = lagOf(b, 12, 15.5), other = lagOf(a, 12, 15.5);
+                    std::printf("INFO %sdelay %.1f, then low %.1f, balanced %.1f ms; dropped %llu\n", n.c_str(), double(was.lag) / 48, double(held.lag) / 48, double(other.lag) / 48, (unsigned long long)b.dropped);
+                    expect(a.outages.size() == 1 && b.outages.size() == 1 && b.out == a.out && b.gaps == 0 && allAccounted(b), n + "out as long as with the larger budget");
+                    expect(clean(was) && clean(held) && std::labs(other.lag - held.lag - long(b.dropped * block)) <= 8, n + "less delay by what was dropped");
+                    dropped += b.dropped;
+                    more += a.most - keep;
+                    if (apart) continue;
+                    const auto end = lagOf(b, 86, 89.5);
+                    std::printf("INFO %sat the end %.1f ms\n", n.c_str(), double(end.lag) / 48);
+                    expect(b.dropped == a.most - keep && held.lag <= was.lag + long(keep * block) + 8, n + "late by no more than its budget");
+                    expect(b.now == 0 && clean(end) && std::labs(end.lag - was.lag) <= std::max(long(block), 100L) + 8, n + "back at the delay before");
+                }
+                std::printf("INFO policy-once %u, %llu us apart: dropped %llu of %llu\n", block, (unsigned long long)apart, (unsigned long long)dropped, (unsigned long long)more);
+                if (apart == 150) expect(dropped > 0, "policy-once " + std::to_string(block) + ": also of what comes one by one");
+            }
+        };
+    // Late from now on, for good (another route): nothing is dropped again and
+    // again to get back under the budget. Also with callbacks of many blocks.
+    tests["policy-step"] = [lateRun, lateLine, lagOf] {
+        for (const auto& [block, big, ms] : {std::tuple<unsigned, unsigned, double>{256, 256, 30}, {128, 128, 25}, {64, 64, 20}, {128, 512, 25}, {64, 256, 20}, {128, 128, 12}})
+            for (int k = 0; k < 3; ++k) {
+                LateCase c;
+                c.block = block;
+                c.seconds = 45;
+                c.noise = true;
+                c.ppm = 0;
+                c.policy = policies[k];
+                c.more = [big = big](Sim& s) { s.sizes[1] = {big}; };
+                c.fine = [ms = ms](double t, Sim& m) { if (t >= 11) m.p[0].fault->delayUs = U(ms * 1000); };
+                const auto b = lateRun(c, true);
+                const std::string n = "policy-step " + std::to_string(big) + "/" + std::to_string(block) + ", " + std::to_string(int(ms)) + " ms, " + policyNames[k] + ": ";
+                lateLine(n, b);
+                const auto end = lagOf(b, 35, 44);
+                U later = 0;
+                for (const auto& o : b.outages) later += o.from > sec(12) ? o.frames : 0;
+                std::printf("INFO %sdropped %llu, out later %.1f ms\n", n.c_str(), (unsigned long long)b.dropped, double(later) / 48);
+                expect(b.ends == 0 && b.lasting == 0 && clean(end) && b.outages.size() <= 3 && b.out < sec(0.1), n + "heard again, whole");
+            }
+    };
+    // Changed while it plays, waits, hands back or is out: no stream restarts,
+    // nothing is cut, and each budget is reached.
+    tests["policy-switch"] = [lateRun, lateLine, lagOf, smooth] {
+        for (const unsigned block : {256u, 128u, 64u}) {
+            const std::string n = "policy-switch " + std::to_string(block) + ": ";
+            const U floor = (480 + block - 1) / block;
+            const auto change = [](std::vector<std::pair<double, Policy>> at) {
+                return [at, i = std::size_t(0)](double t, Sim& m) mutable { if (i < at.size() && t >= at[i].first) m.p[0].eng->setAdaptivePolicy(at[i++].second); };
+            };
+            LateCase c;  // nothing late: the floor is handed back, not heard
+            c.block = block;
+            c.noise = true;
+            c.ppm = 0;
+            c.seconds = 110;
+            for (const int occ : {3, 4}) {
+                c.policy = Policy::stability;
+                c.more = [occ](Sim& s) { s.occ = occ; };
+                c.fine = change({{12, Policy::lowLatency}});
+                const auto down = lateRun(c, true);
+                lateLine(n + "stability to low: ", down);
+                const auto before = lagOf(down, 9, 11.5), after = lagOf(down, 100, 109);
+                std::printf("INFO %sdelay %.1f, then %.1f ms\n", n.c_str(), double(before.lag) / 48, double(after.lag) / 48);
+                expect(down.outages.empty() && down.now == 0 && down.back == floor && clean(before) && clean(after) && std::labs(before.lag - after.lag - long(floor * block)) <= std::max(long(block), 100L) + 8, n + "stability to low: the floor goes, unheard");
+            }
+            c.more = nullptr;
+            c.policy = Policy::lowLatency;  // up: from the next outage on
+            c.seconds = 16;
+            c.rules = {{0, 13, 13.1, 1, 0}};
+            c.fine = change({{12, Policy::stability}});
+            const auto up = lateRun(c, true);
+            lateLine(n + "low to stability, out: ", up);
+            c.fine = nullptr;
+            const auto stays = lateRun(c, true);
+            const auto w = lagOf(stays, 13.6, 15.5), x = lagOf(up, 13.6, 15.5);
+            std::printf("INFO %sdelay after the outage without a change %.1f, with it the outage %.1f ms, clean %d\n", n.c_str(), double(w.lag) / 48, double(x.lag) / 48, int(clean(x)));
+            expect(up.outages.size() == 1 && up.now == floor && clean(x) && std::labs(x.lag - w.lag - long(floor * block)) <= 8, n + "low to stability: the floor is there after the next outage");
+            c.noise = false;  // back and forth every 37 ms through waits, an outage and its return
+            c.ppm = 30;
+            c.seconds = 16;
+            c.rules = {{0, 11.003, 11.03, 2, 0}, {0, 11.06, 11.09, 2, 0}, {0, 12, 12.09, 2, 0}, {0, 12.12, 12.145, 2, 0}, {0, 13, 13.03, 2, 0}};
+            std::vector<std::pair<double, Policy>> often;
+            for (int i = 0; i < 100; ++i) often.push_back({10.9 + 0.037 * i, policies[(i * 7 + i / 3) % 3]});
+            c.fine = change(often);
+            const auto mixed = lateRun(c, true);
+            const auto off = lateRun(c, false);
+            lateLine(n + "often: ", mixed);
+            lateLine(n + "often, off: ", off);
+            expect(mixed.ends == 0 && mixed.lasting == 0 && mixed.out <= off.out && smooth(mixed) && mixed.s->p[0].dev->overCeiling == 0, n + "often: out no longer than without, no step");
+        }
+    };
+    // Three: the one that is late alone is dropped from.
+    tests["policy-three"] = [lateRun, lateLine] {
+        for (int k = 0; k < 3; k += 2) {
+            LateCase c;
+            c.n = 3;
+            c.noise = true;
+            c.ppm = 0;
+            c.policy = policies[k];
+            c.rules = {{0, 11.003, 11.03, 2, 0}, {0, 13, 13.04, 2, 0}};
+            c.seconds = 18;
+            const auto b = lateRun(c, true);
+            const std::string n = std::string("policy-three, ") + policyNames[k] + ": ";
+            lateLine(n, b);
+            const auto& q = b.s->p[0].eng->peerStats(1);
+            const auto first = analyse(*b.s, 0, {1, 2}, sec(9), sec(10.9)), back = analyse(*b.s, 0, {1, 2}, sec(15), sec(17.5));
+            expect(q.waits == 0 && q.waitDropped == 0 && q.framesSilent == 0 && clean(back.src[1]) && back.src[1].lag == first.src[1].lag, n + "the other participant is heard whole, at its own delay");
+            expect(clean(back.src[0]) && b.waits > 0 && (k != 0 || b.dropped > 0), n + "the late one is heard again");
+        }
+    };
+    // Research, not in CTest: B block, J up to so many ms late, E apart (s).
+    tests["policy-sweep"] = [lateRun, lateLine, uneven, smooth, allAccounted] {
+        const unsigned block = unsigned(std::atoi(std::getenv("B")));
+        const double ms = std::atof(std::getenv("J"));
+        for (int k = -1; k < 3; ++k) {
+            U out = 0, n = 0, gaps = 0, dropped = 0, bad = 0;
+            double reserve = 0;
+            for (U seed = 1; seed <= 4; ++seed) {
+                LateCase c;
+                c.block = block;
+                c.rules = uneven(seed, ms, 38);
+                c.seconds = 40;
+                if (k >= 0) c.policy = policies[k];
+                const auto b = lateRun(c, k >= 0);
+                out += b.out; n += b.outages.size(); gaps += b.gaps; dropped += b.dropped; reserve += b.reserve / 4;
+                bad += !smooth(b) || !allAccounted(b) || b.ends || b.lasting;
+            }
+            std::printf("INFO policy-sweep %u, %.0f ms, %s: out %.1f ms, %llu times; streams ended %llu; mean reserve %.1f ms; dropped %llu; bad %llu\n", block, ms, k < 0 ? "off" : policyNames[k],
+                        double(out) / 48, (unsigned long long)n, (unsigned long long)gaps, reserve, (unsigned long long)dropped, (unsigned long long)bad);
+        }
     };
     // Research, not in CTest: mode MDEV_OCC over start phases, stalls and their distance.
     tests["goal-sweep"] = [goalRun, goalLine] {
