@@ -26,8 +26,9 @@
 ```
 id: BL-013 C4 재전송 대기(Level 3), 후보 456e2ab(기본 꺼짐)의 CI
 done: 구현, 독립 리뷰 1명의 결함(작업자 정지에 출력 잠김) 재현 뒤 수정, 문서(ADAPTIVE_BL013.md 10절)
-checkpoint: CI 결과를 기다린다. 앞 후보 ba0c978은 Windows multi F(churn_n4_r1, 6명)라 승격하지 않음. 기본 경로 출력은 1b20a70과 같아 회귀 근거는 없음
-next_command: 아래 표의 실행 확인. Linux 51823160064(TSan)가 끝나면 Linux CI를 새 후보로 시작: sanitizers, bridge, bench `30|256 128|direct bridge direct:adapt=stability bridge:adapt=stability`
+checkpoint: 로컬 결정적 370/370, 실시간 7/7, 새니타이저 보고 0(4개 시나리오씩), 꺼진 경로 186개 시나리오 출력 동일. Windows CI 전체 성공. Linux CI 진행 중
+baseline: 승격 보류. ba0c978은 Windows multi F(churn_n4_r1 1건, 6명). 기본 경로 출력은 1b20a70과 같아 회귀 근거는 없음
+next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51836039787/jobs
 open: 리뷰 뒤 수정분은 다시 독립 리뷰하지 않았다. APR-007 승인 대기
 next_task: BL-004(128 장시간 지연 변화) 또는 BL-024
 candidate_commit: 456e2ab
@@ -37,13 +38,14 @@ candidate_commit: 456e2ab
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 51823160064 | `2bfb6b0`(엔진 `ba0c978`) | sanitizers, bridge, multi, bench `30\|256 128\|direct bridge direct:adapt=stability bridge:adapt=low` | BL-013 C4 | 2026-12-25 17:38 |
-| Windows | 51832211877 | `fa05def`(엔진 `456e2ab`) | bridge, bench `30\|256 128\|direct bridge direct:adapt=stability bridge:adapt=stability` | BL-013 C4 재전송 대기 | 2026-12-25 |
+| Linux | 51836039787 | `230f313`(엔진 `456e2ab`) | sanitizers, bridge, bench `30\|256 128\|direct bridge direct:adapt=stability bridge:adapt=stability` | BL-013 C4 재전송 대기 | 2026-12-25 19:25 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-25 | Windows | 51832211877 | `fa05def`(엔진 `456e2ab`) | bridge, bench 30 s 256·128 direct·bridge, `adapt=stability` 끔·켬 | **전체 성공**(msvc, bridge. 벤치 8/8 P, 언더런 0). multi는 돌리지 않음(기본 경로 출력이 같음) |
+| 2026-12-25 | Linux | 51823160064 | `2bfb6b0`(엔진 `ba0c978`) | sanitizers, bridge, multi, bench 30 s | **전체 성공**(build-test, ASan/UBSan, TSan, multi 6명 포함, 벤치 8/8 P) |
 | 2026-12-25 | Windows | 51823162364 | `2bfb6b0`(엔진 `ba0c978`) | bridge, multi, bench 30 s | msvc, bridge 성공(8/8 P). multi **F**: 2~3명, 4명 120·600 s P. **`churn_n4_r1` F**(실제 데이터 부족 22.8 ms → 58.7 ms 끊김, 자동 재개, 잠금 0), 6명 F(`deadline` 잠금, BL-107), `gap100_n6`·`churn_n6` F |
 | 2026-12-25 | Linux | 51813131613 | `eccde5b`(엔진 `1b20a70`) | sanitizers(절반씩), bridge, multi, bench 30 s 256·128 direct·bridge, `occ=4` 끔·켬 | build-test, multi(6명 포함), ASan/UBSan, TSan 성공(보고 0, TSan 최대 62분). 벤치 7/8 P, 128 브릿지(기본 옵션) **F**(언더런 1, 원인 `wake` 2.67 ms, 출력 유지, BL-002) |
 | 2026-12-25 | Windows | 51810381835 | `e863902`(엔진 `1b20a70`) | bridge, bench 30 s 256·128 direct·bridge, `occ=4` 끔·켬 | **전체 성공**(msvc, bridge. 벤치 8/8 P, 언더런 0). BL-011 |
