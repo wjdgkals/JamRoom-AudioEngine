@@ -1,5 +1,5 @@
-state=held
-holder=run-20261225-0535
-started=2026-12-25T05:35:24Z
-heartbeat=2026-12-25T06:18:23Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261225-0535 2026-12-25T06:18:34Z BL-014 step 1 done (conceal, off by default), APR-006 waiting; Windows 51738274763 and Linux 51732443939 running; start Linux for ae79009 after the latter ends; next BL-013 C2
