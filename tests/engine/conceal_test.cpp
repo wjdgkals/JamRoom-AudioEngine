@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -88,13 +89,10 @@ std::vector<float> play(const std::vector<float>& x, const std::vector<Lost>& lo
         const std::size_t n = sizes[k % sizes.size()];
         while (written * block < pos + n) {
             const std::size_t a = written * block, b = a + block;
-            Hole hole{};
+            Holes holes{};
             while (l < lost.size() && lost[l].to <= a) ++l;
-            for (std::size_t m = l; m < lost.size() && lost[m].from < b; ++m) {
-                if (lost[m].from <= a) hole.to = unsigned(std::min(lost[m].to, b) - a);
-                else hole.from = unsigned(lost[m].from - a);
-            }
-            q->write(written, z.data() + a, !stopped || !stopped(written), 0, nullptr, Shortage::data, false, hole);
+            for (std::size_t m = l; m < lost.size() && lost[m].from < b; ++m) holes.add(int(std::max(lost[m].from, a) - a), int(std::min(lost[m].to, b) - a));
+            q->write(written, z.data() + a, !stopped || !stopped(written), 0, nullptr, Shortage::data, false, holes);
             ++written;
         }
         const auto r = q->read(pos, n, y.data() + pos, 0, &tail, shape);
@@ -103,7 +101,7 @@ std::vector<float> play(const std::vector<float>& x, const std::vector<Lost>& lo
     }
     return y;
 }
-std::vector<Lost> losses(std::size_t frames, unsigned block, unsigned offset, unsigned oneIn, unsigned seed) {
+std::vector<Lost> losses(std::size_t frames, unsigned block, unsigned offset, unsigned oneIn, unsigned seed) {  // block: the sender's
     std::vector<Lost> v;
     std::mt19937 rng(seed);
     for (std::size_t b = 4096 / block; (b + 2) * block < frames; ++b)
@@ -145,11 +143,11 @@ void quality() {
 
 void callbacks() {
     const auto x = instrument(0, 48000 * 3);
-    for (const unsigned block : {64u, 128u, 256u})
-        for (const unsigned offset : {0u, 1u, 37u, block - 1}) {
-            const auto lost = losses(x.size(), block, offset, 8, 3);
+    for (const auto& [block, sent] : {std::pair<unsigned, unsigned>{64, 64}, {128, 128}, {256, 256}, {256, 64}, {64, 256}, {1024, 64}})
+        for (const unsigned offset : {0u, 1u, 37u, sent - 1}) {
+            const auto lost = losses(x.size(), sent, offset, 8, 3);
             const auto a = play(x, lost, block, {block}, {64, 480}), b = play(x, lost, block, {48, 160, 1, 333, 96}, {64, 480});
-            const std::string n = "callbacks: " + std::to_string(block) + ", holes at +" + std::to_string(offset);
+            const std::string n = "callbacks: " + std::to_string(block) + ", sender " + std::to_string(sent) + ", holes at +" + std::to_string(offset);
             const std::size_t end = x.size() - 2048;
             expect(std::equal(a.begin(), a.begin() + long(end), b.begin()), n + ": bit-identical for every callback size");
             // Untouched beyond the cross-fade.
@@ -189,6 +187,35 @@ void limits() {
         expect(std::all_of(y.begin(), y.end(), [](float v) { return v == 0; }), "limits: silence stays silent");
         const auto z = play(x, {}, 256, {256}, {64, 480}, nullptr, [](U b) { return b < 50; });
         expect(std::all_of(z.begin(), z.begin() + 50 * 256, [](float v) { return v == 0; }), "limits: nothing before a stream has played");
+    }
+    // A sample that is no number stays where it is: it neither spreads nor
+    // takes the originals after it.
+    for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        auto b = instrument(0, 48000);
+        const auto lost = losses(b.size(), 64, 0, 2, 5);
+        std::size_t put = 0, seen = 0;
+        for (std::size_t k = 0; k < lost.size(); k += 7) b[lost[k].from - 1] = bad;
+        for (std::size_t i = 0; i < b.size() - 2048; ++i) {
+            bool gone = false;
+            for (const auto& l : lost) gone |= i >= l.from && i < l.to;
+            put += !std::isfinite(b[i]) && !gone;
+        }
+        const auto y = play(b, lost, 64, {64}, {64, 480});
+        for (std::size_t i = 0; i < y.size() - 2048; ++i) seen += !std::isfinite(y[i]);
+        expect(put > 10 && seen <= put, "limits: a non-finite sample does not spread");
+    }
+    // A stream whose first blocks are lost counts as heard, filled or not.
+    for (const unsigned conceal : {0u, 480u}) {
+        auto q = std::make_unique<FrameQueue>();
+        q->reset(64);
+        FrameQueue::Tail tail{};
+        std::vector<float> none(64, 0.f), out(64);
+        Holes all{};
+        all.add(0, 64);
+        q->write(0, none.data(), true, 0, nullptr, Shortage::data, true, all);
+        (void)q->read(0, 64, out.data(), 0, &tail, {64, conceal});
+        const auto r = q->read(64, 64, out.data(), 0, &tail, {64, conceal});
+        expect(tail.has && r.gapAt == 64, "limits: a gap right after a stream's first, lost block is recorded, conceal " + std::to_string(conceal));
     }
     // What was heard over 32 ms ago is gone.
     {

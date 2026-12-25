@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 
 namespace jamroom::audio::p2 {
 
@@ -23,10 +24,13 @@ public:
     static constexpr unsigned match = 256;               // frames compared
     static constexpr unsigned join = 64;                 // the step into the repeated cycle is spread over this many
 
-    // What the device was given: originals and filled frames alike.
+    // What the device was given: originals and filled frames alike. A sample
+    // that is no number must not spread from here (the core skips it), and one
+    // too small to hear would only make the search slow (denormals).
     void heard(const float* x, std::size_t n) noexcept {
         for (std::size_t i = 0; i < n; ++i) {
-            past_[at_] = x[i];
+            const float a = std::fabs(x[i]);
+            past_[at_] = a > 1e-9f && a <= std::numeric_limits<float>::max() ? x[i] : 0.f;
             at_ = at_ + 1 == memory ? 0 : at_ + 1;
         }
     }

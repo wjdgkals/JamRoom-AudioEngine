@@ -59,7 +59,7 @@
 | 정상 네트워크 | 전체 | `engine_vdev`, `engine_multi_*`, 실시간 벤치 |
 | 송신 작업자 순간 지연 | A, B | `txlate-stall`, `txlate-limit` |
 | 수신 작업자 순간 지연 | A, B | `slack-hold`, `slack-stall`, `slack-limit`, `slack-other`, `slot-wait`, `recover-*`(own worker) |
-| 패킷 손실 | D | `engine_recovery_*`(5 % 손실), `resend-loss-*`, `resend-three`, `resend-zeros` |
+| 패킷 손실 | D | `engine_recovery_*`(5 % 손실), `resend-loss-*`, `resend-three`, `resend-zeros`, 보완 `conceal-loss-*`, `conceal-sizes-*`, `conceal-mix-*`, `conceal-pair` |
 | 재전송 요청량, 모자란 대역폭 | D | `resend-load-*`, `resend-follows`, `resend-spell`, `resend-again` |
 | 패킷 순서 변경 | C, D | `resend-order`, `resend-needless` |
 | 네트워크 지터 | B, C, D | p2lat WAN 조건(4.5.5i), `recover-irregular-*`, `margin-hold-*`, `margin-advice-*` |
@@ -71,7 +71,7 @@
 | 장치를 연 직후(1 s) Recover | A | `early-recover`, 두 장치 동시 시작은 `refill-start` |
 | 짧은 통신 장애 | A, D | `pair-gap`, `pair-stall`, `hold-return`, `recover-256/128/64`, `engine_recovery_*` |
 | 장시간 통신 장애 | A, D | `hold-timeout`, `engine_recovery_*`(3 s) |
-| 복구 중 추가 장애 | A, D | `hold-repeat`, `recover-irregular-*` |
+| 복구 중 추가 장애 | A, D | `hold-repeat`, `recover-irregular-*`, `conceal-resync-*` |
 | 복구 중 사용자 Stop | A, D | `hold-stop`, `engine_recovery_*`(재동기 중 정지) |
 | 참가자 입장·퇴장 | 전체 | `engine_multi_*`, `hold-leave` |
 | 다른 참가자 장애가 정상 참가자에 미치는 영향 | A, D | `engine_recovery_*`, `slack-other`, `slot-wait`, `slot-limit` |

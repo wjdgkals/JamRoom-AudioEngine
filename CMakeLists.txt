@@ -194,6 +194,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     foreach(s gap1 gap2 gap5 gap10 gap50ms gap100ms gap500ms gap3s conceal1 conceal10 conceal500ms conceal-shape loss5
               conceal-loss-256 conceal-loss-256-slow conceal-loss-256-fast conceal-loss-128 conceal-loss-128-slow conceal-loss-128-fast  # BL-014
               conceal-loss-64 conceal-loss-64-slow conceal-loss-64-fast conceal-mix-256 conceal-mix-128 conceal-mix-64 conceal-pair
+              conceal-resync-256 conceal-resync-128 conceal-resync-64 conceal-resync-mix-256 conceal-resync-mix-128 conceal-resync-mix-64
+              conceal-sizes-64-256 conceal-sizes-128-256 conceal-sizes-256-128 conceal-sizes-256-64
               backlog multi lastone variable-gap allout silence silence-all reuse-gap stop-resync restart-gap
               lastone-plain pair-gap pair-stall pair-hold slack-hold slack-stall slack-limit slack-other guard-dose  # BL-001
               guard-step defaults  # APR-003

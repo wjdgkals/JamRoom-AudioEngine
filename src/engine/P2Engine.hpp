@@ -185,10 +185,16 @@ inline const char* shortageName(Shortage s) noexcept {
     return s == Shortage::data ? "data_short" : s == Shortage::falseUnderrun ? "false_underrun" : s == Shortage::missingBlock ? "missing_block" : "not_written";
 }
 
-// BL-014: the frames of a block that belong to lost blocks, [0, to) and
-// [from, block). A lost block seldom starts at a block boundary of the output.
-struct Hole {
-    unsigned to{0}, from{~0u};
+// BL-014: the frames of a block that belong to lost blocks, ascending. A lost
+// block seldom starts at a block boundary of the output, and it has the size
+// the sender uses.
+struct Holes {
+    struct Range { std::uint16_t from, to; };
+    std::array<Range, 8> at{};
+    unsigned n{};
+    void add(int from, int to) noexcept {
+        if (to > from && n < at.size()) at[n++] = {std::uint16_t(from), std::uint16_t(to)};
+    }
 };
 
 // ------------------------------------------------------------ frame queue
@@ -253,7 +259,7 @@ public:
     // Writer: PCM for output frames [b*B, (b+1)*B).
     // `ahead`: frames between the device's read position and this block's
     // start (queue occupancy at write time; 0 if late).
-    Write write(U b, const float* pcm, bool playing, U inc = 0, U* ahead = nullptr, Shortage why = Shortage::data, bool zeroed = false, Hole hole = Hole{}) noexcept {
+    Write write(U b, const float* pcm, bool playing, U inc = 0, U* ahead = nullptr, Shortage why = Shortage::data, bool zeroed = false, const Holes& holes = Holes{}) noexcept {
         const U pos = b * block_;
         const U consumed = consumed_.load(std::memory_order_acquire);
         if (ahead) *ahead = pos > consumed ? pos - consumed : 0;
@@ -267,7 +273,7 @@ public:
         s.playing = playing;
         s.why = why;
         s.zeroed = zeroed;
-        s.hole = hole;
+        s.holes = holes;
         s.word.store(word(b, inc, ready), std::memory_order_release);
         return Write::ok;
     }
@@ -291,11 +297,11 @@ public:
             U w = word(b, inc, ready);
             bool play = false;
             Shortage why = Shortage::notWritten;
-            Hole hole{};
+            Holes holes{};
             if (s.word.compare_exchange_strong(w, word(b, inc, reading), std::memory_order_acq_rel)) {
                 play = s.playing;
                 why = s.why;
-                hole = s.hole;
+                if (tail && shape.conceal) holes = s.holes;
                 r.zeroed += play && s.zeroed ? take : 0;
                 if (play) std::memcpy(out + done, s.pcm.data() + off, take * sizeof(float));
                 else std::fill(out + done, out + done + take, 0.f);
@@ -314,11 +320,18 @@ public:
                 }
                 if (shape.conceal) {
                     tail->gap = !play;
-                    const std::size_t lost = play ? std::clamp<std::size_t>(hole.to, off, off + take) - off : take;
-                    const std::size_t kept = play ? std::max(lost, std::clamp<std::size_t>(hole.from, off, off + take) - off) : take;
-                    fillMissing(*tail, out + done, lost, shape, r);
-                    keepOriginal(*tail, out + done + lost, kept - lost, shape, r);
-                    fillMissing(*tail, out + done + kept, take - kept, shape, r);
+                    tail->has |= play;
+                    std::size_t at = off;  // the block's frames up to here are done
+                    float* const x = out + done - off;
+                    if (!play) holes.n = 0;
+                    for (unsigned i = 0; i < holes.n; ++i) {
+                        const std::size_t from = std::clamp<std::size_t>(holes.at[i].from, at, off + take), to = std::clamp<std::size_t>(holes.at[i].to, from, off + take);
+                        keepOriginal(*tail, x + at, from - at, shape, r);
+                        fillMissing(*tail, x + from, to - from, shape, r);
+                        at = to;
+                    }
+                    if (play) keepOriginal(*tail, x + at, off + take - at, shape, r);
+                    else fillMissing(*tail, out + done, take, shape, r);
                 } else if (play) {
                     shapePlayed(*tail, out + done, take, shape, r);
                 } else {
@@ -358,7 +371,6 @@ private:
             const float w = float(shape.ramp - t.rampLeft + 1) / float(shape.ramp);
             x[i] = x[i] * w + t.fill.next() * (1.f - w);
         }
-        t.has = true;
         t.fill.heard(x, n);
     }
     static void fillMissing(Tail& t, float* x, std::size_t n, Shape shape, Read& r) noexcept {
@@ -378,7 +390,7 @@ private:
         bool playing{};  // written before the release store of `ready`
         Shortage why{};  // !playing: what the stream lacked
         bool zeroed{};   // a lost block
-        Hole hole{};     // BL-014: where the zeros are
+        Holes holes{};   // BL-014: where the zeros are
     };
     std::array<Slot, slots> slot_{};
     std::size_t block_{256};
@@ -1450,8 +1462,9 @@ private:
         U askN{};
         double askNeed{-1e9}, askCredit{askBurst}, probeAt{};
         bool askNow{};  // a request waits to be sent
-        U zeros{};      // lost blocks taken from AOO, not yet handed on
-        std::array<std::pair<int, int>, 2> holes{};  // BL-014: where they are, in frames from the next block's start
+        int zeros{};    // frames of lost blocks taken from AOO, less those handed on as `zeroed` blocks
+        std::array<std::pair<int, int>, 8> holes{};  // BL-014: where they are, in frames from the start of the sink's next output
+        unsigned holesN{};
         int32_t needSeq{};
         double needUs{}, marginMin{};
         U needSteps{}, marginTicks{};
@@ -1580,12 +1593,10 @@ private:
         sl.trimDue = false;
         if (trim) jamroom_aoo_discard(true);
         if (toDeadline_) jamroom_aoo_deadline(true);
-        (void)jamroom_aoo_zeroed();  // another slot's
-        int32_t at[4];
-        (void)jamroom_aoo_holes(at);
+        const JamroomHole* lost{};
+        (void)jamroom_aoo_holes(&lost);  // another slot's
         const bool playable = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
-        sl.zeros += U(jamroom_aoo_zeroed());  // two can be taken in one tick: the second is heard in the next
-        for (int j = 0, holes = jamroom_aoo_holes(at); j < holes; ++j) addHole(sl, at[j]);
+        for (int j = 0, taken = jamroom_aoo_holes(&lost); j < taken; ++j) addHole(sl, lost[j]);
         if (toDeadline_) sl.stats.givenUp.fetch_add(U(jamroom_aoo_deadline(false)), std::memory_order_relaxed);
         const auto why = playable ? Shortage::data : Shortage(jamroom_aoo_shortage());
         sl.stats.refills.fetch_add(jamroom_aoo_ratio_refill(false), std::memory_order_relaxed);
@@ -1617,14 +1628,16 @@ private:
         occupancy(sl, playing && playable, fill);
         if (cfg_.trimStart) watchSurplus(sl, playing && playable, fill);
         if (!playing) std::fill(pcm, pcm + cfg_.block, 0.f);
-        const bool zeroed = playing && sl.zeros;
-        sl.zeros = playing ? sl.zeros - zeroed : 0;
-        const auto hole = takeHole(sl, playing);
+        // Counted by whole blocks: one is `zeroed` once half a block is due.
+        // Two can be taken in one tick: the second is heard in the next.
+        const bool zeroed = playing && sl.zeros * 2 >= int(cfg_.block);
+        const Holes holes = playable ? takeHoles(sl) : Holes{};  // !playable: the sink kept its output
+        sl.zeros = playing ? sl.zeros - (zeroed ? int(cfg_.block) : 0) : holesDue(sl);
         sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
         sl.stats.playing.fetch_add(playing, std::memory_order_relaxed);
         if (trace_ && i == 0) trace_->log[trace::produced].add(trace::nowNs(), sl.k, trace_->produced.add(pcm, cfg_.block));
         U ahead = 0;
-        const auto w = sl.queue.write(sl.k + cfg_.lead, pcm, playing, sl.rxSeen, &ahead, why, zeroed, hole);
+        const auto w = sl.queue.write(sl.k + cfg_.lead, pcm, playing, sl.rxSeen, &ahead, why, zeroed, holes);
         if (w == FrameQueue::Write::ok) {
             sl.stats.aheadSum.fetch_add(ahead, std::memory_order_relaxed);
             sl.stats.aheadN.fetch_add(1, std::memory_order_relaxed);
@@ -1640,26 +1653,34 @@ private:
         aoo_sink_send(sl.sink);
         return playing;
     }
-    // BL-014: a lost block begins `at` frames into this tick's block. One frame
-    // more on either side: the resampler blends neighbours, and its ratio moves.
-    void addHole(Slot& sl, int at) noexcept {
-        const int from = at - 1, to = at + int(cfg_.block) + 1;
-        auto& h = sl.holes;
-        if (h[1].second > h[1].first && from <= h[1].second) h[1].second = to;
-        else { h[0] = h[1]; h[1] = {from, to}; }
+    // BL-014: a lost block is due `h.at` frames into the next output of this
+    // participant's sink. One frame more on either side: the resampler blends
+    // neighbours, and its ratio moves.
+    static void addHole(Slot& sl, const JamroomHole& h) noexcept {
+        sl.zeros += h.frames;
+        const int from = h.at - 1, to = h.at + h.frames + 1;
+        if (sl.holesN && from <= sl.holes[sl.holesN - 1].second) sl.holes[sl.holesN - 1].second = to;
+        else if (sl.holesN < sl.holes.size()) sl.holes[sl.holesN++] = {from, to};  // else: stays zeros
     }
-    // The part of the holes in this tick's block; the rest is due next tick.
-    Hole takeHole(Slot& sl, bool playing) noexcept {
-        Hole hole{};
+    // The holes in the block the sink has just given out; what is left of them
+    // is due in the next one, whether this one plays or not.
+    Holes takeHoles(Slot& sl) noexcept {
+        Holes in{};
         const int size = int(cfg_.block);
-        for (auto& h : sl.holes) {
-            if (!playing) h = {};
-            if (h.second <= h.first) continue;
-            if (h.first <= 0) hole.to = unsigned(std::clamp(h.second, int(hole.to), size));
-            else if (h.first < size) hole.from = std::min(hole.from, unsigned(h.first));
-            h = h.second > size ? std::pair{h.first - size, h.second - size} : std::pair{0, 0};
+        unsigned left = 0;
+        for (unsigned i = 0; i < sl.holesN; ++i) {
+            const auto [from, to] = sl.holes[i];
+            in.add(std::clamp(from, 0, size), std::clamp(to, 0, size));
+            if (to > size) sl.holes[left++] = {from - size, to - size};
         }
-        return hole;
+        sl.holesN = left;
+        return in;
+    }
+    // Frames of lost blocks still to come (without the extra frames).
+    static int holesDue(const Slot& sl) noexcept {
+        int n = 0;
+        for (unsigned i = 0; i < sl.holesN; ++i) n += std::max(0, sl.holes[i].second - 1 - std::max(0, sl.holes[i].first + 1));
+        return n;
     }
     void countCost(U since) noexcept {
         const U cost = clock_.now(clock_.data) - since;
@@ -1731,7 +1752,7 @@ private:
             sl.probeAt = 0;
             sl.askNow = false;
             sl.zeros = 0;
-            sl.holes = {};
+            sl.holesN = 0;
             sl.needSet = sl.marginSeen = sl.marginSkip = false;
             sl.marginTicks = 0;
             sl.marginExtra = 0;
@@ -1998,6 +2019,8 @@ private:
         if (sl.srcId < 0) return;
         if (aoo_sink_set_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_reset, nullptr, 0))
             sl.stats.resets.fetch_add(1, std::memory_order_relaxed);
+        sl.holesN = 0;  // the sink's output was emptied with its queue
+        sl.zeros = 0;
     }
     // One RX tick of one participant: playable = the AOO sink produced PCM.
     // Returns whether the block plays (only in `playing`).

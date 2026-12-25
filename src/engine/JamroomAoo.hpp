@@ -13,9 +13,14 @@ struct JamroomResend {
 };
 // The hooks for this thread (nullptr: none, AOO's own behaviour).
 void jamroom_aoo_resend(const JamroomResend* hooks) noexcept;
-// Blocks played as zeros because they never came, among those the last
-// aoo_sink_process() calls on this thread took; since the last call of this.
-int jamroom_aoo_zeroed() noexcept;
-// BL-014: where those blocks begin, in samples from the start of that
-// process() output, oldest first; returns how many since the last call of this.
-int jamroom_aoo_holes(std::int32_t (&at)[4]) noexcept;
+// BL-014: a block played as zeros because it never came, among those
+// aoo_sink_process() took on this thread: where it begins, in frames from the
+// start of that call's output, and how many frames it lasts there. The sender's
+// blocks need not have the size of the receiver's.
+struct JamroomHole {
+    std::int32_t at, frames;
+};
+inline constexpr int jamroomHolesMax = 64;
+// Those since the last call of this, oldest first (valid until the next
+// aoo_sink_process()); returns how many.
+int jamroom_aoo_holes(const JamroomHole** first) noexcept;

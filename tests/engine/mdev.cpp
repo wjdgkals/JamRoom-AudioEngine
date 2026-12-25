@@ -323,6 +323,7 @@ struct Part {
     std::vector<std::pair<double, double>> txStalls;  // BL-019: TX worker not run in [from, to) seconds
     std::vector<std::pair<double, double>> rxStalls;  // BL-012 B2: the same for the RX worker
     U rxNext{};                                       // Sim::wakeTimes: when it wakes next
+    unsigned block{};  // BL-014: its own network block (0: Sim::block)
     double hostPpm{};  // 4.5.5f: this participant's engine clock runs ppm fast against virtual time
     std::vector<float> ref;  // identification signal by its own input frame index
 };
@@ -383,7 +384,7 @@ static void make(Sim& s, unsigned slots) {
         q.dev->amp = q.amp;
         if (i < s.sizes.size() && !s.sizes[i].empty()) q.dev->sizes = s.sizes[i];
         P2Config c{};
-        c.block = s.block;
+        c.block = q.block ? q.block : s.block;
         if (s.legacy || std::getenv("MDEV_LEGACY")) c.previousDefaults();
         if (s.slack >= 0) c.leadSlack = s.slack != 0;
         if (s.txLate >= 0) c.txLateBlocks = unsigned(s.txLate);
@@ -4399,8 +4400,8 @@ int main(int argc, char** argv) {
     // BL-014 (docs/CONCEAL_BL014.md): a played chord to listener 0 with lost
     // blocks, three times under the same conditions: nothing lost, concealment
     // off, on. The first is what should have been heard.
-    struct Filled { std::unique_ptr<Sim> s; U gaps{}, lost{}, zeroed{}, played{}, held{}, concealed{}, refills{}, ends{}, holds{}, heldFrames{}, notReady{}; };
-    struct FillCase { unsigned block, lead; int aoo; double ppm; bool together{}; double lateMs{}; double loss{0.05}; };
+    struct Filled { std::unique_ptr<Sim> s; U gaps{}, lost{}, zeroed{}, played{}, held{}, concealed{}, refills{}, ends{}, holds{}, heldFrames{}, notReady{}, playedFrom11{}, from11{}; };
+    struct FillCase { unsigned block, lead; int aoo; double ppm; bool together{}; double lateMs{}; double loss{0.05}; unsigned sent{}; double until{14}; };
     const auto fillRun = [](const FillCase& c, bool lossy, bool on, unsigned n = 2) {
         Filled r;
         r.s = build(n);
@@ -4408,14 +4409,15 @@ int main(int argc, char** argv) {
         s.block = c.block; s.lead = c.lead; s.aooMs = c.aoo; s.noRef = true;
         s.sizes.assign(n, {c.block});
         if (c.together) { s.perPeer = s.trim = true; s.sizes[0] = {c.block, c.block / 2, 3 * c.block / 2}; }
-        s.seconds = 15;
+        s.seconds = c.until + 1;
+        s.p[1].block = c.sent;
         s.p[0].rec.supplyHoldMs = 500;
         s.p[0].rec.conceal = on;
         auto f = std::make_unique<FaultPlan>();
-        f->delayUs = 10000;
+        if (!(c.lateMs > 0)) f->delayUs = 10000;  // not together with hold rules (FaultPlan::release)
         f->lossByTime = true;
-        for (double t = 11.3; lossy && c.lateMs > 0 && t < 14; t += 0.7) f->rules.push_back({0, t, t + c.lateMs / 1000, 2, 0});
-        if (lossy && c.loss > 0) f->rules.push_back({0, 11.0, 14.0, 1, c.loss});
+        for (double t = 11.3; lossy && c.lateMs > 0 && t < c.until; t += 0.7) f->rules.push_back({0, t, t + c.lateMs / 1000, 2, 0});
+        if (lossy && c.loss > 0) f->rules.push_back({0, 11.0, c.until, 1, c.loss});
         s.p[0].fault = std::move(f);
         make(s, n - 1);
         for (std::size_t i = 0; i < n; ++i) s.p[i].dev->ppm = i % 2 ? c.ppm : -c.ppm;
@@ -4428,9 +4430,13 @@ int main(int argc, char** argv) {
         mesh(s, n);
         std::vector<std::size_t> all(n);
         for (std::size_t i = 0; i < n; ++i) all[i] = i;
+        U at11 = 0, frame11 = 0;
+        s.event = [&](double t, Sim& m) { if (!frame11 && t >= 11) { frame11 = m.p[0].dev->left.size(); at11 = m.p[0].eng->peerStats(0).framesPlayed; } };
         run(s, all);
         const auto& e = *s.p[0].eng;
         const auto& p = e.peerStats(0);
+        r.playedFrom11 = p.framesPlayed - at11;
+        r.from11 = frame11;
         r.gaps = p.gaps; r.lost = p.aooLost; r.zeroed = p.framesZeroed; r.played = p.framesPlayed; r.held = p.framesHeld; r.concealed = p.framesConcealed;
         r.refills = p.refills; r.notReady = p.notReady;
         r.ends = e.session().outputEndCount(OutputEnd::noReadySources); r.holds = e.session().supplyHolds(); r.heldFrames = e.session().supplyHeldFrames();
@@ -4465,6 +4471,63 @@ int main(int argc, char** argv) {
                 expect(bendOff > 100 * own && bendOn * 40 < bendOff && bendOn < 5 * own, n + "no step at either end of a lost block");
                 expect(errOn * 4 < errOff, n + "at least 6 dB nearer to what was sent");
             };
+    // The largest curvature of listener 0's output: a step of size s gives s.
+    const auto bends = [](const Filled& r, double from, double to) {
+        const auto& v = r.s->p[0].dev->left;
+        double m = 0;
+        for (U i = sec(from); i < sec(to); ++i) m = std::max(m, std::fabs(double(v[i + 1]) - 2 * double(v[i]) + double(v[i - 1])));
+        return m;
+    };
+    // A silent third participant keeps the output open, so that every gap of
+    // the chord is heard: with concealment nothing in it is a step. Interrupted
+    // every 0.7 s, some lost blocks lie across the end of a resync. And the
+    // frames counted as the sender's are those that are not zeros.
+    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}})
+        for (const bool together : {false, true})
+            tests[std::string("conceal-resync-") + (together ? "mix-" : "") + std::to_string(block)] = [fillRun, sameCounts, bends, block = block, lead = lead, aoo = aoo, together] {
+                const FillCase c{block, lead, aoo, together ? 60.0 : 0.0, together, 40, 0.1, 0, 41};
+                const auto off = fillRun(c, true, false, 3), on = fillRun(c, true, true, 3);
+                const double own = bends(on, 9, 10.9), left = bends(on, 11, 41.5), cut = bends(off, 11, 41.5);
+                const auto& y = off.s->p[0].dev->left;
+                U original = 0;
+                for (std::size_t i = off.from11; i < y.size(); ++i) original += y[i] != 0;
+                float peak = 0;
+                for (U i = sec(9); i < sec(10.9); ++i) peak = std::max(peak, std::fabs(y[i]));
+                // The two joints (into the repeated cycle, back into the original)
+                // spread a difference of at most twice the peak over 64 frames each.
+                const double joints = own + 4 * double(peak) / 64;
+                const std::string n = std::string("conceal-resync ") + (together ? "mix " : "") + std::to_string(block) + ": ";
+                std::printf("INFO %slost %llu, interruptions %llu, filled %.1f ms, bend %.4f (own %.4f, unfilled %.4f), not zero %llu frames, counted as original %llu\n", n.c_str(), (unsigned long long)on.lost, (unsigned long long)on.gaps,
+                            double(on.concealed) / 48, left, own, cut, (unsigned long long)original, (unsigned long long)off.playedFrom11);
+                expect(on.gaps > 30 && on.ends == 0 && sameCounts(on, off), n + "the same interruptions and losses");
+                expect(left <= joints && left * 10 < cut, n + "no step anywhere");
+                // A lost block has a frame at its edge that the resampler blends.
+                expect(off.playedFrom11 <= original + 3 * block && original <= off.playedFrom11 + off.lost + 3 * block, n + "only what is not zero counts as original");
+            };
+    // The sender's blocks have another size than the receiver's.
+    for (const auto& [sent, block, lead, aoo] : {std::tuple<unsigned, unsigned, unsigned, int>{64, 256, 2, 10}, {128, 256, 2, 10}, {256, 128, 4, 10}, {256, 64, 8, 10}})
+        tests["conceal-sizes-" + std::to_string(sent) + "-" + std::to_string(block)] = [fillRun, sameCounts, bends, sent = sent, block = block, lead = lead, aoo = aoo] {
+            const FillCase c{block, lead, aoo, 0, false, 0, 0.05, sent};
+            const auto off = fillRun(c, true, false, 3), on = fillRun(c, true, true, 3);
+            const auto &y = off.s->p[0].dev->left, &z = on.s->p[0].dev->left;
+            U holes = 0, zeros = 0, replaced = 0, unfilled = 0;
+            for (U i = sec(11); i < sec(14.5);) {
+                U j = i;
+                while (y[j] == 0) ++j;
+                if (j - i < 32) { replaced += z[i] != y[i]; ++i; continue; }
+                ++holes;
+                zeros += j - i;
+                for (U k = i; k < std::min(j, i + 470); ++k) unfilled += z[k] == 0;
+                i = j + 66;  // the cross-fade
+            }
+            const std::string n = "conceal-sizes " + std::to_string(sent) + " to " + std::to_string(block) + ": ";
+            const double own = bends(on, 9, 10.9), left = bends(on, 11, 14.5);
+            std::printf("INFO %slost %llu, holes %llu, zeros %llu frames (counted %llu), left unfilled %llu, originals replaced %llu, bend %.4f (own %.4f)\n", n.c_str(), (unsigned long long)on.lost, (unsigned long long)holes,
+                        (unsigned long long)zeros, (unsigned long long)on.zeroed, (unsigned long long)unfilled, (unsigned long long)replaced, left, own);
+            expect(holes > 5 && sameCounts(on, off), n + "the same blocks count as lost");
+            expect(unfilled <= holes && replaced <= 2 * holes && left < 5 * own, n + "filled where there is no original, and only there");
+            expect(std::llabs((long long)on.zeroed - (long long)zeros) <= (long long)block, n + "zeros counted by their length");
+        };
     // With clock differences, uneven callbacks, the queue options, loss and
     // late data together.
     for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}})
