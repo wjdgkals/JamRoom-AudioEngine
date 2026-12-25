@@ -199,6 +199,11 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               fill-return-256 fill-return-128 fill-return-64 fill-repeat fill-long fill-stop fill-fault fill-revoke fill-leave  # APR-006
               fill-again fill-variable fill-both fill-options fill-flap fill-rate fill-restart
               fill-takeover fill-budget fill-account
+              adapt-late-256 adapt-late-128 adapt-late-64 adapt-once-256-25 adapt-once-128-20 adapt-once-128-30  # BL-013 C2, BL-010 R2
+              adapt-once-64-14 adapt-once-64-20 adapt-long adapt-lost adapt-same adapt-ramp adapt-again adapt-three
+              adapt-trouble adapt-stop adapt-mixed adapt-hold-off
+              resync-bursts-1024-128 resync-bursts-512-64 resync-bursts-512-128  # BL-030
+              resync-bursts-1024-128-adapt resync-bursts-512-64-adapt resync-bursts-1024-64-adapt resync-bursts-512-128-adapt
               backlog multi lastone variable-gap allout silence silence-all reuse-gap stop-resync restart-gap
               lastone-plain pair-gap pair-stall pair-hold slack-hold slack-stall slack-limit slack-other guard-dose  # BL-001
               guard-step defaults  # APR-003

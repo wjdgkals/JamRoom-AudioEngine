@@ -59,7 +59,7 @@ jobs:
       - name: Build (core, AOO, P2 engine, tests, p2dev, WASAPI adapter, p2win)
         run: cmake --build build --config Release --parallel 2 2>&1 | Tee-Object build.log; exit $LASTEXITCODE
       - name: Audio Core, device layer and deterministic P2 tests
-        run: ctest --test-dir build -C Release -LE "realtime|windows-juce|long" --output-on-failure --timeout 600 2>&1 | Tee-Object ctest.log; exit $LASTEXITCODE
+        run: ctest --test-dir build -C Release -LE "realtime|windows-juce|long" --output-on-failure --parallel 4 --timeout 600 2>&1 | Tee-Object ctest.log; exit $LASTEXITCODE
       - name: JUCE WASAPI adapter tests (scripted backend; endpoint names only, no device opened)
         run: ctest --test-dir build -C Release -L windows-juce -V --timeout 60 2>&1 | Tee-Object juce.log; exit $LASTEXITCODE
       - name: Real-time AOO UDP loopback (synthetic PCM, virtual devices)

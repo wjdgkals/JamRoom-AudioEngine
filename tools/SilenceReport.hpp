@@ -105,6 +105,9 @@ inline void losses(const char* name, const P2Engine& e) {
                     (ull)p.aooLost.load(), (ull)p.givenUp.load(), double(p.framesZeroed.load()) / 48, double(p.framesPlayed.load()) / 48,
                     double(p.framesConcealed.load()) / 48, double(p.framesSilent.load()) / 48, (ull)p.resendAsked.load(),
                     (ull)p.resendCame.load(), (ull)(p.aooResent.load() + p.aooReordered.load()));
+        if (p.waits.load() || p.lateDropped.load())  // BL-013 C2, BL-010 R2 (adapt=1)
+            std::printf("margin_reserve peer=%s slot=%u extra_blocks=%llu extra_max=%llu waits=%llu wait_blocks=%llu of_them_lost=%llu handed_back=%llu late_dropped=%llu\n", name, i, (ull)p.extraNow.load(),
+                        (ull)p.extraMax.load(), (ull)p.waits.load(), (ull)p.waitBlocks.load(), (ull)p.waitLost.load(), (ull)p.extraBack.load(), (ull)p.lateDropped.load());
     }
 }
 

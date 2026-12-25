@@ -77,6 +77,15 @@
 # (report only; it can lie in the middle, because the resampler still holds
 # samples of the block before).
 #
+# BL-013 C2, sink.cpp: jamroom_aoo_attempt() on the thread (off by default)
+# makes process() return without playing, and without ending the stream, when it
+# has too little for the block: nothing it has read is lost, and the caller may
+# ask for the same block again (`again`: the time filter has seen its tag).
+# jamroom_aoo_room(): blocks the queue of a source set up on this thread holds
+# beyond nbuffers + 8 (default 0). All that came late at once must fit, and
+# fewer lost blocks than that keep their place in time: AOO does not empty the
+# queue and pad it anew.
+#
 # The fetched tree stays as verified by its manifest; the patched copy of
 # source.cpp is written to the build tree and compiled instead. The
 # configure fails if the original text is not found exactly once.
@@ -218,8 +227,13 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     # The overrun path counted the queue after emptying it: no loss was reported.
     jae_aoo_replace("                blockqueue_.clear();\n                ack_list_.clear();\n"
                     "                streamstate_.add_lost(blockqueue_.size()); // JamRoom APR-005\n                blockqueue_.clear();\n                ack_list_.clear();\n")
+    jae_aoo_replace("        // buffer ran out -> push \"stop\" event\n" "        if (jamroomAttempt) return false; // JamRoom BL-013\n        // buffer ran out -> push \"stop\" event\n")
+    jae_aoo_replace("    double error;\n    auto state = timer_.update(t, error);\n    \n   \n    if (state == timer::state::reset){"
+                    "    double error;\n    auto state = jamroomAgain ? timer::state::ok : timer_.update(t, error); // JamRoom BL-013\n    if (jamroomAgain) {} else if (state == timer::state::reset){")
+    jae_aoo_replace("blockqueue_.resize(nbuffers + 8);" "blockqueue_.resize(nbuffers + 8 + jamroomRoom); // JamRoom BL-013:")
     # The switches: before the function that uses them, outside any namespace.
     string(PREPEND text "#include \"JamroomAoo.hpp\"\nstatic constexpr int32_t jamroomMark = 1 << 20; // JamRoom APR-005\nstatic thread_local int jamroomHoles = 0; // BL-014\nstatic thread_local JamroomHole jamroomHole[jamroomHolesMax];\nstatic int32_t jamroomTake(int32_t channel, int32_t at, double frames) noexcept { if (channel < jamroomMark) return channel; if (jamroomHoles < jamroomHolesMax) jamroomHole[jamroomHoles++] = { at, (int32_t)(frames + 0.5) }; return channel - jamroomMark; }\nint jamroom_aoo_holes(const JamroomHole** first) noexcept { const int n = jamroomHoles; *first = jamroomHole; jamroomHoles = 0; return n; }\nstatic thread_local const JamroomResend* jamroomHooks = nullptr;\nvoid jamroom_aoo_resend(const JamroomResend* h) noexcept { jamroomHooks = h; }\nstatic bool jamroomMayAsk(int32_t seq) noexcept { return !jamroomHooks || jamroomHooks->may(jamroomHooks->data, seq); }\nstatic void jamroomAsked(int32_t seq) noexcept { if (jamroomHooks) jamroomHooks->asked(jamroomHooks->data, seq); }\n")
+    string(PREPEND text "static thread_local bool jamroomAttempt = false, jamroomAgain = false; // JamRoom BL-013\nvoid jamroom_aoo_attempt(bool on, bool again) noexcept { jamroomAttempt = on; jamroomAgain = again; }\nstatic thread_local int jamroomRoom = 0;\nvoid jamroom_aoo_room(int blocks) noexcept { jamroomRoom = blocks; }\n")
     string(PREPEND text "static thread_local bool jamroomDiscard = false; // JamRoom BL-012\nbool jamroom_aoo_discard(bool on) noexcept { const bool was = jamroomDiscard; jamroomDiscard = on; return was; }\n")
     string(PREPEND text "static thread_local bool jamroomRatioRefill = false, jamroomRefilled = false; // JamRoom APR-002\nbool jamroom_aoo_ratio_refill(bool on) noexcept { const bool did = jamroomRefilled; jamroomRefilled = false; jamroomRatioRefill = on; return did; }\n")
     string(PREPEND text "static thread_local int jamroomShortage = 0; // JamRoom APR-004\nint jamroom_aoo_shortage() noexcept { return jamroomShortage; }\n")

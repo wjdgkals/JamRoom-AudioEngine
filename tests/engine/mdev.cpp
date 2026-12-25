@@ -355,6 +355,7 @@ struct Sim {
     static constexpr int unset = -100;
     int resend{unset};                         // BL-029: P2Config::aooResendLimit (unset: default)
     bool perPeer{false};                       // BL-012 B2: P2Config::slackPerPeer
+    bool adapt{false};                         // BL-013 C2: P2Config::adaptive
     bool wakeTimes{false};                     // the RX step runs only when it asked to (rxWorker), not at every 50 us
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
     std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
@@ -396,6 +397,7 @@ static void make(Sim& s, unsigned slots) {
         if (const char* e = std::getenv("MDEV_REFILL")) c.steadyRefill = std::atoi(e) != 0;
         if (s.refill >= 0) c.steadyRefill = s.refill != 0;
         c.slackPerPeer = s.perPeer || std::getenv("MDEV_SLACK_PEER");
+        c.adaptive.on = s.adapt || std::getenv("MDEV_ADAPT");
         if (s.pace) {
             c.txQuantum = c.block;
             for (auto n : q.dev->sizes) c.txQuantum = std::gcd(c.txQuantum, n);
@@ -495,6 +497,13 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
             if (s.event) s.event(t, s);
         }
         vnow += 50;
+    }
+    if (std::getenv("MDEV_HASH")) {  // to compare builds: every sample every participant was given
+        U h = 1469598103934665603ull, n = 0;
+        for (auto& q : s.p)
+            for (const auto* v : {&q.dev->left, &q.dev->right})
+                for (const float x : *v) { std::uint32_t b; std::memcpy(&b, &x, 4); h = (h ^ b) * 1099511628211ull; ++n; }
+        std::printf("HASH %016llx %llu\n", (unsigned long long)h, (unsigned long long)n);
     }
     if (s.noRef) return;  // 4.5.5f windowed runs build their references per window
     const U total = s.frame() + 48000;
@@ -4998,6 +5007,377 @@ int main(int argc, char** argv) {
         expect(hold.filled == 0 && hold.holds == 1, "fill-options: a hold alone is silent");
         const P2Config d{};
         expect(!d.recovery.conceal && d.recovery.supplyHoldMs == 0, "fill-options: both are off by default");
+    };
+
+    // BL-013 C2 and BL-010 R2 (docs/ADAPTIVE_BL013.md 7): late data at listener
+    // 0 with the extra lead off and on; concealment and hold on in both.
+    struct Late {
+        std::unique_ptr<Sim> s;
+        std::vector<Outage> outages;
+        U out{}, longest{}, filled{}, lasting{}, ends{}, waits{}, gaps{}, back{}, late{}, most{}, now{}, lost{}, played{}, silent{}, concealed{}, zeroed{}, from{};
+        double bend{}, own{}, peak{};
+        std::vector<std::pair<double, U>> extra;  // when it changed
+        const std::vector<float>& z() const { return s->p[0].dev->left; }
+    };
+    struct LateCase {
+        unsigned block{128};
+        std::vector<Rule> rules{};
+        double seconds{20};
+        double ppm{30};
+        unsigned n{2};
+        unsigned hold{500};
+        std::vector<unsigned> sizes{};
+        std::vector<std::pair<double, double>> rx{};
+        double jitterMs{};
+        bool noise{};       // identification noise instead of the chord
+        Event fine{};
+        std::function<void(Sim&)> more{};
+    };
+    const auto lateRun = [chord](const LateCase& c, bool adapt) {
+        Late r;
+        r.s = build(c.n);
+        auto& s = *r.s;
+        s.block = c.block; s.lead = c.block == 256 ? 2 : c.block == 128 ? 3 : 4; s.aooMs = c.block == 256 ? 10 : 5;
+        s.seconds = c.seconds; s.noRef = !c.noise; s.adapt = adapt; s.perPeer = true;  // off: the same waiting, but for the extra lead
+        s.sizes.assign(c.n, {c.block});
+        if (!c.sizes.empty()) s.sizes[0] = c.sizes;
+        s.p[0].rec.supplyHoldMs = c.hold;
+        s.p[0].rec.conceal = true;
+        s.p[0].fault = std::make_unique<FaultPlan>();
+        s.p[0].fault->lossByTime = true;
+        s.p[0].fault->rules = c.rules;
+        s.p[0].rxStalls = c.rx;
+        if (c.more) c.more(s);
+        make(s, c.n - 1);
+        if (!c.noise) s.p[1].dev->gen = chord;
+        for (std::size_t i = 0; i < c.n; ++i) { s.p[i].dev->ppm = i % 2 ? -c.ppm : c.ppm; s.p[i].dev->jitterUs = U(c.jitterMs * 1000); }
+        mesh(s, c.n);
+        U last = 0, p0 = 0, s0 = 0, c0 = 0, z0 = 0;
+        s.fine = [&](double t, Sim& m) {
+            const auto& p = m.p[0].eng->peerStats(0);
+            if (const U x = p.extraNow; x != last) r.extra.push_back({t, last = x});
+            if (!r.from && t >= 10.5) { r.from = m.p[0].dev->left.size(); p0 = p.framesPlayed; s0 = p.framesSilent; c0 = p.framesConcealed; z0 = p.framesZeroed; }
+            if (c.fine) c.fine(t, m);
+        };
+        std::vector<std::size_t> all(c.n);
+        for (std::size_t i = 0; i < c.n; ++i) all[i] = i;
+        run(s, all);
+        auto& e = *s.p[0].eng;
+        const auto& p = e.peerStats(0);
+        r.waits = p.waits; r.gaps = p.gaps; r.back = p.extraBack; r.late = p.lateDropped; r.most = p.extraMax; r.now = p.extraNow; r.lost = p.aooLost;
+        r.played = p.framesPlayed - p0; r.silent = p.framesSilent - s0; r.concealed = p.framesConcealed - c0; r.zeroed = p.framesZeroed - z0;
+        r.ends = e.session().outputEndCount(OutputEnd::noReadySources);
+        e.close();
+        s.p[0].own.tick();
+        for (const auto& o : s.p[0].own.outages)
+            if (o.heard && o.from >= sec(10.5)) {
+                r.outages.push_back(o);
+                r.out += o.frames; r.filled += o.filled; r.lasting += o.lasting();
+                r.longest = std::max(r.longest, o.frames);
+            }
+        const auto& z = r.z();
+        const auto b2 = [&](U i) { return std::fabs(double(z[i + 1]) - 2 * double(z[i]) + double(z[i - 1])); };
+        for (U i = sec(9); i < sec(10.5); ++i) { r.own = std::max(r.own, b2(i)); r.peak = std::max(r.peak, double(std::fabs(z[i]))); }
+        U where = 0;
+        for (U i = sec(10.5); i + 1 < z.size(); ++i)
+            if (b2(i) > r.bend) { r.bend = b2(i); where = i; }
+        if (std::getenv("MDEV_WHERE")) {
+            std::printf("WHERE %.5f (frame %llu, %llu in its block) bend %.4f:", double(where) / 48000, (unsigned long long)where, (unsigned long long)(where % c.block), r.bend);
+            for (U i = where - 4; i < where + 5; ++i) std::printf(" %.4f", double(z[i]));
+            std::printf("\n");
+            for (const auto& [at, x] : r.extra) std::printf("  extra %.5f %llu\n", at, (unsigned long long)x);
+            for (const auto& o : s.p[0].own.outages) std::printf("  out %.5f %llu frames, why %d\n", double(o.from) / 48000, (unsigned long long)o.frames, int(o.why));
+        }
+        return r;
+    };
+    const auto lateLine = [](const std::string& n, const Late& r) {
+        std::printf("INFO %sout %zu times, %.1f ms in all, longest %.1f, filled %.1f, lasting %llu; waited %llu, gaps %llu; extra blocks: most %llu, handed back %llu, now %llu; late blocks dropped %llu; bend %.4f (own %.4f)\n", n.c_str(), r.outages.size(), double(r.out) / 48,
+                    double(r.longest) / 48, double(r.filled) / 48, (unsigned long long)r.lasting, (unsigned long long)r.waits, (unsigned long long)r.gaps, (unsigned long long)r.most, (unsigned long long)r.back,
+                    (unsigned long long)r.now, (unsigned long long)r.late, r.bend, r.own);
+    };
+    // No joint makes a step: conceal-resync's bound.
+    const auto smooth = [](const Late& r) { return r.bend <= r.own + 4 * r.peak / 64; };
+    const auto allAccounted = [](const Late& r) {
+        const U sum = r.played + r.silent + r.concealed, all = r.z().size() - r.from;
+        if (sum != all) std::printf("INFO not accounted: %lld of %llu\n", (long long)(all - sum), (unsigned long long)all);
+        // Lost blocks are counted a frame wider on either side (addHole).
+        return sum == all || (sum > all && sum - all <= 4 * r.lost);
+    };
+    const auto uneven = [](U seed, double ms, double until = 21) {  // up to `ms` late, 0.1 to 1 s apart
+        std::vector<Rule> v;
+        U x = seed * 7919 + 13;
+        const auto next = [&x] { x = x * 6364136223846793005ull + 1442695040888963407ull; return double((x >> 33) % 100000) / 100000; };
+        for (double t = 11 + next(); t < until; t += 0.1 + 0.9 * next()) v.push_back({0, t, t + ms * next() / 1000, 2, 0});
+        return v;
+    };
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["adapt-late-" + std::to_string(block)] = [lateRun, lateLine, uneven, smooth, allAccounted, block] {
+            U off = 0, on = 0, offN = 0, onN = 0;
+            const double ms = block == 64 ? 20 : 28;
+            for (U seed = 1; seed <= 4; ++seed) {
+                LateCase c;
+                c.block = block;
+                c.rules = uneven(seed, ms);
+                c.seconds = 24;
+                const auto a = lateRun(c, false), b = lateRun(c, true);
+                const std::string n = "adapt-late " + std::to_string(block) + ", " + std::to_string(seed) + ": ";
+                lateLine(n + "off: ", a);
+                lateLine(n + "on: ", b);
+                off += a.out; on += b.out; offN += a.outages.size(); onN += b.outages.size();
+                expect(b.ends == 0 && b.lasting == 0 && b.gaps == 0 && smooth(b), n + "the stream never stops, no step");
+                expect(allAccounted(b), n + "original, blended in, filled and silent frames add up");
+            }
+            std::printf("INFO adapt-late %u: out %.1f -> %.1f ms, %llu -> %llu times\n", block, double(off) / 48, double(on) / 48, (unsigned long long)offN, (unsigned long long)onN);
+            expect(offN >= 5 && on * 4 < off && onN <= offN, "adapt-late " + std::to_string(block) + ": less than a quarter of the time without sound");
+        };
+    // Late once: out for as long as it is too late and no longer, nothing is
+    // lost. Then the reserve is handed back: the delay goes back slowly, by
+    // resampling only.
+    for (const auto& [block, ms] : {std::pair<unsigned, double>{256, 25}, {128, 20}, {128, 30}, {64, 14}, {64, 20}})
+        tests["adapt-once-" + std::to_string(block) + "-" + std::to_string(int(ms))] = [lateRun, lateLine, block, ms] {
+            LateCase c;
+            c.block = block;
+            c.rules = {{0, 11.003, 11.003 + ms / 1000, 2, 0}};
+            c.seconds = 160;
+            c.noise = true;
+            c.ppm = 0;
+            const auto b = lateRun(c, true);
+            c.seconds = 14;
+            const auto a = lateRun(c, false);
+            const std::string n = "adapt-once " + std::to_string(block) + ", " + std::to_string(int(ms)) + " ms: ";
+            lateLine(n + "off: ", a);
+            lateLine(n + "on: ", b);
+            const auto at = [&](double from, double to) { return analyse(*b.s, 0, {1}, sec(from), sec(to)).src[0]; };
+            const auto was = at(9, 10.9), held = at(12, 30), end = at(157, 159.5);
+            std::printf("INFO %sdelay %.1f, %.1f, %.1f ms\n", n.c_str(), double(was.lag) / 48, double(held.lag) / 48, double(end.lag) / 48);
+            expect(a.outages.size() == 1 && b.outages.size() == 1 && b.waits == 1 && b.gaps == 0 && b.out * 3 < a.out * 2 && b.out == b.most * block, n + "out only for the blocks that were too late");
+            expect(clean(was) && clean(held) && std::labs(held.lag - was.lag - long(b.most * block)) <= 8, n + "later by just that, whole");
+            expect(b.now == 0 && b.back == b.most && b.s->p[0].eng->peerStats(0).guardActs == 1 && clean(end) && std::labs(end.lag - was.lag) <= long(block) + 8, n + "back at the delay before, by one dose");
+        };
+    // Longer than the reserve can grow, or simply lost: out no longer than
+    // without it, and back at the delay before (BL-010 R2), whatever came late.
+    tests["adapt-long"] = [lateRun, lateLine] {
+        for (const auto& [block, ms, mode] : {std::tuple<unsigned, double, int>{256, 80, 2}, {128, 60, 2}, {128, 300, 2}, {64, 60, 2}, {128, 60, 1}, {64, 300, 1}}) {
+            LateCase c;
+            c.block = block;
+            c.rules = {{0, 11.003, 11.003 + ms / 1000, mode, 0}};
+            c.seconds = 16;
+            c.noise = true;
+            c.ppm = 0;
+            const auto a = lateRun(c, false), b = lateRun(c, true);
+            const std::string n = "adapt-long " + std::to_string(block) + ", " + std::to_string(int(ms)) + (mode == 1 ? " ms lost: " : " ms: ");
+            lateLine(n + "off: ", a);
+            lateLine(n + "on: ", b);
+            const auto lag = [](const Late& x, double from, double to) { return analyse(*x.s, 0, {1}, sec(from), sec(to)).src[0]; };
+            const auto was = lag(b, 9, 10.9), is = lag(b, 11.8, 15.5), other = lag(a, 11.8, 15.5);
+            std::printf("INFO %sdelay before %.1f, after %.1f (without: %.1f) ms\n", n.c_str(), double(was.lag) / 48, double(is.lag) / 48, double(other.lag) / 48);
+            expect(b.gaps == 1 && b.now == 0 && b.out <= a.out && clean(is) && is.lag <= was.lag + 8 && is.lag >= other.lag - long(block) - 8, n + "not out for longer, then no later than before");
+        }
+    };
+    tests["adapt-lost"] = [lateRun, lateLine, smooth] {  // a short pause of which nothing ever comes: not played as zeros once more
+        for (const auto& [block, ms] : {std::pair<unsigned, double>{256, 25}, {128, 20}, {64, 15}}) {
+            LateCase c;
+            c.block = block;
+            c.rules = {{0, 11.003, 11.003 + ms / 1000, 1, 0}};
+            c.seconds = 14;
+            const auto a = lateRun(c, false), b = lateRun(c, true);
+            const std::string n = "adapt-lost " + std::to_string(block) + ": ";
+            lateLine(n + "off: ", a);
+            lateLine(n + "on: ", b);
+            const auto missing = [](const Late& r) { return r.silent + r.concealed; };
+            std::printf("INFO %swithout an original %.1f -> %.1f ms\n", n.c_str(), double(missing(a)) / 48, double(missing(b)) / 48);
+            expect(b.gaps == 0 && b.now == 0 && smooth(b) && missing(b) < missing(a) && double(missing(b)) / 48 <= ms + 2 * block / 48.0, n + "no longer than the pause, no delay left");
+        }
+    };
+    // Nothing late: nothing changes, also with loss, another clock, uneven
+    // callbacks, and a held-up worker of one's own (that is not the network).
+    tests["adapt-same"] = [lateRun, lateLine] {
+        for (int k = 0; k < 5; ++k) {
+            LateCase c;
+            const char* names[]{"nothing", "loss", "100 ppm", "uneven callbacks", "own worker held up"};
+            if (k == 1) c.rules = {{0, 11, 17, 1, 0.05}};
+            if (k == 2) c.ppm = 100;
+            if (k == 3) c.sizes = {192, 64, 128, 256, 32, 96};
+            if (k == 4) c.rx = {{11, 11.02}, {13, 13.04}};
+            const auto a = lateRun(c, false), b = lateRun(c, true);
+            const std::string n = std::string("adapt-same, ") + names[k] + ": ";
+            lateLine(n, b);
+            // Held up itself, more of what came meanwhile is still there to play.
+            expect(b.most == 0 && b.waits == 0 && (k == 4 ? b.out <= a.out : a.z() == b.z()), n + (k == 4 ? "out no longer, no extra lead" : "bit-identical output, no extra lead"));
+        }
+    };
+    // Data that comes later and later: one block at a time.
+    tests["adapt-ramp"] = [lateRun, lateLine, smooth, allAccounted] {
+        for (const unsigned block : {256u, 128u, 64u}) {
+            LateCase c;
+            c.block = block;
+            for (int i = 0; i < 60; ++i) c.rules.push_back({0, 11 + 0.25 * i, 11 + 0.25 * i + (4 + 0.4 * i) / 1000, 2, 0});
+            c.seconds = 27;
+            const auto a = lateRun(c, false), b = lateRun(c, true);
+            const std::string n = "adapt-ramp " + std::to_string(block) + ": ";
+            lateLine(n + "off: ", a);
+            lateLine(n + "on: ", b);
+            expect(a.outages.size() >= 3 && b.out * 5 < a.out && smooth(b) && allAccounted(b), n + "less than a fifth of the time out, no step");
+        }
+    };
+    // Late every 30 s: the reserve is given up too soon once, then kept.
+    tests["adapt-again"] = [lateRun, lateLine] {
+        LateCase c;
+        for (double t = 11; t < 290; t += 30) c.rules.push_back({0, t, t + 0.022, 2, 0});
+        c.seconds = 300;
+        const auto b = lateRun(c, true);
+        lateLine("adapt-again: ", b);
+        U late = 0;
+        for (const auto& o : b.outages) late += o.from > sec(200);
+        expect(b.outages.size() >= 2 && b.outages.size() <= 5 && b.back > 0 && late == 0, "adapt-again: learns to keep it");
+    };
+    // Three: only the late one's delay changes, the other one's output is the same.
+    tests["adapt-three"] = [lateRun, lateLine] {
+        LateCase c;
+        c.n = 3;
+        c.noise = true;
+        c.ppm = 0;
+        c.rules = {{0, 11.003, 11.025, 2, 0}, {0, 13, 13.03, 2, 0}};
+        c.seconds = 18;
+        const auto b = lateRun(c, true);
+        lateLine("adapt-three: ", b);
+        const auto& q = b.s->p[0].eng->peerStats(1);
+        const auto back = analyse(*b.s, 0, {1, 2}, sec(15), sec(17.5));
+        const auto first = analyse(*b.s, 0, {1, 2}, sec(9), sec(10.9));
+        print("adapt-three", 0, {1, 2}, back);
+        const long before = first.src[0].lag;
+        expect(b.waits == 2 && q.extraMax == 0 && q.waits == 0 && q.gaps == 0 && q.framesSilent == 0 && q.framesConcealed == 0 && clean(back.src[1]) && back.src[1].lag == first.src[1].lag,
+               "adapt-three: the other participant is heard whole, at its own delay");
+        expect(clean(back.src[0]) && std::labs(back.src[0].lag - before - long(b.now * 128)) <= 8, "adapt-three: the late one is heard again, later by the extra lead");
+    };
+    // BL-010 R2: trouble while the reserve changes, more of it while the stream
+    // comes back, Stop, and a participant that leaves meanwhile.
+    tests["adapt-trouble"] = [lateRun, lateLine, smooth, allAccounted] {
+        struct { const char* name; std::vector<Rule> rules; } const cases[]{
+            {"late again while it grows", {{0, 11.003, 11.017, 2, 0}, {0, 11.03, 11.06, 2, 0}, {0, 11.07, 11.10, 2, 0}}},
+            {"late again right after the wait", {{0, 11.003, 11.025, 2, 0}, {0, 11.027, 11.05, 2, 0}, {0, 11.052, 11.08, 2, 0}}},
+            {"lost while late", {{0, 11.003, 11.02, 2, 0}, {0, 11.02, 11.03, 1, 0}, {0, 11.03, 11.045, 2, 0}}},
+            {"stops while late, late while it comes back", {{0, 11.003, 11.02, 2, 0}, {0, 11.02, 11.1, 1, 0}, {0, 11.115, 11.13, 2, 0}, {0, 11.14, 11.17, 2, 0}}},
+            {"late while blocks are handed back", {{0, 11.003, 11.028, 2, 0}, {0, 33, 33.03, 2, 0}, {0, 40, 40.025, 2, 0}, {0, 52, 52.03, 2, 0}}},
+            {"5 % lost and late", {{0, 11, 11.01, 2, 0}, {0, 11.01, 11.5, 1, 0.05}, {0, 11.5, 11.525, 2, 0}, {0, 11.525, 12.5, 1, 0.05}, {0, 12.5, 12.53, 2, 0}, {0, 12.53, 14, 1, 0.05}}}};
+        for (const unsigned block : {256u, 128u, 64u})
+            for (const auto& x : cases) {
+                LateCase c;
+                c.block = block;
+                c.rules = x.rules;
+                c.seconds = x.rules.back().to > 20 ? 56 : 20;
+                const auto a = lateRun(c, false), b = lateRun(c, true);
+                const std::string n = "adapt-trouble " + std::to_string(block) + ", " + x.name + ": ";
+                lateLine(n + "off: ", a);
+                lateLine(n + "on: ", b);
+                expect(b.ends == 0 && b.lasting == 0 && b.out <= a.out && smooth(b) && allAccounted(b) && b.s->p[0].dev->overCeiling == 0, n + "heard again by itself, not out for longer than without, no step");
+            }
+    };
+    // Stop, a device fault, a lost lease, and the participant leaving, each
+    // while the reserve grows, is handed back, and while the stream comes back.
+    tests["adapt-stop"] = [lateRun, lateLine] {
+        const char* hows[]{"Stop", "device fault", "lease revoked", "leaves"};
+        const char* whens[]{"while it waits", "while it is handed back", "while it comes back"};
+        for (int when = 0; when < 3; ++when)
+            for (int how = 0; how < 4; ++how) {
+                LateCase c;
+                c.rules = {{0, 11.003, 11.003 + (when == 2 ? 0.08 : 0.028), 2, 0}};
+                c.seconds = when == 1 ? 60 : 14;
+                U at = 0;
+                double since = 0;
+                bool recovered = false;
+                c.fine = [&](double t, Sim& m) {
+                    auto& e = *m.p[0].eng;
+                    const auto& p = e.peerStats(0);
+                    const bool now = when == 0 ? p.waitBlocks >= 2 : when == 1 ? p.extraBack >= 1 : p.lateDropped >= 1;
+                    if (!at && now) {
+                        at = m.p[0].dev->left.size();
+                        since = t;
+                        if (how == 0) e.emergencyStop();
+                        if (how == 1) m.p[0].dev->fail();
+                        if (how == 2) e.session().revoke(e.session().authority());
+                        if (how == 3) e.removePeer(0);
+                    }
+                    if (at && how == 0 && !recovered && t >= since + 0.5) { recovered = true; m.p[0].own.recover(); }
+                };
+                const auto b = lateRun(c, true);
+                const auto& z = b.z();
+                const U until = how == 0 ? at + sec(0.49) : U(z.size());  // Recover: from the next callback on
+                U sounding = 0, back = 0;
+                for (U i = at; i < until; ++i) sounding += z[i] != 0;
+                for (U i = until + sec(0.3); i < z.size(); ++i) back += z[i] != 0;
+                const std::string n = std::string("adapt-stop, ") + hows[how] + " " + whens[when] + ": ";
+                lateLine(n, b);
+                std::printf("INFO %sat %.4f s, %llu frames sound after it, %llu later\n", n.c_str(), double(at) / 48000, (unsigned long long)sounding, (unsigned long long)back);
+                expect(at && sounding == 0 && (how != 0 || back > sec(0.9)), n + "silent from the next callback on, until an explicit Recover");
+            }
+    };
+    // The other end has blocks of another size, a clock 100 ppm away, or
+    // callbacks of uneven size: late, lost, and out for long.
+    tests["adapt-mixed"] = [lateRun, lateLine, uneven] {
+        struct { const char* name; unsigned block, sent; double ppm; std::vector<unsigned> sizes; } const cases[]{
+            {"256 to 64", 64, 256, 30, {}}, {"64 to 256", 256, 64, 30, {}}, {"128 to 64, 100 ppm", 64, 128, 100, {}}, {"-100 ppm", 128, 128, -100, {}},
+            {"uneven callbacks", 128, 128, 30, {192, 64, 128, 256, 32, 96}}, {"callbacks of 512", 128, 128, 30, {512}}, {"callbacks of 48", 64, 64, 30, {48}}};
+        for (const auto& x : cases) {
+            LateCase c;
+            c.block = x.block;
+            c.ppm = x.ppm;
+            c.sizes = x.sizes;
+            c.rules = uneven(3, 26, 19);
+            c.rules.push_back({0, 21.003, 21.2, 2, 0});
+            c.rules.push_back({0, 22.003, 22.1, 1, 0});
+            c.seconds = 26;
+            c.more = [&x](Sim& s) {
+                s.p[1].block = x.sent;
+                s.sizes[1] = {x.sent};
+                if (!x.sizes.empty() && x.sizes[0] == 512) s.lead = 6;
+            };
+            const auto a = lateRun(c, false), b = lateRun(c, true);
+            const std::string n = std::string("adapt-mixed, ") + x.name + ": ";
+            lateLine(n + "off: ", a);
+            lateLine(n + "on: ", b);
+            U end = 0;
+            for (U i = sec(24); i < b.z().size(); ++i) end += b.z()[i] != 0;
+            expect(b.lasting == 0 && b.ends == 0 && b.out <= a.out && end > sec(1.9) && b.bend <= b.own + 4 * b.peak / 64, n + "heard again by itself every time, out for less, no step");
+        }
+    };
+    // BL-030: a sender whose device callback spans many network blocks: they
+    // come at once, every time. That is no backlog: it is heard, also after an
+    // outage. Listener 0 has small callbacks and a lead that covers the bursts.
+    for (const auto& [block, size] : {std::pair<unsigned, unsigned>{128, 1024}, {64, 512}, {64, 1024}, {128, 512}})
+        for (const bool on : {false, true}) {
+            if (size / block > 12 && !on) continue;  // more at once than AOO's queue holds
+            tests["resync-bursts-" + std::to_string(size) + "-" + std::to_string(block) + (on ? "-adapt" : "")] = [lateRun, lateLine, block, size, on] {
+                LateCase c;
+                c.block = block;
+                c.noise = true;
+                c.ppm = 0;
+                c.seconds = 24;
+                c.rules = {{0, 12.003, 12.1, 1, 0}, {0, 16.003, 16.1, 2, 0}};
+                c.more = [block, size](Sim& s) {
+                    s.sizes[1] = {size};
+                    s.lead = size / block + 2;
+                };
+                const auto b = lateRun(c, on);
+                const std::string n = "resync-bursts " + std::to_string(size) + "/" + std::to_string(block) + (on ? ", adaptive: " : ": ");
+                lateLine(n, b);
+                const auto& p = b.s->p[0].eng->peerStats(0);
+                const auto x = analyse(*b.s, 0, {1}, sec(19), sec(23.5)).src[0], w = analyse(*b.s, 0, {1}, sec(9), sec(11.9)).src[0];
+                std::printf("INFO %sstale resets %llu, delay %.1f, %.1f ms\n", n.c_str(), (unsigned long long)p.staleResets, double(w.lag) / 48, double(x.lag) / 48);
+                expect(b.outages.size() >= 1 && b.outages.size() <= 3 && b.lasting == 0 && clean(w) && clean(x) && x.lag <= w.lag + long(size), n + "heard, and again after an outage");
+            };
+        }
+    // Without a hold a wait is still an output without a source: it locks (S7).
+    tests["adapt-hold-off"] = [lateRun, lateLine] {
+        LateCase c;
+        c.rules = {{0, 11.003, 11.025, 2, 0}};
+        c.hold = 0;
+        c.seconds = 14;
+        const auto a = lateRun(c, false), b = lateRun(c, true);
+        lateLine("adapt-hold-off: ", b);
+        expect(a.ends == 1 && b.ends == 1 && a.z() == b.z(), "adapt-hold-off: locks at the same callback");
+        const P2Config d{};
+        expect(!d.adaptive.on && !d.slackPerPeer, "adapt-hold-off: off by default");
     };
 
     std::vector<std::string> names;

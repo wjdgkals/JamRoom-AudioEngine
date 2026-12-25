@@ -478,6 +478,7 @@ int main(int argc, char** argv) {
         else if (k == "trim") cfg.trimStart = v == "1";  // BL-012 B3 research: drop a start surplus block while the output is locked
         else if (k == "legacy") {}  // 1: the defaults before APR-003 and APR-004 (applied above)
         else if (k == "resend") cfg.aooResendLimit = std::atoi(v.c_str());  // -2 (default, APR-005): wait for a lost block until it must play; -1: the rule before
+        else if (k == "adapt") cfg.adaptive.on = v == "1";  // BL-013 C2 research
         else if (k == "slack_peer") cfg.slackPerPeer = v == "1";  // BL-012 B2 research: only the late participant waits
         else if (k == "slack") cfg.leadSlack = v == "1";  // BL-001 research: wait for late data inside the lead
         else if (k == "txlate") cfg.txLateBlocks = unsigned(std::atoi(v.c_str()));  // BL-019 research: periods past the deadline that keep their PCM

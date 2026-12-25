@@ -66,7 +66,7 @@ jobs:
       - name: Build
         run: cmake --build build --parallel 4 2>&1 | tee build.log
       - name: Audio Core, device layer and deterministic P2 tests
-        run: ctest --test-dir build -LE "realtime|long" --output-on-failure --timeout 600 2>&1 | tee ctest.log; exit ${PIPESTATUS[0]}
+        run: ctest --test-dir build -LE "realtime|long" --output-on-failure --parallel 4 --timeout 600 2>&1 | tee ctest.log; exit ${PIPESTATUS[0]}
       - name: Real-time AOO UDP loopback (synthetic PCM, virtual devices)
         run: ctest --test-dir build -L realtime -V --timeout 120 2>&1 | tee loopback.log; exit ${PIPESTATUS[0]}
       - name: Keep text logs only (no executables)
@@ -99,7 +99,7 @@ jobs:
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJAE_SANITIZE=${{ matrix.sanitize }}
       - run: cmake --build build --parallel 4
       - name: Device-free tests under the sanitizer
-        run: ctest --test-dir build -LE "realtime|long" -V --parallel 2 --timeout 3000 2>&1 | tee san.log; exit ${PIPESTATUS[0]}
+        run: ctest --test-dir build -LE "realtime|long" -V --parallel 4 --timeout 3000 2>&1 | tee san.log; exit ${PIPESTATUS[0]}
       - name: No sanitizer report in the output
         run: "! grep -E 'runtime error|ERROR: AddressSanitizer|ERROR: LeakSanitizer|WARNING: ThreadSanitizer' san.log"
 

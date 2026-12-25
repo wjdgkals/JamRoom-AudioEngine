@@ -6,6 +6,14 @@
 // aoo_sink_handle_message().
 #include <cstdint>
 
+// BL-013 C2: until switched off, aoo_sink_process() on this thread that has too
+// little for its block plays nothing and leaves the stream as it is. `again`:
+// this call repeats the one before, with the same tag.
+void jamroom_aoo_attempt(bool on, bool again) noexcept;
+// BL-013 C2: room for so many more blocks in the queues of this thread's sinks:
+// all that was held up can come at once. The same value before every call.
+void jamroom_aoo_room(int blocks) noexcept;
+
 struct JamroomResend {
     void* data{};
     bool (*may)(void* data, std::int32_t sequence) noexcept {};
