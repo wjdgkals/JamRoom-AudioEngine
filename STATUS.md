@@ -26,7 +26,7 @@
 ```
 id: BL-024(Level 3) 여러 장애 동시 시험 + 찾은 결함 수정, 코드 = 04cd87b, CI 설정 = 618af38
 done: mixed-* 시험 16개, AOO stderr 쓰기 제거, Windows 포트 중복 거부, TSan 시간 제한·3분할, ASIO 작업 병렬 시험, 독립 리뷰 1명
-checkpoint: 로컬 결정적 회귀 진행 중(지금까지 실패 0), 실시간·새니타이저 미실행
+checkpoint: 로컬 결정적 400/400, 실시간 12/12, 고른 새니타이저 9회 보고 0. Linux 51863990251은 bridge 성공, 나머지 진행 중. Windows 51864127573 진행 중
 next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51864127573/jobs 와 51863990251/jobs
 baseline: 1b20a70 유지. 두 CI가 성공하면 04cd87b를 기준선으로 판단(multi는 이 후보에서 돌리지 않았고 기본 경로의 출력은 고른 5개 시나리오에서 같음)
 open: 리뷰 뒤 고친 장애 모델은 다시 독립 리뷰하지 않았다. Windows 포트 수정은 CI로만 확인할 수 있다. APR-007·APR-008 승인 대기
