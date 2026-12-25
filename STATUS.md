@@ -26,7 +26,7 @@
 ```
 id: BL-013 C4 정책 모드(Level 3), 후보 ba0c978의 CI
 done: Low Latency·Balanced·Stability(기본 꺼짐)와 실행 중 전환. 독립 리뷰 1명의 결함(low의 끝없는 되풀이) 재현 뒤 수정
-checkpoint: 로컬 회귀 확인 중
+checkpoint: 로컬 결정적 361/361, 실시간 7/7, 새니타이저 보고 0. CI는 양 OS 벤치 8/8과 Linux build-test 성공 확인. 진행 중: Linux 새니타이저 4개·multi, Windows msvc·multi
 next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51823160064/jobs 와 51823162364/jobs. 성공이면 ba0c978을 기준선으로 승격할지 판단(128 브릿지는 BL-002, Windows 6명은 BL-107)
 open: 리뷰 뒤 수정분은 다시 독립 리뷰하지 않았다. APR-007 승인 대기
 next_task: BL-013 C4의 남은 일 ①(여유를 재전송 대기에 쓰기) 또는 BL-004
