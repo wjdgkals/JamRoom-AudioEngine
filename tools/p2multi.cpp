@@ -775,6 +775,7 @@ int main(int argc, char** argv) {
         silence::print(s.name.c_str(), s.ends, s.tr.output, U(9.5 * 48000), endF, *s.streamLog, s.tr,
                        engines == 2 ? &S[std::size_t(1 - i)].tr : nullptr, t0);
         silence::print(s.name.c_str(), s.outages);
+        silence::margins(s.name.c_str(), *s.eng);
         // 4.5.5f CP8: the virtual device's own wake (entry after its due time)
         // apart from the engine's time in render.
         const U cb = s.dev->callbacks.load();

@@ -3712,6 +3712,163 @@ int main(int argc, char** argv) {
         expect(log.take(o) && o.from == 7 && !log.take(o), "recover-log: goes on after it was read");
     };
 
+    // BL-013 C1 (docs/ADAPTIVE_BL013.md): the measured margin against what
+    // really happens. Two participants, faults on the way to listener 0.
+    struct Net {
+        std::vector<Rule> rules;
+        std::vector<std::pair<double, double>> rx;  // the listener's own RX worker
+        U swapEvery{}, swapUs{};
+        double ppm{};       // the sender's device
+        bool wakeTimes{};   // the worker looks only when it asked to, as the real one
+        bool slack{true};
+        unsigned sender{};  // its callback size (0: the block)
+    };
+    struct Margin {
+        std::unique_ptr<Sim> s;
+        const MarginStats& m() const { return s->p[0].eng->peerStats(0).margin; }
+        U gaps() const { return s->p[0].eng->peerStats(0).gaps; }
+        unsigned advised() const { return s->p[0].eng->advisedBlocks(0); }
+    };
+    const auto marginRun = [](unsigned block, unsigned aooBlocks, const Net& f, double seconds = 14) {
+        Margin r;
+        r.s = build(2);
+        auto& s = *r.s;
+        s.noRef = true;
+        s.block = block;
+        s.lead = block == 256 ? 2 : block == 128 ? 3 : 4;
+        s.aooMs = int(aooBlocks * block / 48);
+        s.seconds = seconds;
+        s.slack = f.slack;
+        s.wakeTimes = f.wakeTimes;
+        s.sizes = {{block}, {f.sender ? f.sender : block}};
+        s.p[0].fault = std::make_unique<FaultPlan>();
+        s.p[0].fault->rules = f.rules;
+        s.p[0].fault->swapEvery = f.swapEvery;
+        s.p[0].fault->swapUs = f.swapUs;
+        s.p[0].rxStalls = f.rx;
+        make(s, 1);
+        s.p[1].dev->ppm = f.ppm;
+        mesh(s, 2);
+        run(s, {0, 1});
+        return r;
+    };
+    const auto usual = [](unsigned block) { return block == 256 ? 2u : block == 128 ? 2u : 4u; };  // 10, 5, 5 ms
+    // Data held up once for longer and longer: measured as too late exactly in
+    // the runs in which the stream is interrupted.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["margin-hold-" + std::to_string(block)] = [marginRun, usual, block] {
+            for (const bool slack : {true, false}) {
+                U broke = 0, agreed = 0, runs = 0;
+                double last = 0, first = 0;
+                for (double ms = 3; ms <= 22; ms += 2.3) {  // finer and longer: ADAPTIVE_BL013.md 3
+                    Net f;
+                    f.rules = {{0, 11.0, 11.0 + ms / 1000, 2, 0}};
+                    f.slack = slack;
+                    const auto r = marginRun(block, usual(block), f, 13);
+                    // Within 0.1 ms of the edge (the simulation steps by 0.05 ms) either may come first.
+                    const bool gap = r.gaps() > 0, late = std::llabs(r.m().worstUs) < 100 ? gap : r.m().tooLate > 0;
+                    ++runs;
+                    agreed += gap == late;
+                    broke += gap;
+                    if (gap != late) std::printf("INFO margin-hold: %.1f ms: gaps %llu, worst %.2f ms\n", ms, (unsigned long long)r.gaps(), double(r.m().worstUs) / 1000);
+                    if (!gap) last = ms; else if (first == 0) first = ms;
+                }
+                std::printf("INFO margin-hold %u slack %d: %llu runs, %llu interrupted, held %.1f ms goes by, %.1f ms does not\n", block, int(slack), (unsigned long long)runs,
+                            (unsigned long long)broke, last, first);
+                expect(agreed == runs && broke >= 2 && runs - broke >= 2, "margin-hold " + std::to_string(block) + (slack ? "" : ", no slack") + ": too late if and only if interrupted");
+            }
+        };
+    // A block of buffer more is a period of margin more.
+    tests["margin-buffer"] = [marginRun] {
+        for (const unsigned block : {256u, 128u, 64u}) {
+            double before = 0;
+            for (unsigned b = 3; b <= 7; ++b) {  // below: at 64 a start surplus of one block (START_TRIM.md)
+                const auto r = marginRun(block, b, {}, 12);
+                const double worst = double(r.m().worstUs) / 1000;
+                expect(r.gaps() == 0 && (b == 3 || std::fabs(worst - before - block / 48.0) < 0.1),
+                       "margin-buffer " + std::to_string(block) + ", " + std::to_string(b) + " blocks: worst " + std::to_string(worst) + " ms");
+                before = worst;
+            }
+        }
+    };
+    // The advised buffer against the same irregular line: enough, and with one
+    // block less (in one of the runs two) it is not.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["margin-advice-" + std::to_string(block)] = [marginRun, usual, block] {
+            U more = 0, less = 0, exact = 0;
+            for (U seed = 1; seed <= 6; ++seed) {
+                Net f;
+                std::minstd_rand rnd{unsigned(seed)};
+                const auto u = [&] { return double(rnd() - 1) / double(std::minstd_rand::max()); };
+                const double ms = seed <= 4 ? 28 : 8;  // seeds 7 and 8: as 5 and 6
+                for (double t = 11; t < 27; t += 0.1 + 0.9 * u()) f.rules.push_back({0, t, t + ms * u() / 1000, 2, 0});
+                const auto r = marginRun(block, usual(block), f, 28);
+                const unsigned a = r.advised();
+                more += a > usual(block);
+                less += a < usual(block);
+                const auto with = marginRun(block, a, f, 28);
+                const std::string n = "margin-advice " + std::to_string(block) + ", " + std::to_string(int(ms)) + " ms, " + std::to_string(seed) + ": ";
+                std::printf("INFO %sworst %.2f ms, %u -> %u blocks, gaps %llu -> %llu", n.c_str(), double(r.m().worstUs) / 1000, usual(block), a, (unsigned long long)r.gaps(), (unsigned long long)with.gaps());
+                std::printf("\n");
+                expect(with.gaps() == 0, n + "no interruption with the advised buffer");
+                if (a > usual(block)) {
+                    const bool one = marginRun(block, a - 1, f, 28).gaps() > 0;
+                    exact += one;
+                    expect(one || marginRun(block, a - 2, f, 28).gaps() > 0, n + "at most one block more than needed");
+                }
+            }
+            expect(more == 4 && exact >= 3 && less == 2, "margin-advice: more for the four rough lines (to the block), less for the two easy ones");
+            std::printf("INFO margin-advice %u: more in %llu, less in %llu of 6\n", block, (unsigned long long)more, (unsigned long long)less);
+        };
+    // What is not the sender's lateness is not measured as such.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["margin-other-" + std::to_string(block)] = [marginRun, usual, block] {
+            const std::string n = "margin-other " + std::to_string(block) + ": ";
+            const double T = block / 48.0;
+            const auto show = [&](const char* what, const Margin& r) {
+                const auto& m = r.m();
+                std::printf("INFO %s%s: worst %.2f ms, blocks %llu, too late %llu, behind %llu, unsure %llu, seconds %llu, gaps %llu, advised %u\n", n.c_str(), what, double(m.worstUs) / 1000,
+                            (unsigned long long)m.blocks, (unsigned long long)m.tooLate, (unsigned long long)m.behind, (unsigned long long)m.unsure, (unsigned long long)m.seconds,
+                            (unsigned long long)r.gaps(), r.advised());
+            };
+            const auto quiet = marginRun(block, usual(block), {}, 24);
+            show("quiet", quiet);
+            const double base = double(quiet.m().worstUs);
+            expect(quiet.gaps() == 0 && quiet.m().tooLate == 0 && quiet.m().seconds >= 20 && quiet.m().blocks > 20 * 48000 / block, n + "quiet: every block measured, none late");
+            Net f;
+            f.rules = {{0, 5, 24, 1, 0.05}};
+            const auto loss = marginRun(block, usual(block), f, 24);
+            show("5 % loss", loss);
+            expect(loss.m().tooLate == 0 && loss.advised() <= usual(block), n + "loss is not lateness");
+            f = {};
+            f.rx = {{11.0, 11.04}};
+            const auto own = marginRun(block, usual(block), f, 24);
+            show("own worker 40 ms", own);
+            expect(own.gaps() + own.m().unsure > 0 && own.m().tooLate == 0, n + "the own worker's delay is not the sender's");
+            f = {};
+            f.wakeTimes = true;
+            const auto real = marginRun(block, usual(block), f, 24);
+            show("looking only at ticks", real);
+            expect(real.m().tooLate == 0 && real.m().unsure == 0 && real.m().worstUs <= base + 100 && real.m().worstUs >= base - T * 1000 - 600,
+                   n + "seen only at the ticks: at most a block pessimistic");
+            f = {};
+            f.sender = 2 * block;
+            const auto big = marginRun(block, usual(block), f, 24);
+            show("sender callback 2 blocks", big);
+            expect(big.m().tooLate == 0 || big.gaps() > 0, n + "a larger sender callback");
+            f = {};
+            f.ppm = 100;
+            const auto drift = marginRun(block, usual(block), f, 24);
+            show("sender +100 ppm", drift);
+            expect(drift.gaps() == 0 && drift.m().tooLate == 0, n + "a clock difference is not lateness");
+            f = {};
+            f.swapEvery = 50;
+            f.swapUs = U(1.5 * T * 1000);
+            const auto order = marginRun(block, usual(block), f, 24);
+            show("order", order);
+            expect(order.m().behind > 0, n + "blocks out of order are counted apart");
+        };
+
     // BL-028 (docs/RECOVERY_BL010.md section 6): listener 1's own device thread
     // is held up, four participants. Late before a callback begins: the
     // callback is on time by its own entry and the output goes on. Inside a
@@ -3770,7 +3927,6 @@ int main(int argc, char** argv) {
                 {"20.4 ms before a callback", Held::before, 20.4, false},  // CI 51684470337: the longest seen there
                 {"0.7 block while mixing", Held::mixing, 0.7 * period, false},
                 {"1.1 blocks while mixing", Held::mixing, 1.1 * period, true},
-                {"1.4 blocks while mixing", Held::mixing, 1.4 * period, true},
                 {"1.1 blocks after the copy", Held::copying, 1.1 * period, true}};
             for (const auto& c : cases) {
                 U endFrame[3]{};

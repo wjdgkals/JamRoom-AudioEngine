@@ -198,6 +198,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               recover-256 recover-128 recover-64 recover-irregular-256 recover-irregular-128 recover-irregular-64
               recover-burst recover-callbacks recover-ends recover-unheard recover-three recover-log  # BL-010
               device-held-256 device-held-128  # BL-028
+              margin-hold-256 margin-hold-128 margin-hold-64 margin-buffer margin-advice-256 margin-advice-128 margin-advice-64
+              margin-other-256 margin-other-128 margin-other-64  # BL-013 C1
               resend-loss-256-10 resend-loss-128-5 resend-loss-128-10 resend-loss-64-5 resend-loss-64-10
               resend-order resend-two resend-mix-256-10 resend-mix-128-5 resend-mix-64-5 resend-mix-64-10 resend-same resend-three)  # BL-029
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})

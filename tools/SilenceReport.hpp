@@ -73,6 +73,25 @@ inline void print(const char* name, const Outages& x) {
     }
 }
 
+// BL-013 C1: how long before it was needed each participant's data came in.
+// Report only, not part of any verdict.
+inline void margins(const char* name, const P2Engine& e) {
+    for (unsigned i = 0; i < e.peerSlots(); ++i) {
+        const auto& m = e.peerStats(i).margin;
+        const U n = m.seconds.load();
+        if (!n) continue;
+        const auto at = [&](double q) {  // lower edge (ms) of the bin that holds this share of the seconds
+            U seen = 0;
+            for (int b = 0; b < 2 * MarginStats::half; ++b)
+                if (double(seen += m.bins[b].load()) > q * double(n)) return double(b - MarginStats::half) * MarginStats::binUs / 1000;
+            return double(MarginStats::half) * MarginStats::binUs / 1000;
+        };
+        std::printf("margin peer=%s slot=%u seconds=%llu blocks=%llu too_late=%llu behind=%llu unsure=%llu worst_ms=%.2f p01_ms=%.1f p10_ms=%.1f p50_ms=%.1f buffer_blocks=%u advised=%u advised_p01=%u\n",
+                    name, i, (ull)n, (ull)m.blocks.load(), (ull)m.tooLate.load(), (ull)m.behind.load(), (ull)m.unsure.load(), double(m.worstUs.load()) / 1000,
+                    at(0.01), at(0.1), at(0.5), e.bufferBlocks(), e.advisedBlocks(i), e.advisedBlocks(i, n / 100));
+    }
+}
+
 // Exactly-zero runs of at least `minRun` frames in the output PCM [from, to).
 struct Runs { U n{}, longest{}, first{~U(0)}, total{}; bool toEnd{}; };
 inline Runs zeroRuns(const tr::Pcm& out, U from, U to, U minRun) {

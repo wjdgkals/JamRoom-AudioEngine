@@ -44,6 +44,7 @@
 #include <numeric>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -684,8 +685,52 @@ struct P2Stats {
     }
 };
 
+// BL-013 C1 (docs/ADAPTIVE_BL013.md; report only, nothing in the engine reads
+// it): how long before it was needed a participant's data came in. For every new
+// data block: the last moment the RX tick that needs it may run, minus when this
+// engine's RX worker took it from the socket. Negative: so much too late.
+// Counted per second of ticks, by the worst block of that second. A lost block
+// is not a late one: the time a later block is due follows from its sequence.
+// Whole blocks of delay that an outage left on top of the buffer are taken off
+// (the seconds tell what the buffer itself gives), but not in tooLate.
+struct MarginStats {
+    static constexpr int binUs = 500, half = 100;  // -50 ms .. +50 ms; beyond: the end bins
+    std::atomic<U> bins[2 * half]{};     // seconds whose worst margin is in [i - half, i - half + 1) binUs
+    std::atomic<U> seconds{}, blocks{};  // seconds counted, blocks measured
+    std::atomic<U> tooLate{};            // blocks past the last moment
+    std::atomic<U> behind{};             // out of order or resent: not measured
+    std::atomic<U> unsure{};             // the own worker had not looked for long: arrival time unknown, not measured
+    std::atomic<std::int64_t> worstUs{INT64_MAX};
+    static int binOf(double us) noexcept { return int(std::clamp(std::floor(us / binUs), double(-half), double(half - 1))) + half; }
+    void second(double us) noexcept {
+        bins[binOf(us)].fetch_add(1, std::memory_order_relaxed);
+        seconds.fetch_add(1, std::memory_order_relaxed);
+        if (std::int64_t(us) < worstUs.load(std::memory_order_relaxed)) worstUs.store(std::int64_t(us), std::memory_order_relaxed);
+    }
+    void reset() noexcept {
+        for (auto& b : bins) b.store(0, std::memory_order_relaxed);
+        for (auto* a : {&seconds, &blocks, &tooLate, &behind, &unsure}) a->store(0, std::memory_order_relaxed);
+        worstUs.store(INT64_MAX, std::memory_order_relaxed);
+    }
+    // Whole blocks of `periodUs` the receive buffer lacks (> 0) or could have
+    // done without (< 0) for all but the `allow` worst seconds. Nothing is
+    // taken off after less than `minSeconds`: a quiet start proves little.
+    // This is the measured amount alone, without a reserve for what was not seen.
+    int advise(double periodUs, U allow = 0, U minSeconds = 10) const noexcept {
+        const U n = seconds.load(std::memory_order_relaxed);
+        if (n <= allow) return 0;
+        U seen = 0;
+        int i = 0;
+        while (i < 2 * half - 1 && (seen += bins[i].load(std::memory_order_relaxed)) <= allow) ++i;
+        const double us = double(i - half) * binUs;  // the bin's lower edge
+        if (us < 0) return int(std::ceil(-us / periodUs));
+        return n < minSeconds ? 0 : -int(std::floor(us / periodUs));
+    }
+};
+
 // Stage 4.5.5d: one participant slot's counters (one writer each).
 struct PeerStats {
+    MarginStats margin;  // BL-013 C1, RX worker
     // device thread
     std::atomic<U> callbacks{}, notReady{}, framesPresent{}, framesMissing{};
     // 4.5.5e device thread: present = played + held; concealed frames are
@@ -732,6 +777,7 @@ struct PeerStats {
         refills.store(0);
         falseGaps.store(0);
         givenUp.store(0);
+        margin.reset();
         aheadMin.store(~U(0));
     }
 };
@@ -1112,6 +1158,13 @@ public:
 
     // BL-001 research log of stream events (before start; null: off).
     void setStreamLog(StreamLog* l) noexcept { streamLog_ = l; }
+    // BL-013 C1, any thread: the AOO buffer (blocks, at least one) this
+    // participant's measured margin asks for with everything else unchanged,
+    // and the one in use. Advice only: nothing applies it.
+    unsigned bufferBlocks() const noexcept { return unsigned(aooCapacity_ / cfg_.block); }
+    unsigned advisedBlocks(unsigned slot, U allow = 0) const noexcept {
+        return unsigned(std::max(1, int(bufferBlocks()) + peerStats(slot).margin.advise(double(periodUs()), allow)));
+    }
 
     // ---- step API (workers call these; the deterministic test calls them
     // directly on one thread). Each step does no waiting.
@@ -1190,6 +1243,7 @@ public:
     U rxStep() {
         if (!open_) return 1;  // closed: no AOO objects
         syncRx();
+        lastLookUs_ = std::exchange(lookUs_, clock_.now(clock_.data));  // BL-013 C1
         if (fault_.release) releaseHeld();
         rx_.drain([&](char* x, int l, const sockaddr_in& from) {
             for (unsigned i = 0; i < cfg_.peers; ++i) {
@@ -1305,6 +1359,21 @@ private:
         U downSteps{};     // 4.5.5f: device axis steps when the outage began
         U downGen{};       // 4.5.5f: RX clock generation when the outage began
         int32_t newest{-1};  // 4.5.5f: newest data sequence seen from this participant
+        // BL-013 C1: block needSeq must be here by needUs (engine clock) or the
+        // stream ends; every later one a period after the one before it.
+        // needSteps: the axis that was computed on. The worst margin and the
+        // ticks of the current second; marginSkip: that second is not counted.
+        bool needSet{}, marginSeen{}, marginSkip{};
+        int32_t needSeq{};
+        double needUs{}, marginMin{};
+        U needSteps{}, marginTicks{};
+        // Tick minus sequence of what plays, the highest of this second and of
+        // the one before (a block still missing lowers it for a moment); blocks
+        // of delay outages left on top (until the occupancy guard has drained
+        // them): not counted as margin.
+        std::int64_t shift{}, shiftBefore{}, marginExtra{};
+        bool marginOut{};  // an outage since the last playing tick
+        bool guarding{};   // the occupancy guard was at work (or resting after it) at the last tick
         // 4.5.5f occupancy control: tag axis of this participant's sink, queue
         // mean, reference (-1: not yet), playing ticks since the resync,
         // correction (ppm; tag rate x (1 - u))
@@ -1450,6 +1519,7 @@ private:
             streamLog_->add({now, sl.k, i, before, sl.st, playable, arrivedNow,
                              sl.lastArrivalUs ? now - std::min(now, sl.lastArrivalUs) : ~U(0), wakeLate, fill, why, sl.u,
                              sl.stats.resets.load(std::memory_order_relaxed)});
+        needNext(sl, playing && playable, fill);
         occupancy(sl, playing && playable, fill);
         if (cfg_.trimStart) watchSurplus(sl, playing && playable, fill);
         if (!playing) std::fill(pcm, pcm + cfg_.block, 0.f);
@@ -1537,6 +1607,10 @@ private:
             sl.okRun = 0;
             sl.srcId = -1;
             sl.newest = -1;
+            sl.needSet = sl.marginSeen = sl.marginSkip = false;
+            sl.marginTicks = 0;
+            sl.marginExtra = 0;
+            sl.marginOut = sl.guarding = false;
             sl.occRef = -1;
             sl.occN = 0;
             sl.occDir = 0;
@@ -1590,6 +1664,7 @@ private:
                 resetSource(sl);
                 sl.stats.arrivalResets.fetch_add(1, std::memory_order_relaxed);
             }
+            measure(sl, seq);
             if (seq > sl.newest) sl.newest = seq;
         }
         if (!aoo_sink_handle_message(sl.sink, x, l, &sl.rxEp, Port::reply))
@@ -1597,6 +1672,63 @@ private:
         ++sl.arrived;
         if (streamLog_) sl.lastArrivalUs = clock_.now(clock_.data);
         sl.stats.arrivals.fetch_add(1, std::memory_order_relaxed);
+    }
+    // ---- BL-013 C1: the margin of the data (RX worker, no effect on the audio)
+    void measure(Slot& sl, int32_t seq) noexcept {
+        auto& m = sl.stats.margin;
+        if (seq < sl.newest - 1000) {  // the sender started again
+            sl.newest = -1;
+            sl.needSet = false;
+        }
+        if (!sl.needSet) return;
+        if (seq <= sl.newest) { m.behind.fetch_add(1, std::memory_order_relaxed); return; }
+        const double period = double(periodUs());
+        // It came some time since the last look. Longer ago than any planned
+        // wait: the worker was held up, which says nothing about the sender.
+        // Nor does what follows (its catching up can empty the queue): a whole
+        // second is left out.
+        if (double(lookUs_ - lastLookUs_) > 1.5 * period + 1000) {
+            m.unsure.fetch_add(1, std::memory_order_relaxed);
+            sl.marginSkip = true;
+            sl.marginSeen = false;
+            sl.marginTicks = 0;
+        }
+        if (sl.marginSkip) return;
+        if (rxClock_.steps() != sl.needSteps) return;  // another time axis: known again at the next playing tick
+        const double left = sl.needUs + double(seq - sl.needSeq) * period - double(lookUs_);
+        m.blocks.fetch_add(1, std::memory_order_relaxed);
+        m.tooLate.fetch_add(left < 0, std::memory_order_relaxed);
+        const double us = left - double(sl.marginExtra) * period;
+        sl.marginMin = sl.marginSeen ? std::min(sl.marginMin, us) : us;
+        sl.marginSeen = true;
+    }
+    // After tick sl.k: what is queued (as in dry()) lasts for so many more ticks.
+    void needNext(Slot& sl, bool plays, float fill) noexcept {
+        if (sl.needSet && !plays) sl.marginOut = true;
+        const bool guarding = sl.occDir || sl.occWait;
+        if (std::exchange(sl.guarding, guarding) && !guarding) sl.marginExtra = 0;
+        if (plays && fill >= 0.f && sl.newest >= 0) {
+            const double queued = double(fill) * double(aooCapacity_);
+            const U k = sl.k + 1 + U(std::max(0.0, std::floor((queued - 1) / double(cfg_.block))));
+            sl.needUs = cfg_.leadSlack ? slackLimit(k) : tickDue(k);
+            sl.needSeq = sl.newest + 1;
+            const auto shift = std::int64_t(k) - std::int64_t(sl.needSeq);
+            if (std::exchange(sl.marginOut, false)) {
+                sl.marginExtra = std::max<std::int64_t>(0, sl.marginExtra + shift - std::max(sl.shift, sl.shiftBefore));
+                sl.shift = sl.shiftBefore = shift;
+            } else {
+                sl.shift = sl.needSet ? std::max(sl.shift, shift) : shift;
+                if (!sl.needSet) sl.shiftBefore = shift;
+            }
+            sl.needSteps = rxClock_.steps();
+            sl.needSet = true;
+        }
+        if (!sl.needSet || double(++sl.marginTicks * cfg_.block) < rate_) return;
+        if (sl.marginSeen) sl.stats.margin.second(sl.marginMin);
+        sl.marginSeen = sl.marginSkip = false;
+        sl.marginTicks = 0;
+        sl.shiftBefore = sl.shift;
+        sl.shift = INT64_MIN;
     }
     void hold(unsigned i, Slot& sl, const char* x, int l) noexcept {
         for (auto& h : held_) {
@@ -2217,6 +2349,7 @@ private:
     TagAxis txAxis_;
     U txSent_{}, rxK_{};
     U playedTo_{};    // RX worker: ticks before this are counted in rxPlaying
+    U lookUs_{}, lastLookUs_{};  // BL-013 C1 RX worker: this look at the socket, the one before
     U slackSince_{};  // BL-001 RX worker: tick rxK_ has waited for data since (0: not)
     bool rxStarted_{};
     FrameQueue::Shape shape_{};

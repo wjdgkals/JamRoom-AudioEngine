@@ -702,6 +702,8 @@ int main(int argc, char** argv) {
     silence::print("b", B.ends, B.tr.output, from, to, *B.streamLog, B.tr, &A.tr, t0);
     silence::print("a", A.outages);
     silence::print("b", B.outages);
+    silence::margins("a", *A.eng);
+    silence::margins("b", *B.eng);
     if (bridge) {
         // The same two directions at the body's device (HostBackend callbacks):
         // the engine's own result; the difference to the lines above is the bridge.
