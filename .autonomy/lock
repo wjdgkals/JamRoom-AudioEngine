@@ -1,5 +1,5 @@
-state=held
-holder=run-20261225-0357
-started=2026-12-25T03:57:43Z
-heartbeat=2026-12-25T04:35:26Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261225-0357 2026-12-25T04:35:29Z BL-028 classified, BL-029 done, BL-013 C1 implemented (report only); CI 51725406067 (Linux) and 51724022175 (Windows) running; APR-005 waiting
