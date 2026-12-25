@@ -38,6 +38,7 @@ candidate_commit: 456e2ab
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
 | Linux | 51823160064 | `2bfb6b0`(엔진 `ba0c978`) | sanitizers, bridge, multi, bench `30\|256 128\|direct bridge direct:adapt=stability bridge:adapt=low` | BL-013 C4 | 2026-12-25 17:38 |
+| Windows | 51832211877 | `fa05def`(엔진 `456e2ab`) | bridge, bench `30\|256 128\|direct bridge direct:adapt=stability bridge:adapt=stability` | BL-013 C4 재전송 대기 | 2026-12-25 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
