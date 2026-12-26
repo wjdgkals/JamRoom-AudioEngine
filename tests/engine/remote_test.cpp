@@ -4,13 +4,14 @@
 // audio device. The second one starts later, goes away and comes back as a new
 // engine on the same ports, while the first goes on.
 //
-//   remote_test late|restart|strangers|ports|clock|messages|hostile
+//   remote_test late|restart|strangers|ports|clock|messages|hostile|cut|garbled|greedy|jump
 #include "PairSession.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -88,6 +89,7 @@ struct Side {
     Device dev;
     std::unique_ptr<P2Engine> eng;
     bool asked{}, applied{};
+    int resend{-2};
     U nextId{};
     void make(U seed, unsigned block, std::uint16_t tx, std::uint16_t rx, std::uint16_t peerTx, std::uint16_t peerRx, bool any) {
         dev.seed = seed;
@@ -96,6 +98,7 @@ struct Side {
         c.block = block;
         c.aooBufferMs = block == 256 ? 10 : 5;
         c.net = {any, tx, rx};
+        c.aooResendLimit = resend;
         eng = std::make_unique<P2Engine>(dev, c, MonotonicClock{nullptr, vclock}, Sleeper{nullptr, vsleep});
         expect(eng->portsOpen(), "ports open");
         expect(eng->addRemote(loopback(peerRx), loopback(peerTx), 1) == 0, "peer added by address");
@@ -453,6 +456,276 @@ static void hostile() {
     expect(taken, "hostile: a block in two parts is played");
 }
 
+// BL-032: a message that says it holds more bytes than came. The memory after it
+// (here: loud samples) is not the sender's: it must be neither read nor played.
+struct Listener {
+    static constexpr int B = 256, whole = 2 * B;
+    aoo_sink* s = aoo_sink_new(1);
+    U tag = U(1000) << 32;
+    std::vector<float> l = std::vector<float>(B), r = std::vector<float>(B);
+    int endpoint = 0;
+    Listener() { aoo_sink_setup(s, 48000, B, 2); aoo_sink_set_buffersize(s, 10); }
+    ~Listener() { aoo_sink_free(s); }
+    Listener(const Listener&) = delete;
+    Listener& operator=(const Listener&) = delete;
+    static std::int32_t reply(void*, const char*, std::int32_t n) { return n; }
+    int give(const char* m, std::size_t n) { return aoo_sink_handle_message(s, m, std::int32_t(n), &endpoint, reply); }
+    int give(const std::string& m) { return give(m.data(), m.size()); }
+    float peak() {
+        float* out[]{l.data(), r.data()};
+        tag += U(double(B) / 48000 * 4294967296.0);
+        float p = 0;
+        if (aoo_sink_process(s, out, B, tag) > 0) for (int i = 0; i < B; ++i) p = std::max({p, std::fabs(l[std::size_t(i)]), std::fabs(r[std::size_t(i)])});
+        return p;
+    }
+    static std::string format(int salt) {
+        Osc m;
+        m.address = "/aoo/sink/1/format";
+        return m.i(7).i(0x02000000).i(salt).i(1).i(48000).i(B).s("pcm").b(Osc::be(0, 4)).text();
+    }
+    static std::string data(int salt, int seq, char fill) {
+        Osc m;
+        m.address = "/aoo/sink/1/data";
+        return m.i(7).i(salt).i(seq).d(48000).i(0).i(whole).i(1).i(0).b(std::string(std::size_t(whole), fill)).text();
+    }
+    static std::string compact(int salt, int seq, char fill) {
+        Osc m;
+        m.address = "/d";
+        return m.i(salt).i(seq).b(std::string(std::size_t(whole), fill)).text();
+    }
+};
+static void cut() {
+    for (const bool compact : {false, true}) {
+        Listener k;
+        (void)k.give(Listener::format(5));
+        bool refused = true, right = true;
+        for (int q = 1; q <= 24; ++q) {
+            const auto one = [&](char fill) { return compact ? Listener::compact(5, q, fill) : Listener::data(5, q, fill); };
+            std::string bad = one(0x60);
+            for (int missing : {4, 256, Listener::whole}) refused &= !k.give(bad.data(), bad.size() - std::size_t(missing));
+            (void)k.give(one(0x20));
+            const float p = k.peak();
+            right &= p < 0.3f && (q < 6 || p > 0.2f);
+        }
+        expect(refused, std::string(compact ? "short form" : "long form") + ": a block that is longer than its message is refused");
+        expect(right, std::string(compact ? "short form" : "long form") + ": and nothing from behind the message is heard");
+    }
+    // The place of what follows such a part is computed from its size.
+    Listener k;
+    (void)k.give(Listener::format(5));  // or every short form would be refused
+    bool refused = true;
+    for (std::uint32_t size : {0x7ffffff0u, 0xffffffffu, 0xfffffffcu, 0x80000000u, 0x40000000u, 64u}) {
+        std::string m = Osc::padded("/d") + Osc::padded(",iibb") + Osc::be(5, 4) + Osc::be(1, 4) + Osc::be(size, 4) + Osc::be(0, 4);
+        refused &= !k.give(m);
+    }
+    expect(refused, "the part after one that is too long is not looked for");
+}
+
+// Every kind of message, with bytes changed, cut short or put together from two,
+// for both the listening and the sending side. In memory of exactly its size, so
+// that ASan sees every byte read behind it. Always the same ones.
+static void garbled() {
+    std::mt19937 rng(20261226);
+    const auto below = [&](std::size_t n) { return std::size_t(rng() % n); };
+    const auto msg = [](const char* address, const auto& fill) { Osc m; m.address = address; fill(m); return m.text(); };
+    const auto spoil = [&](std::string m, const std::string& other) {
+        const auto way = below(8);
+        if (way == 0) m.resize(below(m.size() / 4 + 1) * 4);
+        else if (way == 1) m = m.substr(0, below(m.size() / 4) * 4) + other.substr(below(other.size() / 4) * 4);
+        else if (way == 2) m.resize(below(m.size() + 1));
+        else for (std::size_t i = 0, n = 1 + below(4); i < n; ++i) {
+            const auto at = below(std::min<std::size_t>(m.size(), 96)) & ~std::size_t(3);
+            if (below(2)) m[at + below(4)] = char(rng());
+            else {
+                static const std::uint32_t edges[]{0, 1, 0x7fffffff, 0x80000000, 0xffffffff, 0x7ffffff0, 256, 4096};
+                const std::string v = Osc::be(edges[below(8)], 4);
+                if (at + 4 <= m.size()) m.replace(at, 4, v);
+            }
+        }
+        return m;
+    };
+    const auto exactly = [](const std::string& m) { std::unique_ptr<char[]> p(new char[m.size()]); std::memcpy(p.get(), m.data(), m.size()); return p; };
+    {
+        Listener k;
+        (void)k.give(Listener::format(5));
+        const std::string ping = msg("/aoo/sink/1/ping", [](Osc& m) { m.i(7); m.types += 't'; m.args += Osc::be(1, 8); });
+        for (int q = 1; q <= 20000; ++q) {
+            // Not the stream's own block numbers and salt: a message that is right except for them would be right to play.
+            const std::string from[]{Listener::format(9), Listener::data(9, 3, 0x60), Listener::compact(9, 3, 0x60), ping};
+            for (int i = 0; i < 4; ++i) {
+                const auto m = spoil(from[below(4)], from[below(4)]);
+                (void)k.give(exactly(m).get(), m.size());
+            }
+            if (q % 500 == 0) (void)k.peak();
+        }
+        // It still listens: a new stream is heard.
+        (void)k.give(Listener::format(77));
+        bool heard = true;
+        for (int q = 1; q <= 24; ++q) {
+            (void)k.give(Listener::data(77, q, 0x20));
+            const float p = k.peak();
+            heard &= q < 12 || (p > 0.2f && p < 0.3f);
+        }
+        expect(heard, "garbled: 80000 messages later the listener plays a right stream");
+    }
+    struct Out { std::uint64_t sent{}, bytes{}; } out;
+    const auto send = [](void* p, const char*, std::int32_t n) -> std::int32_t { auto& o = *static_cast<Out*>(p); ++o.sent; o.bytes += U(n); return n; };
+    aoo_source* src = aoo_source_new(1);
+    aoo_source_setup(src, 48000, 256, 1);
+    aoo_format_pcm f{};
+    f.header.codec = AOO_CODEC_PCM;
+    f.header.nchannels = 1;
+    f.header.samplerate = 48000;
+    f.header.blocksize = 256;
+    f.bitdepth = AOO_PCM_INT16;
+    aoo_source_set_format(src, &f.header);
+    aoo_source_add_sink(src, &out, 1, send);
+    aoo_source_start(src);
+    const std::string from[]{msg("/aoo/src/1/format", [](Osc& m) { m.i(1).i(0x02000000); }), msg("/aoo/src/1/data", [](Osc& m) { m.i(1).i(0).i(3).i(-1).i(4).i(0); }),
+                             msg("/aoo/src/1/invite", [](Osc& m) { m.i(1).i(0); }), msg("/aoo/src/1/uninvite", [](Osc& m) { m.i(1); }),
+                             msg("/aoo/src/1/ping", [](Osc& m) { m.i(1); m.types += "tt"; m.args += std::string(16, '\1'); m.i(2); }),
+                             msg("/aoo/src/1/codecchange", [](Osc& m) { m.i(1).i(1).i(48000).i(INT32_MAX).s("pcm").b(Osc::be(0, 4)); })};
+    std::vector<float> in(256, 0.25f);
+    const float* ins[]{in.data()};
+    U tag = U(1000) << 32;
+    bool goesOn = true;
+    for (int q = 1; q <= 20000; ++q) {
+        const auto& a = from[below(6)];
+        const auto m = below(4) ? spoil(a, from[below(6)]) : a;
+        (void)aoo_source_handle_message(src, exactly(m).get(), std::int32_t(m.size()), &out, send);
+        if (q % 8) continue;
+        tag += U(256.0 / 48000 * 4294967296.0);
+        (void)aoo_source_process(src, ins, 256, tag);
+        const auto before = out.bytes;
+        while (aoo_source_send(src)) {}
+        goesOn &= out.bytes - before >= 512;
+        aoo_source_handle_events(src, [](void*, const aoo_event**, std::int32_t n) -> std::int32_t { return n; }, nullptr);
+    }
+    aoo_source_free(src);
+    expect(goesOn, "garbled: the sender goes on with its own format whatever it is asked");
+}
+
+// BL-032: a participant that asks for more than its share: a new source id with
+// every message, and all the blocks of the last second again, over and over.
+static void greedy() {
+    {
+        Listener k;
+        (void)k.give(Listener::format(5));
+        int more = 0;
+        bool goesOn = true;
+        for (int q = 1; q <= 2000; ++q) {
+            for (const char* kind : {"format", "data"}) {
+                Osc m;
+                m.address = std::string("/aoo/sink/1/") + kind;
+                const bool f = kind[0] == 'f';
+                if (f) m.i(1000 + q).i(0x02000000).i(q + 100).i(1).i(48000).i(256).s("pcm").b(Osc::be(0, 4));
+                else m.i(9000 + q).i(5).i(q).d(48000).i(0).i(512).i(1).i(0).b(std::string(512, 0x60));
+                more += k.give(m.text()) != 0;
+            }
+            (void)k.give(Listener::data(5, q, 0x20));
+            const float p = k.peak();
+            goesOn &= q < 6 || (p > 0.2f && p < 0.3f);
+        }
+        std::printf("INFO further sources taken: %d\n", more);
+        expect(more < 8, "greedy: a sink keeps few sources");
+        expect(goesOn, "greedy: the one that plays goes on");
+    }
+    const auto p = freePorts();
+    Port in, out;  // the greedy participant's: approved, but not this engine
+    Side a;
+    a.make(1001, 128, p[0], p[1], p[2], p[3], false);
+    expect(in.open(false, p[3]) && out.open(false, p[2]), "its ports open");
+    int salt = 0, newest = -1;
+    U blocks = 0, resent = 0, most = 0;
+    const auto number = [](const char* x) { std::uint32_t v = 0; for (int i = 0; i < 4; ++i) v = v << 8 | std::uint8_t(x[i]); return std::int32_t(v); };
+    const auto listen = [&] {
+        U again = 0;
+        for (U was = ~U(0); was != in.received;) {
+            was = in.received;
+            in.drain([&](const char* x, int n, const sockaddr_in&) {
+                // "/aoo/sink/1/data" ,iiidiiiib: id, salt, sequence (or the short form: salt, sequence)
+                const std::string address(x, strnlen(x, std::size_t(n)));
+                if (address != "/aoo/sink/1/data" && address != "/d") return;
+                const std::size_t tags = Osc::padded(address).size();
+                const std::size_t at = tags + Osc::padded(std::string(x + tags)).size() + (address == "/d" ? 0 : 4);
+                salt = number(x + at);
+                const int seq = number(x + at + 4);
+                if (seq > newest) { newest = seq; ++blocks; }
+                else ++again;
+            });
+        }
+        resent += again;
+        most = std::max(most, again);
+    };
+    Port::Endpoint to{&in, loopback(p[0])};
+    const U t0 = vnow;
+    bool asking = false;
+    U asks = 0, next = 0, sentBefore = 0;
+    for (; vnow < t0 + 4000000; vnow += 100) {
+        a.step();
+        listen();
+        if (vnow > t0 + 2000000 && !asking) { asking = true; sentBefore = blocks; resent = most = 0; }
+        if (asking && vnow >= next) {
+            next = vnow + 1000;
+            Osc m;
+            m.address = "/aoo/src/1/data";
+            m.i(1).i(salt);
+            for (int i = 0; i < 350; ++i) m.i(newest - i % 300).i(-1);
+            const auto x = m.text();
+            for (int i = 0; i < 3; ++i, ++asks) Port::reply(&to, x.data(), std::int32_t(x.size()));
+        }
+    }
+    const U sent = blocks - sentBefore;
+    std::printf("INFO asked %llu times for 350 blocks; blocks %llu, sent again %llu, at once at most %llu, refused %llu\n", (unsigned long long)asks, (unsigned long long)sent,
+                (unsigned long long)resent, (unsigned long long)most, (unsigned long long)a.eng->peerStats(0).resendRefused.load());
+    expect(sent >= 740 && resent > 0, "greedy: new blocks go out all the time, and some of what it asks for");
+    expect(resent <= 2 * sent + 128 && most <= 130, "greedy: never more than the bound");
+    expect(a.eng->peerStats(0).resendRefused.load() > 1000, "greedy: what is refused is counted");
+}
+
+// BL-032: right messages with impossible numbers: after the first block some that
+// are far ahead, the farthest first. AOO wrote down every block between as missing.
+static void jump() {
+    for (const int resend : {-2, -1}) {
+        const std::string n = "resend " + std::to_string(resend) + ": ";
+        const auto p = freePorts();
+        Side a;
+        a.resend = resend;
+        a.make(1001, 128, p[0], p[1], p[2], p[3], false);
+        Port out;
+        expect(out.open(false, p[2]), n + "its port opens");
+        Port::Endpoint to{&out, loopback(p[1])};
+        const auto send = [&](const std::string& m) { Port::reply(&to, m.data(), std::int32_t(m.size())); };
+        const auto block = [](int seq) {
+            Osc m;
+            m.address = "/aoo/sink/1/data";
+            return m.i(7).i(5).i(seq).d(48000).i(0).i(256).i(1).i(0).b(std::string(256, 0x20)).text();
+        };
+        Osc f;
+        f.address = "/aoo/sink/1/format";
+        f.i(7).i(0x02000000).i(5).i(1).i(48000).i(128).s("pcm").b(Osc::be(0, 4));
+        const U t0 = vnow;
+        until(1, t0, {&a}, false);
+        send(f.text());
+        send(block(0));
+        constexpr int far = 3000000;  // enough to see it, not to end the computer
+        for (int i = 0; i < 16; ++i) send(block(far - i));
+        const auto was = std::clock();  // the processor's time: other programs do not count (Windows: all time)
+        until(1.05, t0, {&a}, false);
+        const double ms = 1000.0 * double(std::clock() - was) / CLOCKS_PER_SEC;
+        std::printf("INFO %s50 ms of the engine took %.1f ms\n", n.c_str(), ms);
+        expect(a.eng->peerStats(0).arrivals.load() >= 18, n + "the messages arrived");
+        expect(ms < 150, n + "a block far ahead costs no more than another");
+        int q = far;
+        until(1.2, t0, {&a}, false);
+        for (U next = vnow; vnow < t0 + 3000000; next += 2667) {
+            send(block(++q));
+            until(double(next + 2667 - t0) / 1e6, t0, {&a}, false);
+        }
+        expect(a.eng->peerStream(0) == StreamState::playing, n + "and the stream goes on from there");
+    }
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     WSADATA wsa{};
@@ -468,6 +741,10 @@ int main(int argc, char** argv) {
     else if (s == "clock") clockDifference();
     else if (s == "messages") messages();
     else if (s == "hostile") hostile();
+    else if (s == "cut") cut();
+    else if (s == "garbled") garbled();
+    else if (s == "greedy") greedy();
+    else if (s == "jump") jump();
     else return 2;
     std::printf("SUMMARY failures=%d\n", failures);
     return failures ? 1 : 0;

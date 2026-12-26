@@ -59,13 +59,14 @@ target_include_directories(jamroom_audio_core PUBLIC include)
 include(cmake/AooPatch.cmake)
 jae_aoo_patched_source(${JAE_AOO_DIR} JAE_AOO_SOURCE_CPP)
 jae_aoo_patched_sink(${JAE_AOO_DIR} JAE_AOO_SINK_CPP)
+jae_aoo_patched_osc(${JAE_AOO_DIR} JAE_AOO_OSC_CPP)
 add_library(jae_aoo STATIC
     ${JAE_AOO_DIR}/lib/src/codec_pcm.cpp ${JAE_AOO_DIR}/lib/src/common.cpp
     ${JAE_AOO_DIR}/lib/src/net_utils.cpp ${JAE_AOO_DIR}/lib/src/sync.cpp
     ${JAE_AOO_DIR}/lib/src/time.cpp ${JAE_AOO_SOURCE_CPP}
     ${JAE_AOO_SINK_CPP}
     ${JAE_AOO_DIR}/deps/oscpack/osc/OscOutboundPacketStream.cpp
-    ${JAE_AOO_DIR}/deps/oscpack/osc/OscReceivedElements.cpp
+    ${JAE_AOO_OSC_CPP}
     ${JAE_AOO_DIR}/deps/oscpack/osc/OscTypes.cpp)
 target_compile_definitions(jae_aoo PUBLIC AOO_STATIC AOO_TIMEFILTER_CHECK=0 USE_CODEC_OPUS=0)
 # AOO writes to stderr from the RX and TX workers, a line or more per lost
@@ -212,7 +213,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_executable(remote_test tests/engine/remote_test.cpp)
     target_link_libraries(remote_test PRIVATE jae_engine)
     target_compile_options(remote_test PRIVATE ${jae_warnings})
-    foreach(s late restart strangers ports clock messages hostile)
+    foreach(s late restart strangers ports clock messages hostile cut garbled greedy jump)
         add_test(NAME engine_remote_${s} COMMAND remote_test ${s})
         set_tests_properties(engine_remote_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()

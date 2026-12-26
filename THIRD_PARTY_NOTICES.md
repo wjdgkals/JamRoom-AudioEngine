@@ -4,8 +4,8 @@ This repository contains no third-party source code. The build downloads the
 components below from the SonoBus repository at commit
 `35f1062dab196b9838a4bb529c4bf6592b7f5987` (https://github.com/sonosaurus/sonobus)
 and verifies each compiled file against `third_party/manifests/`. No SonoBus
-application or plugin source is compiled. None of these components is modified
-by the default build.
+application or plugin source is compiled. The build compiles changed copies
+of four AOO and oscpack files, listed below; the fetched files stay as they are.
 
 Full license texts are in `third_party/licenses/`. Anyone distributing a binary
 built from this repository must include this file and those texts.
@@ -16,7 +16,7 @@ built from this repository must include this file and those texts.
 - Compiled: `lib/src/{codec_pcm,common,net_utils,sync,time,source,sink}.cpp` and their headers. PCM codec only (`USE_CODEC_OPUS=0`); the Opus codec, client and server are not compiled.
 - Copyright (c) 2010-Now Winfried Ritsch, Christof Ressi and others.
 - License: "Standard Improved BSD License" (3-clause). Text: `third_party/licenses/AOO-LICENSE.txt`.
-- Modified: one line of `lib/src/source.cpp` (`source::send_format()` sized its stack copy of the sink list by `aoo::endpoint` instead of `aoo::sink_desc`, a buffer overflow under MSVC). Applied at configure time to a copy in the build tree by `cmake/AooPatch.cmake`; the fetched files are unchanged. The same mechanism patches `lib/src/sink.cpp`: the buffer fill option also counts the block queue and the resampler (Stage 4.5.5f), and `source_desc::process()` moves received blocks to its empty audio queue itself (BL-001, `docs/SILENCE_BL001.md`) and, only when the engine switches it on, takes one more block when a new resampling ratio leaves it one sample short (`docs/SUPPLY_HOLD.md`). `lib/src/sink.hpp` holds the engine's own resampler (`src/engine/JamroomResampler.hpp`), which passes everything to AOO's unless the option `sincResampler` is on (BL-016). All changes are described in `cmake/AooPatch.cmake`.
+- Modified: one line of `lib/src/source.cpp` (`source::send_format()` sized its stack copy of the sink list by `aoo::endpoint` instead of `aoo::sink_desc`, a buffer overflow under MSVC). Applied at configure time to a copy in the build tree by `cmake/AooPatch.cmake`; the fetched files are unchanged. The same mechanism patches `lib/src/sink.cpp`: the buffer fill option also counts the block queue and the resampler (Stage 4.5.5f), and `source_desc::process()` moves received blocks to its empty audio queue itself (BL-001, `docs/SILENCE_BL001.md`) and, only when the engine switches it on, takes one more block when a new resampling ratio leaves it one sample short (`docs/SUPPLY_HOLD.md`). `lib/src/sink.hpp` holds the engine's own resampler (`src/engine/JamroomResampler.hpp`), which passes everything to AOO's unless the option `sincResampler` is on (BL-016). Values a peer sends are checked and bounded in both (BL-032, `docs/HOSTILE_BL032.md`). All changes are described in `cmake/AooPatch.cmake`.
 
 ## Official AOO v2.0-pre4 — research option only (`JAE_AOO_OFFICIAL=ON`, default OFF)
 
@@ -28,6 +28,7 @@ built from this repository must include this file and those texts.
 
 - Source: SonoBus `deps/aoo/deps/oscpack`.
 - Compiled: `osc/OscOutboundPacketStream.cpp`, `osc/OscReceivedElements.cpp`, `osc/OscTypes.cpp`.
+- Modified: in the build tree's copy of `osc/OscReceivedElements.cpp`, two length checks throw the exception they only constructed (BL-032, `cmake/AooPatch.cmake`), and its two includes name their folder.
 - Copyright (c) 2004-2013 Ross Bencina.
 - License: MIT-style (permission notice must be kept). Text: `third_party/licenses/oscpack-LICENSE.txt`.
 

@@ -197,6 +197,8 @@ public:
             const int size = int(::recvfrom(fd_, data, sizeof(data), 0, reinterpret_cast<sockaddr*>(&from), &len));
             if (size < 0) {
 #ifdef _WIN32
+                // BL-032: one that does not fit (none of ours) is gone; those behind it are not.
+                if (WSAGetLastError() == WSAEMSGSIZE) { ++received; continue; }
                 if (WSAGetLastError() != WSAEWOULDBLOCK) ++errors;
 #else
                 if (errno != EAGAIN && errno != EWOULDBLOCK) ++errors;
@@ -1182,6 +1184,7 @@ struct PeerStats {
     // later ones, resent or out of order, in time or not (aooResent and
     // aooReordered: those of them still of use).
     std::atomic<U> resendAsked{}, resendCame{};
+    std::atomic<U> resendRefused{};  // BL-032: datagrams of this participant that asked for more than is sent again
     std::atomic<U> falseGaps{};   // interruptions (of `gaps`) with a playable block still queued (Shortage::falseUnderrun)
     void reset() {
         for (auto* a : {&callbacks, &notReady, &framesPresent, &framesMissing, &framesPlayed, &framesHeld, &framesConcealed, &ramps,
@@ -1206,6 +1209,7 @@ struct PeerStats {
         for (auto* a : {&extraNow, &extraMax, &waits, &waitBlocks, &waitLost, &extraBack, &waitDropped, &lateDropped, &resendWaits}) a->store(0);
         resendAsked.store(0);
         resendCame.store(0);
+        resendRefused.store(0);
         margin.reset();
         aheadMin.store(~U(0));
     }
@@ -1650,7 +1654,12 @@ public:
             for (unsigned i = 0; i < cfg_.peers; ++i) {
                 auto& sl = (*slots_)[i];
                 if (sl.txAdded && Port::same(sl.txEp.to, from)) {
+                    int left = sl.answers;
+                    jamroom_aoo_requests(&left);
                     aoo_source_handle_message(src_, x, l, &sl.txEp, Port::reply);
+                    jamroom_aoo_requests(nullptr);
+                    sl.stats.resendRefused.fetch_add(left < 0, std::memory_order_relaxed);
+                    sl.answers = std::max(0, left);
                     return;
                 }
             }
@@ -1705,6 +1714,7 @@ public:
                 for (int j = 0; j < 64 && aoo_source_send(src_); ++j) {}
                 ++txSent_;
                 ++sentNow;
+                for (unsigned i = 0; i < cfg_.peers; ++i) (*slots_)[i].answers = std::min(answersMax, (*slots_)[i].answers + 2);
                 stats_.txBlocks.fetch_add(1, std::memory_order_relaxed);
             }
         } else if (captured_.load(std::memory_order_relaxed)) {
@@ -1818,6 +1828,10 @@ public:
 
 private:
     static constexpr unsigned askBurst = 8;  // APR-005
+    // BL-032: parts of lost blocks one participant is sent again: so many at
+    // once, then two for every new block. This engine asks for far fewer; AOO's
+    // own rule (aooResendLimit -1) for up to 99 at a time with a buffer of 100 ms.
+    static constexpr int answersMax = 128;
     static bool usable(const sockaddr_in& a) noexcept { return a.sin_family == AF_INET && a.sin_port && a.sin_addr.s_addr != htonl(INADDR_ANY); }
     struct Slot {
         // Control word: epoch << 2 | PeerState. Owner writes, release.
@@ -1835,6 +1849,7 @@ private:
         Port::Endpoint txEp{};
         U txSeen{};
         bool txAdded{};
+        int answers{answersMax};  // BL-032
         // RX worker
         U k{};           // its next tick (rxK_; behind it only while it waits, slackPerPeer)
         U slackSince{};  // slackPerPeer: tick k has waited for data since (0: not)
@@ -2541,6 +2556,7 @@ private:
             if (PeerState(c & 3) == PeerState::active) {
                 sl.txEp = {&tx_, sl.peerRx};
                 sl.txAdded = aoo_source_add_sink(src_, &sl.txEp, 1, Port::reply) != 0;
+                sl.answers = answersMax;
             }
             sl.txSeen = e;
             sl.txAck.store(e, std::memory_order_release);
@@ -2631,7 +2647,8 @@ private:
         const int at = v + 4 * idx;
         if (at + 4 > l) return -1;
         const auto* b = reinterpret_cast<const unsigned char*>(x + at);
-        return int32_t((std::uint32_t(b[0]) << 24) | (std::uint32_t(b[1]) << 16) | (std::uint32_t(b[2]) << 8) | std::uint32_t(b[3]));
+        const auto seq = int32_t((std::uint32_t(b[0]) << 24) | (std::uint32_t(b[1]) << 16) | (std::uint32_t(b[2]) << 8) | std::uint32_t(b[3]));
+        return seq == INT32_MAX ? -1 : seq;  // BL-032: the sink refuses it, too (there is none after it)
     }
     // ---- 4.5.5e RX worker: stream state
     void publish(Slot& sl, StreamState st) noexcept {

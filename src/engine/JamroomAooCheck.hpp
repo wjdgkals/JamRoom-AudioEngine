@@ -18,10 +18,17 @@ inline bool jamroomFormatOk(const aoo_format& f, const char* settings, std::int3
     return f.codec && !std::strcmp(f.codec, AOO_CODEC_PCM) && settings && size >= 4 && jamroomPcmBytes(aoo::from_bytes<std::int32_t>(settings)) &&
            f.nchannels >= 1 && f.nchannels <= 8 && f.blocksize >= 1 && f.blocksize <= 4096 && f.samplerate >= 8000 && f.samplerate <= 192000;
 }
+// The engine's peers use one id each; AOO keeps a source until its sink is freed.
+inline constexpr int jamroomSourcesMax = 8;
+template <class List> bool jamroomRoomForSource(List& sources) noexcept {
+    int n = 0;
+    for (auto it = sources.begin(); it != sources.end(); ++it) ++n;
+    return n < jamroomSourcesMax;
+}
 // One part of a block of the stream's format (all blocks have the same size).
 template <class Decoder> bool jamroomPacketOk(const Decoder& decoder, const aoo::data_packet& d) {
     aoo_format_storage s{};
-    if (d.sequence < 0 || !decoder.get_format(s)) return false;
+    if (d.sequence < 0 || d.sequence == INT32_MAX || !decoder.get_format(s)) return false;
     // Not above 0: the format's own rate is taken. A sender's estimate of its rate is close to that.
     if (!(d.samplerate <= 2.0 * s.header.samplerate) || (d.samplerate > 0 && d.samplerate < 0.5 * s.header.samplerate)) return false;
     if (d.totalsize == 0) return d.size == 0;  // the sender left one out

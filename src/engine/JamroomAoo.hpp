@@ -31,6 +31,10 @@ struct JamroomResend {
 };
 // The hooks for this thread (nullptr: none, AOO's own behaviour).
 void jamroom_aoo_resend(const JamroomResend* hooks) noexcept;
+// BL-032: how many more parts of blocks aoo_source_handle_message() on this
+// thread lets a sink ask for again; counted down, the rest is dropped (below 0
+// then). nullptr: any number.
+void jamroom_aoo_requests(int* left) noexcept;
 // BL-014: a block played as zeros because it never came, among those
 // aoo_sink_process() took on this thread: where it begins, in frames from the
 // start of that call's output, and how many frames it lasts there. The sender's

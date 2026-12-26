@@ -102,6 +102,23 @@
 # 1 to 8 channels, blocks of 1 to 4096 frames, 8 to 192 kHz; packets whose
 # block has the size of that format, with a rate within a factor of 2 of it.
 #
+# BL-032, OscReceivedElements.cpp (oscpack): a blob longer than its message was
+# accepted: the two checks made an exception but did not throw it. A cut or made-up
+# packet had the sink read, and play, the memory behind it; a second blob after
+# such a one ended the process. Both now throw, and compare sizes, not pointers.
+#
+# BL-032, sink.cpp: every new source id a peer names made AOO keep one more source
+# for good, each asked for sound at every tick. At most jamroomSourcesMax per sink.
+#
+# BL-032, sink.cpp: a jump right after block 0 was not seen as a gap (newest_ > 0),
+# and every block between was written down as missing: with a far one, seconds of
+# work and all of the memory. Now it is a gap like any other. The first block
+# after a format still comes with a recovery, which does the same as a gap.
+#
+# BL-032, source.cpp: a datagram can ask for hundreds of blocks again, and all were
+# sent at once, ahead of the next block for everybody. The caller may say how many
+# more parts it answers on its thread (jamroom_aoo_requests, none by default: all).
+#
 # BL-016, sink.hpp and sink.cpp: the resampler of a source is
 # src/engine/JamroomResampler.hpp: AOO's arithmetic and straight lines, unless the
 # thread that sets the source up asked for the better one (jamroom_aoo_sinc, off
@@ -122,6 +139,9 @@ function(jae_aoo_patched_source aoo_dir out_var)
         message(FATAL_ERROR "AOO patch: expected text not found exactly once in ${src}")
     endif()
     string(REPLACE "${bad}" "${good}" text "${text}")
+    jae_aoo_replace("            if (datarequestqueue_.write_available()){"
+                    "            if (jamroomRequests && --*jamroomRequests < 0) break; // JamRoom BL-032\n            if (datarequestqueue_.write_available()){")
+    set(text "#include \"JamroomAoo.hpp\"\nstatic thread_local int* jamroomRequests = nullptr;\nvoid jamroom_aoo_requests(int* left) noexcept { jamroomRequests = left; }\n${text}")
     set(dir "${CMAKE_BINARY_DIR}/aoo_patched")
     file(MAKE_DIRECTORY "${dir}")
     file(WRITE "${dir}/source.cpp.new" "${text}")
@@ -138,6 +158,27 @@ function(jae_aoo_replace from to)
     endif()
     string(REPLACE "${from}" "${to}" text "${text}")
     set(text "${text}" PARENT_SCOPE)
+endfunction()
+
+function(jae_aoo_patched_osc aoo_dir out_var)
+    file(READ "${aoo_dir}/deps/oscpack/osc/OscReceivedElements.cpp" text)
+    jae_aoo_replace("if( argument + osc::OSC_SIZEOF_INT32 > end )
+                                MalformedMessageException("
+                    "if( end - argument < (std::ptrdiff_t)osc::OSC_SIZEOF_INT32 ) // JamRoom BL-032
+                                throw MalformedMessageException(")
+    jae_aoo_replace("argument = argument + osc::OSC_SIZEOF_INT32 + RoundUp4( blobSize );
+                            if( argument > end )
+                                MalformedMessageException( \"arguments exceed message size\" );"
+                    "if( blobSize > (uint32)(end - argument - osc::OSC_SIZEOF_INT32) )
+                                throw MalformedMessageException( \"arguments exceed message size\" );
+                            argument = argument + osc::OSC_SIZEOF_INT32 + RoundUp4( blobSize );")
+    foreach(h OscReceivedElements.h OscHostEndianness.h)
+        jae_aoo_replace("#include \"${h}\"" "#include \"osc/${h}\"")
+    endforeach()
+    set(dir "${CMAKE_BINARY_DIR}/aoo_patched")
+    file(WRITE "${dir}/OscReceivedElements.cpp.new" "${text}")
+    configure_file("${dir}/OscReceivedElements.cpp.new" "${dir}/OscReceivedElements.cpp" COPYONLY)
+    set(${out_var} "${dir}/OscReceivedElements.cpp" PARENT_SCOPE)
 endfunction()
 
 function(jae_aoo_patched_sink aoo_dir out_var)
@@ -257,6 +298,11 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     # BL-032: what a peer sends is checked before anything is made of it.
     jae_aoo_replace("        LOG_WARNING(\"bad ID for \" << AOO_MSG_FORMAT << \" message\");\n        return 0;\n    }\n"
                     "        LOG_WARNING(\"bad ID for \" << AOO_MSG_FORMAT << \" message\");\n        return 0;\n    }\n    if (!jamroomFormatOk(f, (const char *)settings, size)) return 0; // JamRoom BL-032\n")
+    jae_aoo_replace("bool large_gap = newest_ > 0 && diff > blockqueue_.capacity();" "bool large_gap = diff > blockqueue_.capacity(); // JamRoom BL-032")
+    jae_aoo_replace("    if (!src){\n        // not found - add new source\n"
+                    "    if (!src){\n        if (!jamroomRoomForSource(sources_)) return 0; // JamRoom BL-032\n        // not found - add new source\n")
+    jae_aoo_replace("    } else {\n        // discard data message, add source and request format!\n"
+                    "    } else {\n        if (!jamroomRoomForSource(sources_)) return 0; // JamRoom BL-032\n        // discard data message, add source and request format!\n")
     jae_aoo_replace("    if (next_ < 0){\n        next_ = d.sequence;" "    if (!jamroomPacketOk(*decoder_, d)) return 0; // JamRoom BL-032\n\n    if (next_ < 0){\n        next_ = d.sequence;")
     jae_aoo_replace("decoder_->samplerate(), s.samplerate(), decoder_->nchannels());" "decoder_->samplerate(), s.samplerate(), decoder_->nchannels(), jamroomSinc); // JamRoom BL-016")
     jae_aoo_replace("blockqueue_.resize(nbuffers + 8);" "blockqueue_.resize(nbuffers + 8 + jamroomRoomOf((double)s.blocksize() * decoder_->samplerate() / s.samplerate() / decoder_->blocksize())); // JamRoom BL-013:")
