@@ -150,7 +150,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_executable(bridge_test tests/bridge/bridge_test.cpp)
     target_link_libraries(bridge_test PRIVATE jae_bridge)
     target_compile_options(bridge_test PRIVATE ${jae_warnings})
-    set(jae_bridge_cases integrity_fixed integrity_variable stereo rates restart_epoch offline stop_resume body_restart
+    set(jae_bridge_cases integrity_fixed integrity_variable stereo rates restart_epoch restart_race displaced offline stop_resume body_restart
         multi_instance overflow_underrun ceiling safety_stop session oversize_in_place bypass mode_switch time_axis underrun_cause)
     if(NOT WIN32)
         list(APPEND jae_bridge_cases crash)
@@ -181,7 +181,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     set_tests_properties(engine_vdev PROPERTIES TIMEOUT 600 LABELS engine)
     # Stage 4.5.5d: deterministic multi-participant scenarios (one CTest each).
     add_executable(mdev tests/engine/mdev.cpp)
-    target_link_libraries(mdev PRIVATE jae_engine)
+    target_link_libraries(mdev PRIVATE jae_engine jae_bridge)
     target_compile_options(mdev PRIVATE ${jae_warnings})
     if(WIN32)  # a crash prints a symbolized stack (tests/engine/WinCrash.hpp)
         target_link_libraries(mdev PRIVATE dbghelp)
@@ -256,6 +256,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               mixed-busy-256 mixed-busy-128 mixed-busy-64 mixed-everything-256 mixed-everything-128 mixed-everything-64
               mixed-other-256 mixed-other-128 mixed-other-64 mixed-repeat
               life-size-256 life-size-128 life-size-64 life-closed-256 life-closed-128 life-closed-64 life-often-256 life-often-128 life-often-64  # BL-022
+              life-daw-size-256 life-daw-size-128 life-daw-size-64 life-daw-closed-256 life-daw-closed-128 life-daw-closed-64
+              life-daw-often-256 life-daw-often-128 life-daw-often-64
               life-adapt life-hang-256 life-hang-128 life-hang-64
               life-short-256 life-short-128 life-short-64 life-short-slip-256 life-short-slip-128 life-short-slip-64
               life-short-same-256 life-short-same-128 life-short-same-64 life-short-long-256 life-short-long-128 life-short-long-64

@@ -83,6 +83,7 @@
 | 상대의 큰 장치 콜백 | D, F | `resync-bursts-*`, `resync-twice`, `recover-callbacks` |
 | 위 장애 여러 개가 동시에, 양방향으로 | A, C, D | `mixed-wireless-*`, `mixed-lossy-*`, `mixed-busy-*`, `mixed-everything-*`(`docs/MIXED_BL024.md`) |
 | 장시간 지연 누적 | C | `engine_clock_hour`(long), 120 s·600 s 벤치 |
+| DAW의 버퍼·레이트 변경(플러그인, 본체, 엔진) | F | `life-daw-*`, `bridge_restart_epoch`, `bridge_restart_race`, `bridge_displaced` |
 | 장치를 다시 열기(크기·레이트 변경, 반복), 드라이버 멈춤 | A, F | `life-size-*`, `life-adapt`, `life-closed-*`, `life-often-*`, `life-hang-*`, `engine_pair_reopen`, `engine_pair_silent`, `engine_pair_stall` |
 
 ### 3.2 짧은 끊김과 지속 무음의 구분

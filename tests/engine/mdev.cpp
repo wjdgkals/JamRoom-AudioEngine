@@ -17,6 +17,7 @@
 #include "P2Engine.hpp"
 #include "MultiMeasure.hpp"
 #include "WinCrash.hpp"
+#include "bridge/HostBackend.hpp"
 
 #include <chrono>
 #include <complex>
@@ -209,6 +210,54 @@ private:
     bool started_{};
 };
 
+// BL-022: a DAW with the JamRoom Bridge plugin. The ManualDevice is the DAW's
+// audio device; every callback of it is one process() call of the plugin, and
+// the engine's device is the body's HostBackend, which is awake `lateUs` later.
+namespace br = jamroom::bridge;
+struct Daw {
+    struct Track final : DeviceSink {
+        br::BridgeClient* plugin{};
+        float in[maxFrames]{};
+        void started(double, int) noexcept override {}
+        void fault(DeviceFault) noexcept override {}
+        void capture(const float* const* ins, int, int n) noexcept override { std::copy(ins[0], ins[0] + n, in); }
+        void render(float* const* outs, int ch, int n) noexcept override {
+            const float* ins[]{in};
+            plugin->process(ins, 1, outs, ch, n);
+        }
+    };
+    static U time(void*) noexcept { return vnow; }
+    std::unique_ptr<br::Region> region = std::make_unique<br::Region>();
+    br::BridgeClient plugin{region.get(), 77};
+    std::unique_ptr<br::HostBackend> host;
+    Track track;
+    U lateUs{300}, seen{}, due{};
+    unsigned opens{}, faults{};
+    Daw() {
+        br::HostOptions o;
+        o.manual = true;
+        o.clock = {nullptr, time};
+        host = std::make_unique<br::HostBackend>(region.get(), o);
+        plugin.setClock(o.clock);
+        plugin.setMonitorInput(false);
+        track.plugin = &plugin;
+    }
+    // prepareToPlay and the first callback; `most`: the block announced (0: the largest).
+    void prepare(ManualDevice& d, unsigned most = 0) {
+        if (!most) most = *std::max_element(d.sizes.begin(), d.sizes.end());
+        plugin.activate(d.rate, int(most), 1, true);
+        (void)d.start(track);
+    }
+    void halt(ManualDevice& d) { d.close(); }                         // no more process() calls
+    void release(ManualDevice& d) { d.close(); plugin.deactivate(); }  // releaseResources
+    void step() {
+        if (const U w = region->upWrite.load(); w != seen) { seen = w; if (!due) due = vnow + lateUs; }
+        if (vnow < due) return;
+        due = 0;
+        host->pump();
+    }
+};
+
 // ----------------------------------------------------------------- harness
 
 struct Owner {
@@ -393,6 +442,7 @@ struct Paths {
 
 struct Part {
     std::unique_ptr<ManualDevice> dev;
+    std::unique_ptr<Daw> daw;            // BL-022: its device is a DAW's (set before make)
     std::unique_ptr<P2Engine> eng;
     P2Config::Recovery rec{};            // 4.5.5e recovery settings of this participant
     std::unique_ptr<FaultPlan> fault;    // 4.5.5e faults at this listener (set before make)
@@ -411,6 +461,7 @@ struct Part {
     unsigned block{};  // BL-014: its own network block (0: Sim::block)
     double hostPpm{};  // 4.5.5f: this participant's engine clock runs ppm fast against virtual time
     std::vector<float> ref;  // identification signal by its own input frame index
+    void press() { if (daw) daw->plugin.requestRecover(); else own.recover(); }  // Recover
 };
 
 struct Sim;
@@ -451,8 +502,27 @@ struct Sim {
 
     double now() const { return double(vnow - t0) / 1e6; }
     U frame() const { return U(double(vnow - t0) * 48000.0 / 1e6); }
+    // What the owner of a body does (tools/p2bridge.cpp, mode=body).
+    void body(Part& q) {
+        unsigned stops = 0, recovers = 0;
+        if (!q.opened) {
+            if (q.daw->host->outputs().empty() || q.eng->open({br::HostBackend::kName, 48000, 0, 0, 1, 0, ""}) != OpenError::none) return;
+            q.opened = true;
+            ++q.daw->opens;
+            q.daw->host->takeRequests(stops, recovers);  // what was pressed before does nothing
+        } else if (q.eng->service() == DeviceState::faulted) {
+            ++q.daw->faults;
+            q.eng->close();
+            q.opened = false;
+        } else {
+            q.daw->host->takeRequests(stops, recovers);
+            if (stops) (void)q.eng->emergencyStop();
+            if (recovers) q.own.recover();
+        }
+    }
     bool open(std::size_t i) {
         auto& q = p[i];
+        if (q.daw) { q.daw->prepare(*q.dev); return true; }
         DeviceRequest r{"manual", unsigned(q.dev->rate), 0, 0, 1, 0, ""};
         if (q.eng->open(r) != OpenError::none) return false;
         q.opened = true;
@@ -524,7 +594,7 @@ static void make(Sim& s, unsigned slots) {
         if (const char* e = std::getenv("MDEV_OCC_FIXED")) c.occupancy.fixedPpm = std::atof(e);
         if (const char* e = std::getenv("MDEV_DROPX")) c.occupancy.dropExcess = std::atoi(e) != 0;
         if (const char* e = std::getenv("MDEV_OCC_SLEW")) c.occupancy.slewPpmPerSec = c.occupancy.goalSlewPpmPerSec = std::atof(e);
-        q.eng = std::make_unique<P2Engine>(*q.dev, c, MonotonicClock{&q.hostPpm, hclock}, Sleeper{nullptr, vsleep});
+        q.eng = std::make_unique<P2Engine>(q.daw ? static_cast<DeviceBackend&>(*q.daw->host) : *q.dev, c, MonotonicClock{&q.hostPpm, hclock}, Sleeper{nullptr, vsleep});
         q.own.e = q.eng.get();
         if (q.fault) q.fault->eng = q.eng.get();
         if (q.fault) q.eng->setRxFault({q.fault.get(), &FaultPlan::verdict, &FaultPlan::isBehind, &FaultPlan::release});
@@ -580,7 +650,10 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
             ++opened;
         }
         for (auto& q : s.p)
+        {
             while (q.dev->next() <= vnow) q.dev->tick();
+            if (q.daw) q.daw->step();
+        }
         if (s.fine) s.fine(s.now(), s);
         for (auto& q : s.p) {
             bool held = false;
@@ -607,11 +680,12 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
             nextOwner += 10000;
             const double t = s.now();
             for (auto& q : s.p) {
+                if (q.daw) s.body(q);
                 if (!q.opened) continue;
                 q.own.tick();
                 q.eng->service();
                 q.eng->reap();
-                if (q.recoverAt >= 0 && t >= q.recoverAt) { q.own.recover(); q.recoverAt = -1; }
+                if (q.recoverAt >= 0 && t >= q.recoverAt) { q.press(); q.recoverAt = -1; }
             }
             if (s.event) s.event(t, s);
         }
@@ -6923,9 +6997,10 @@ int main(int argc, char** argv) {
     // and opened again `closed` ms later, with callbacks of another size. Both
     // Recover 2 s after that. From 18 s on participant 0 gets its data `late` ms
     // late, or participant 1's TX worker is held up for `txLate` ms, twice a second.
-    struct Life { unsigned block, before, after; double closed{}, late{}, txLate{}; bool reopen{true}; U gapUs{667}; };
+    struct Life { unsigned block, before, after; double closed{}, late{}, txLate{}; bool reopen{true}; U gapUs{667};
+                  bool daw{}, keep{}; unsigned most{}; U wakeUs{300}; };  // daw: its device is a DAW's; keep: prepared again without a release; most: the block the DAW announces
     struct LifeSide { PerSource quiet{}; U gaps{}, ends{}, missing{}; };
-    struct LifeRun { LifeSide side[2]; U discarded{}, nonZeroLocked{}, slackTicks{}, slackExpired{}, txLate{}, over{}; };
+    struct LifeRun { LifeSide side[2]; U discarded{}, nonZeroLocked{}, slackTicks{}, slackExpired{}, txLate{}, over{}; unsigned opens{}, faults{}, L{}; U underruns{}; };
     const auto lifeRun = [](const Life& c) {
         auto s = build(2);
         s->block = c.block;
@@ -6935,6 +7010,7 @@ int main(int argc, char** argv) {
         s->wakeTimes = true;
         s->sizes = {{c.before}, {c.block}};
         auto& q = s->p[0];
+        if (c.daw) { q.daw = std::make_unique<Daw>(); q.daw->lateUs = c.wakeUs; }
         if (c.late > 0) q.fault = std::make_unique<FaultPlan>();
         for (double t = 18; t < 23; t += 0.5) {
             if (c.late > 0) q.fault->rules.push_back({0, t, t + c.late / 1000, 2, 0});
@@ -6947,9 +7023,13 @@ int main(int argc, char** argv) {
         int step = 0;
         s->event = [&](double t, Sim& m) {
             auto& e = *m.p[0].eng;
-            if (step == 0 && t >= 12 && c.reopen) { step = 1; e.close(); m.p[0].opened = false; locked = m.frame() + c.before; m.p[0].dev->sizes = {c.after}; }
-            if (step == 1 && t >= 12 + c.closed / 1000) { step = 2; if (!m.open(0)) expect(false, "life: opened again"); }
-            if (step == 2 && t >= 14 + c.closed / 1000) { step = 3; opened = m.frame(); for (auto& p : m.p) p.own.recover(); }
+            if (step == 0 && t >= 12 && c.reopen) { step = 1;
+                if (!c.daw) { e.close(); m.p[0].opened = false; }
+                else if (c.keep) m.p[0].daw->halt(*m.p[0].dev);
+                else m.p[0].daw->release(*m.p[0].dev);
+                locked = m.frame() + c.before; m.p[0].dev->sizes = {c.after}; }
+            if (step == 1 && t >= 12 + c.closed / 1000) { step = 2; if (c.daw) m.p[0].daw->prepare(*m.p[0].dev, c.most); else if (!m.open(0)) expect(false, "life: opened again"); }
+            if (step == 2 && t >= 14 + c.closed / 1000) { step = 3; opened = m.frame(); for (auto& p : m.p) p.press(); }
             if (step != 4 && t >= 17.5) {
                 step = 4;
                 for (int i = 0; i < 2; ++i) {
@@ -6977,6 +7057,7 @@ int main(int argc, char** argv) {
         r.slackExpired = s->p[0].eng->stats().rxSlackExpired - r.slackExpired;
         r.txLate = s->p[0].eng->stats().txLateSent + s->p[0].eng->stats().txLate - r.txLate;
         r.discarded = s->p[0].eng->rxPort().discarded;
+        if (c.daw) { r.opens = q.daw->opens; r.faults = q.daw->faults; r.L = q.daw->host->latencyFrames(); r.underruns = q.daw->region->downUnderrun.load(); }
         for (U f = locked; f < opened && f < q.dev->left.size(); ++f) r.nonZeroLocked += q.dev->left[f] != 0.f;
         return r;
     };
@@ -7441,6 +7522,116 @@ int main(int argc, char** argv) {
                 expect((r.discarded > 0) == (closed > 100), n + "what the peer sent meanwhile is thrown away");
             }
         };
+    // The same with a DAW that changes its buffer: plugin, shared memory, body
+    // and engine. The body notices by itself and opens again, locked.
+    for (const unsigned block : {256u, 128u, 64u}) {
+        tests["life-daw-size-" + std::to_string(block)] = [lifeRun, lifeLine, block] {
+            const auto compare = [&](Life c, const std::string& n) {
+                c.daw = true;
+                auto same = c;
+                same.before = block;
+                const auto a = lifeRun(same), b = lifeRun(c);
+                lifeLine(n + ", same size before", a);
+                lifeLine(n + ", 1024 before", b);
+                std::printf("INFO %s: body opened %u times, faults %u, return path %u frames, underruns %llu\n", n.c_str(), b.opens, b.faults, b.L, (unsigned long long)b.underruns);
+                bool equal = a.slackExpired == b.slackExpired && a.txLate == b.txLate;
+                for (int i = 0; i < 2; ++i) equal &= a.side[i].gaps == b.side[i].gaps && a.side[i].ends == b.side[i].ends && a.side[i].quiet.lag == b.side[i].quiet.lag;
+                expect(equal, n + ": plays as with the small buffer from the start");
+                expect(clean(b.side[0].quiet) && clean(b.side[1].quiet) && b.nonZeroLocked == 0 && b.over == 0, n + ": both are heard after Recover, nothing before it");
+                expect(b.opens == 2 && b.faults == 1 && b.L == block && b.underruns == 0, n + ": opened again once, by the new block, no underrun");
+                return b;
+            };
+            const std::string b = "life-daw-size " + std::to_string(block);
+            // At 64 less than in life-size: the body starts at another phase, with a block (1.3 ms) less in hand.
+            const auto late = compare({block, 1024, block, 100, block == 256 ? 14.0 : block == 128 ? 8.0 : 6.5}, b + ", data late");
+            expect(late.side[0].gaps == 0 && late.side[0].ends == 0 && late.slackTicks > 0, b + ": late data is waited for, no interruption");
+            const auto tx = compare({block, 1024, block, 100, 0, 12}, b + ", sending late");
+            expect(tx.txLate > 0, b + ": blocks sent late are known to be late");
+        };
+        // With and without a release, for any time. The limits: what a first
+        // opening of the devices alone can come to, a block that any start can
+        // leave on top (docs/LATENCY_B1.md), and the bridge's block on its return.
+        tests["life-daw-closed-" + std::to_string(block)] = [lifeRun, block] {
+            long most = 0;
+            for (int k = 0; k < 8; ++k) {
+                Life c{block, block, block};
+                c.reopen = false;
+                c.gapUs = U(k * (block / 48.0) * 125);
+                const auto r = lifeRun(c);
+                most = std::max({most, r.side[0].quiet.lag, r.side[1].quiet.lag});
+            }
+            for (const double closed : {0., 20., 300., 2000.})
+                for (const bool keep : {false, true}) {
+                    Life c{block, 1024, block, closed};
+                    c.daw = true;
+                    c.keep = keep;
+                    const auto r = lifeRun(c);
+                    const std::string n = "life-daw-closed " + std::to_string(block) + ", " + std::to_string(int(closed)) + " ms" + (keep ? ", not released: " : ": ");
+                    std::printf("INFO %sdelay %ld and %ld, without a DAW at most %ld; opened %u times, faults %u, underruns %llu\n", n.c_str(), r.side[0].quiet.lag, r.side[1].quiet.lag, most, r.opens, r.faults, (unsigned long long)r.underruns);
+                    expect(clean(r.side[0].quiet) && clean(r.side[1].quiet) && r.side[0].quiet.lag <= most + long(2 * block) && r.side[1].quiet.lag <= most + long(block), n + "heard, nothing piled up");
+                    expect(r.nonZeroLocked == 0 && r.over == 0 && r.underruns == 0 && r.L == block, n + "silent until Recover, no underrun, the return path is the new block");
+                    expect(r.faults == r.opens - 1 && (keep ? r.opens >= 2 && r.opens <= 4 : r.opens == 2), n + "the body opened again by itself");
+                }
+        };
+        // Many changes: all sizes, a rate that is refused, two within one look of
+        // the body, a Recover pressed before the body is back.
+        tests["life-daw-often-" + std::to_string(block)] = [block] {
+            const std::string n = "life-daw-often " + std::to_string(block) + ": ";
+            auto s = build(2);
+            s->block = block;
+            s->aooMs = block == 256 ? 10 : 5;
+            s->seconds = 32;
+            s->wakeTimes = true;
+            s->sizes = {{block}, {block}};
+            s->p[0].daw = std::make_unique<Daw>();
+            make(*s, 1);
+            mesh(*s, 2);
+            struct Change { unsigned size; double rate; unsigned most; };
+            const std::vector<Change> changes{{64, 48000, 0}, {1024, 48000, 0}, {128, 48000, 1024}, {480, 44100, 0}, {480, 48000, 0}, {256, 48000, 0}, {block, 48000, 0}};
+            std::size_t k = 0;
+            double at = -1;
+            bool early = false, refused = false, heard = true, last = false;
+            U gaps[2]{}, before = 0;
+            s->event = [&](double t, Sim& m) {
+                auto& d = *m.p[0].daw;
+                auto& e = *m.p[0].eng;
+                if (k < changes.size() && t >= 10 + 1.5 * double(k)) {
+                    const auto& c = changes[k];
+                    if (k > 0 && changes[k - 1].rate == 48000) heard &= e.session().outputOpen() && e.peerStats(0).framesPlayed.load() > before + 4800;
+                    d.halt(*m.p[0].dev);
+                    m.p[0].dev->sizes = {333};
+                    if (k % 2) d.prepare(*m.p[0].dev);  // the DAW tries another size first
+                    d.halt(*m.p[0].dev);
+                    m.p[0].dev->sizes = {c.size};
+                    m.p[0].dev->rate = c.rate;
+                    d.plugin.requestRecover();  // too early: not for the session to come
+                    d.prepare(*m.p[0].dev, c.most);
+                    ++k;
+                    at = t + 0.7;
+                }
+                if (at > 0 && t >= at) {
+                    at = -1;
+                    early |= m.p[0].opened && e.session().outputOpen();
+                    if (changes[k - 1].rate != 48000) refused = !m.p[0].opened && d.host->refusal() == br::Refusal::rate;
+                    before = m.p[0].opened ? e.peerStats(0).framesPlayed.load() : 0;
+                    for (auto& p : m.p) p.press();
+                }
+                if (!last && t >= 23) { last = true; for (std::size_t i = 0; i < 2; ++i) gaps[i] = m.p[i].eng->peerStats(0).gaps; }
+            };
+            run(*s, {0, 1});
+            const auto& d = *s->p[0].daw;
+            std::printf("INFO %sbody opened %u times, faults %u, underruns %llu\n", n.c_str(), d.opens, d.faults, (unsigned long long)d.region->downUnderrun.load());
+            expect(!early, n + "a Recover from before the change does not open the output");
+            expect(refused, n + "44.1 kHz is refused and said");
+            expect(heard, n + "the peer is heard after every change and Recover");
+            expect(d.opens == changes.size() && d.faults == d.opens - 1 && d.region->downUnderrun.load() == 0 && s->p[0].dev->overCeiling == 0, n + "opened once per change it can serve, no underrun");
+            for (std::size_t i = 0; i < 2; ++i) {
+                const auto a = analyse(*s, i, {1 - i}, sec(23), sec(31)).src[0];
+                std::printf("INFO %sp%zu delay %ld (failed %llu/%llu)\n", n.c_str(), i, a.lag, (unsigned long long)a.failed, (unsigned long long)a.checked);
+                expect(clean(a) && s->p[i].eng->peerStats(0).gaps == gaps[i] && a.lag <= long(block == 64 ? 9 : 7) * long(block), n + "p" + std::to_string(i) + " hears the original afterwards, no delay piled up");
+            }
+        };
+    }
     // Many times, with other sizes and rates: how the last one plays.
     struct Often { unsigned block; std::vector<unsigned> sizes; std::vector<double> rates; bool both, compare{true}; };  // compare: both at one rate
     const auto oftenRun = [](const Often& c, const std::string& n) {

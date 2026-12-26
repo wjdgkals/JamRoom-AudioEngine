@@ -145,6 +145,8 @@
 | stereo | 크로스토크 0, 모노 입력, 모노 출력, 엔진 다운믹스 |
 | rates | 44.1·96 kHz 거부(`rate_not_supported`), DeviceSession `open` 실패, 플러그인 통과 |
 | restart_epoch | 블록 128 → 256: `restarted`, 옛 epoch PCM 재생 0, 다시 열면 L = 256으로 일치. 44.1 kHz 변경은 재개방 거부 |
+| restart_race(BL-022) | 본체가 여는 동안 DAW가 계속 다시 준비해도, 새 세션에 예전 블록 크기가 붙지 않는다(`docs/LIFECYCLE_BL022.md` 9절) |
+| displaced(BL-022) | 넘겨준 플러그인이 닫히거나 다시 불려도 새 주인에 영향이 없고, 동시에 준비해도 주인은 하나다 |
 | offline, stop_resume, body_restart, crash | `stopped` / `stalled`·재개·`disconnected` / 본체가 죽은 동안 원격 0, 새 본체로 일치 / 실제 프로세스 SIGKILL → `disconnected` 뒤 인계 |
 | multi_instance, mode_switch | 두 번째 인스턴스는 통과·대기, 오래된 claim 인계 / Standalone 거부 판정 |
 | overflow_underrun, ceiling, safety_stop, bypass, session, oversize_in_place | 6절의 동작 그대로 |

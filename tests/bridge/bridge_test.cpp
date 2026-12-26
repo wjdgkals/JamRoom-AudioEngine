@@ -309,6 +309,140 @@ static void rates() {
     }
 }
 
+// BL-022: the DAW activates the plugin again and again while the body opens. The
+// block the body goes by is never older than the epoch it serves: an old one
+// would stay (another return delay; or a rate the body refuses). A newer one is
+// noticed at the next pump (`restarted`). More threads than cores: an opening
+// is interrupted at any point (with two cores or more; on one it hardly is).
+static void restartRace() {
+    std::atomic<U> older{}, newer{}, opened{};
+    std::vector<std::thread> threads;
+    std::vector<std::unique_ptr<Region>> regions;
+    std::vector<std::unique_ptr<std::atomic<U>>> before;  // the epoch before each opening
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    const unsigned pairs = std::max(4u, std::thread::hardware_concurrency());
+    for (unsigned k = 0; k < pairs; ++k) {
+        regions.push_back(std::make_unique<Region>());
+        before.push_back(std::make_unique<std::atomic<U>>(0));
+        Region* r = regions.back().get();
+        auto* from = before.back().get();
+        // The block tells the epoch, modulo 1000: at most 400 activations
+        // during one opening, so that older and newer are not mistaken.
+        threads.emplace_back([r, from, until] {
+            BridgeClient c(r, 71);
+            while (std::chrono::steady_clock::now() < until)
+                for (int i = 0; i < 100; ++i) {
+                    if (c.epoch() < from->load() + 400) c.activate(48000, 16 + int((c.epoch() + 1) % 1000), 1, true);
+                    else std::this_thread::yield();
+                }
+        });
+        threads.emplace_back([r, from, until, &older, &newer, &opened] {
+            HostOptions o; o.manual = true;
+            HostBackend h(r, o);
+            wl::Negotiated nego{};
+            while (std::chrono::steady_clock::now() < until)
+                for (int i = 0; i < 100; ++i) {
+                    from->store(r->pluginEpoch.load());
+                    if (!h.open(req(), nego)) continue;
+                    ++opened;
+                    const unsigned ahead = (h.latencyFrames() - 16 + 1000 - unsigned(h.servedEpoch() % 1000)) % 1000;
+                    if (ahead > 0) ++(ahead < 500 ? newer : older);
+                }
+        });
+    }
+    for (auto& t : threads) t.join();
+    std::printf("restart_race opened=%llu with_an_older_block=%llu with_a_newer_block=%llu\n", (unsigned long long)opened.load(), (unsigned long long)older.load(), (unsigned long long)newer.load());
+    CHECK(opened > 1000);
+    CHECK(older == 0);
+}
+
+// BL-022: instance A is not called for a while, B takes the bridge over (another
+// project). What A does after that is nothing to B: it is released, switched
+// offline, called again, its Recover is pressed.
+static void displaced() {
+    static U now;
+    now = 1000000000;
+    const BridgeClock clock{nullptr, [](void*) noexcept { return now; }};
+    for (const int what : {0, 1, 2, 3}) {
+        Pair pr("displaced");
+        BridgeClient a(pr.plugin.get(), 81), b(pr.plugin.get(), 82);
+        for (auto* c : {&a, &b}) { c->setClock(clock); c->setMonitorInput(false); }
+        HostOptions o; o.manual = true; o.clock = clock;
+        HostBackend h(pr.body.get(), o);
+        EchoSink sink;
+        wl::Negotiated nego{};
+        CHECK(a.activate(48000, 128, 2, true) && !b.activate(48000, 128, 2, true));
+        CHECK(h.open(req(), nego) && h.start(sink));
+        Daw da(128), db(128);
+        for (int k = 0; k < 20; ++k) { da.call(a, 128); h.pump(); now += 2667; }
+        now += 600000;
+        CHECK(b.activate(48000, 128, 2, true));
+        const U claim = pr.body.get()->pluginClaim.load();
+        CHECK(b.activate(48000, 128, 2, true));  // prepared again: it keeps the bridge, by another claim
+        CHECK(pr.body.get()->pluginClaim.load() != claim && pr.body.get()->pluginClaim.load() != 0);
+        h.pump();
+        CHECK(h.faulted() && h.lastFault() == wl::DeviceFault::restarted);
+        h.close();
+        CHECK(h.open(req(), nego) && h.start(sink));
+        const U recovers = pr.body.get()->recoverRequests.load();
+        U bad = 0, heard = 0;
+        for (int k = 0; k < 400; ++k) {
+            if (k == 100 && what == 0) a.deactivate();
+            if (k == 100 && what == 1) a.setRealtime(false);
+            if (k == 100 && what == 3) a.requestRecover();
+            if (k >= 100 && what == 2) {
+                da.call(a, 128);
+                for (int i = 0; i < 128; ++i) bad += da.outL[i] != 0.f;  // nothing of B's
+            }
+            const U p = db.pos;
+            db.call(b, 128);
+            for (int i = 0; i < 128 && p >= 128; ++i) {
+                bad += db.outL[i] != sigL(p + U(i) - 128);
+                heard += db.outL[i] != 0.f;
+            }
+            h.pump();
+            now += 2667;
+        }
+        std::printf("displaced case=%d faulted=%d bad=%llu heard=%llu\n", what, int(h.faulted()), (unsigned long long)bad, (unsigned long long)heard);
+        CHECK(!h.faulted() && bad == 0 && heard > 40000);
+        CHECK(!h.outputs().empty() && b.status().owner && !a.status().owner);
+        CHECK(pr.body.get()->recoverRequests.load() == recovers);
+    }
+    // Two at once: one of them has it.
+    auto r = std::make_unique<Region>();
+    std::atomic<int> round{0}, done{0};
+    U both = 0, none = 0;
+    bool got[2]{};
+    const int rounds = 2000;
+    auto side = [&](int i) {
+        BridgeClient c(r.get(), U(91 + i));
+        for (int k = 1; k <= rounds; ++k) {
+            while (round.load() < k) std::this_thread::yield();
+            got[i] = c.activate(48000, 128, 1, true);
+            ++done;
+            while (round.load() < k + 1 && done.load() < 3) std::this_thread::yield();  // counted
+            c.deactivate();
+            ++done;
+        }
+    };
+    std::thread t0(side, 0), t1(side, 1);
+    for (int k = 1; k <= rounds; ++k) {
+        done = 0;
+        r->pluginBeatUs.store(0);  // as long ago
+        round = k;
+        while (done.load() < 2) std::this_thread::yield();
+        both += got[0] && got[1];
+        none += !got[0] && !got[1];
+        ++done;
+        while (done.load() < 5) std::this_thread::yield();
+    }
+    round = rounds + 1;
+    t0.join();
+    t1.join();
+    std::printf("displaced at_once rounds=%d both=%llu none=%llu\n", rounds, (unsigned long long)both, (unsigned long long)none);
+    CHECK(both == 0 && none == 0);
+}
+
 // Re-activation (block size change, rate change): a new epoch; the body faults
 // `restarted`; nothing of the old epoch plays; a reopened body serves the new one.
 static void restartEpoch() {
@@ -1040,6 +1174,8 @@ int main(int argc, char** argv) {
     else if (k == "stereo") stereo();
     else if (k == "rates") rates();
     else if (k == "restart_epoch") restartEpoch();
+    else if (k == "restart_race") restartRace();
+    else if (k == "displaced") displaced();
     else if (k == "offline") offline();
     else if (k == "stop_resume") stopResume();
     else if (k == "body_restart") bodyRestart();

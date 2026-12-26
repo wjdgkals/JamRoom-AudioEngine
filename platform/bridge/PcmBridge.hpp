@@ -80,6 +80,14 @@ inline U nowUs() noexcept {
     return U(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+// BL-022: the time both sides of a bridge go by. Tests of the whole engine run
+// on virtual time; everything else leaves it empty: nowUs().
+struct BridgeClock {
+    void* data{};
+    U (*now)(void*) noexcept {};
+    U operator()() const noexcept { return now ? now(data) : nowUs(); }
+};
+
 // Record flags (plugin -> body).
 enum : std::uint32_t {
     fMonoIn = 1u << 0,      // the DAW input was mono (both planes carry it)
@@ -357,14 +365,18 @@ public:
         rate_ = std::uint32_t(rate > 0 && rate < 1e6 ? rate : 0);
         maxBlock_ = std::uint32_t(std::clamp(maxBlock, 1, int(kMaxBlock)));
         oversize_ = maxBlock > int(kMaxBlock);
-        const U now = nowUs();
+        const U now = clock_();
         U cur = r_->pluginClaim.load();
-        owner_ = false;
-        if (cur == token_) owner_ = true;
-        else if (cur == 0) owner_ = r_->pluginClaim.compare_exchange_strong(cur, token_);
-        else {
-            const U beat = r_->pluginBeatUs.load();
-            if (!fresh(beat, now, 500000)) owner_ = r_->pluginClaim.compare_exchange_strong(cur, token_);
+        // BL-022: the heartbeat before the claim. Another instance that finds
+        // this claim then finds it alive, and does not take it over at once.
+        // Another claim every time: of two that replace the same one, one does.
+        if ((owner_ && cur == claim_) || cur == 0 || !fresh(r_->pluginBeatUs.load(), now, 500000)) {
+            r_->pluginBeatUs.store(now, std::memory_order_release);
+            const U next = nextClaim();
+            owner_ = r_->pluginClaim.compare_exchange_strong(cur, next);
+            if (owner_) claim_ = next;
+        } else {
+            owner_ = false;
         }
         if (!owner_) { r_->busyInstances.fetch_add(1); return false; }
         r_->pluginRate.store(rate_);
@@ -383,14 +395,14 @@ public:
 
     void setRealtime(bool realtime) noexcept {
         offline_.store(!realtime);
-        if (owner_) r_->pluginMode.store(realtime ? mRealtime : mOffline);
+        if (owns()) r_->pluginMode.store(realtime ? mRealtime : mOffline);
     }
 
     // Non-RT: give the bridge up (the body sees the claim go and faults).
     void deactivate() noexcept {
         if (!r_ || !owner_) return;
-        r_->pluginMode.store(0);
-        U mine = token_;
+        // The claim alone (BL-022): the mode may be another instance's by now.
+        U mine = claim_;
         r_->pluginClaim.compare_exchange_strong(mine, 0);
         owner_ = false;
     }
@@ -409,17 +421,17 @@ public:
     }
     void requestRecover() noexcept {
         localStop_.store(false);
-        if (r_ && owner_) r_->recoverRequests.fetch_add(1);
+        if (owns()) r_->recoverRequests.fetch_add(1);
     }
 
     Status status() const noexcept {
         Status s{};
-        s.owner = owner_;
+        s.owner = owns();
         s.offline = offline_.load();
         s.localStop = localStop_.load();
         s.epoch = epoch_;
         if (r_) {
-            const U now = nowUs();
+            const U now = clock_();
             s.hostAlive = hostAlive(*r_, now);
             s.serving = s.hostAlive && r_->hostServing.load() == std::uint32_t(epoch_);
             s.underruns = r_->downUnderrun.load();
@@ -434,6 +446,7 @@ public:
     }
     // Non-RT, before activate: the wake signal object (SharedRegion::wakeHandle).
     void setWakeHandle(void* h) noexcept { wake_ = h; }
+    void setClock(BridgeClock c) noexcept { clock_ = c; }  // tests, before activate
     U epoch() const noexcept { return epoch_; }
     U position() const noexcept { return pos_; }
     bool owner() const noexcept { return owner_; }
@@ -451,12 +464,12 @@ public:
         const bool bypass = bypass_.load(std::memory_order_relaxed);
         const bool monitor = bypass || monitor_.load(std::memory_order_relaxed);
         // Pass-through (or silence) when this instance cannot use the bridge.
-        const bool usable = r_ && owner_ && !offline_.load(std::memory_order_relaxed) && !oversize_ && n <= int(maxBlock_) && rate_;
+        const bool usable = owns() && !offline_.load(std::memory_order_relaxed) && !oversize_ && n <= int(maxBlock_) && rate_;
         if (!usable) {
             dryOnly(ins, inCh, outs, outCh, n, monitor);
             return;
         }
-        const U now = nowUs();
+        const U now = clock_();
         r_->pluginBeatUs.store(now, std::memory_order_release);
         r_->callbacks.fetch_add(1, std::memory_order_relaxed);
         const U p = pos_;
@@ -533,6 +546,17 @@ public:
     }
 
 private:
+    // Still the owner: another instance may have taken the bridge over while
+    // this one was not called (BL-022). Then it passes through until activated.
+    bool owns() const noexcept { return r_ && owner_ && r_->pluginClaim.load(std::memory_order_acquire) == claim_; }
+    // Differs by instance (token_) and activation (splitmix64, never 0).
+    U nextClaim() noexcept {
+        U z = token_ + ++activations_ * 0x9E3779B97F4A7C15ull;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z ^= z >> 31;
+        return z ? z : 1;
+    }
     static float finite(float v) noexcept { return std::isfinite(v) ? v : 0.f; }
 
     void finish(U p, U un, bool underrun, bool host) noexcept {
@@ -591,7 +615,8 @@ private:
     }
 
     Region* r_{};
-    U token_{};
+    U token_{}, claim_{}, activations_{};  // claim_: what this instance wrote into pluginClaim
+    BridgeClock clock_{};
     void* wake_{};  // 4.5.5j.1 wake signal object (Windows event; unused on POSIX)
     bool owner_{}, oversize_{};
     std::atomic<bool> offline_{false};  // setNonRealtime may come from another host thread

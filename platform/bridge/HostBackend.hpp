@@ -88,6 +88,7 @@ struct HostOptions {
     void (*sleepUs)(void*, U){};   // default: preciseSleepUs
     void (*threadInit)(void*){};   // called once on the backend thread (e.g. Windows MMCSS)
     bool manual{false};            // tests: no thread; pump() drives
+    BridgeClock clock{};           // tests: virtual time (default: nowUs)
     bool downmixMono{true};
     // Extra frames on the return path beyond one DAW block (0: the minimum,
     // L = max block). Trades latency for tolerance of late body wake-ups.
@@ -185,13 +186,18 @@ public:
     ~HostBackend() override { close(); }
 
     std::vector<std::string> outputs() override {
-        if (r_ && pluginAlive(*r_, nowUs())) return {kName};
+        if (r_ && pluginAlive(*r_, o_.clock())) return {kName};
         return {};
     }
 
     bool open(const wl::DeviceRequest& req, wl::Negotiated& actual) override {
         refusal_ = Refusal::none;
-        if (!r_ || !pluginAlive(*r_, nowUs())) return refuse(Refusal::noPlugin);
+        // Before what belongs to it (BL-022): the plugin stores its rate and
+        // block, then the epoch. Read last, a new epoch could come with the
+        // block of the one before and nothing would notice. Read first, values
+        // of a later activation end at the next pump (`restarted`).
+        const U epoch = r_ ? r_->pluginEpoch.load(std::memory_order_acquire) : 0;
+        if (!r_ || !pluginAlive(*r_, o_.clock())) return refuse(Refusal::noPlugin);
         if (req.firstOutput != 0 || req.firstInput != 0 || req.inputs < 0 || req.inputs > 2) return refuse(Refusal::channels);
         const unsigned rate = r_->pluginRate.load();
         bool rateOk = false;
@@ -199,7 +205,7 @@ public:
         if (!rateOk) { refusedRate_ = rate; return refuse(Refusal::rate); }
         const unsigned maxBlock = r_->pluginMaxBlock.load();
         if (maxBlock == 0 || maxBlock > kMaxBlock || maxBlock > jamroom::audio::maxFrames) return refuse(Refusal::block);
-        served_ = r_->pluginEpoch.load(std::memory_order_acquire);
+        served_ = epoch;
         rate_ = rate;
         maxBlock_ = maxBlock;
         L_ = maxBlock + std::min(o_.marginFrames, kMaxBlock);  // return-path cost: the DAW's maximum block (docs/VST3_BRIDGE_IO.md 5)
@@ -218,7 +224,7 @@ public:
         underrunRun_ = 0;
         windowRecords_ = 0;
         overflowSeen_ = r_->upOverflow.load();
-        lastRecordUs_ = nowUs();
+        lastRecordUs_ = o_.clock();
         // Discard any backlog of an earlier session: only records written from now on.
         r_->upRead.store(r_->upWrite.load(std::memory_order_acquire), std::memory_order_release);
         r_->downEnd.store(0, std::memory_order_release);
@@ -229,7 +235,7 @@ public:
         r_->hostLatency.store(L_);
         r_->hostServing.store(std::uint32_t(served_));
         r_->hostEpoch.fetch_add(1);
-        r_->hostBeatUs.store(nowUs(), std::memory_order_release);
+        r_->hostBeatUs.store(o_.clock(), std::memory_order_release);
         r_->hostState.store(hOpen, std::memory_order_release);
         return true;
     }
@@ -237,9 +243,9 @@ public:
     bool start(wl::DeviceSink& sink) override {
         sink_ = &sink;
         sink.started(double(rate_), int(maxBlock_));
-        r_->hostBeatUs.store(nowUs(), std::memory_order_release);
+        r_->hostBeatUs.store(o_.clock(), std::memory_order_release);
         r_->hostState.store(hRunning, std::memory_order_release);
-        lastRecordUs_ = nowUs();
+        lastRecordUs_ = o_.clock();
         if (!o_.manual) {
             run_.store(true);
             thread_ = std::thread([this] {
@@ -273,7 +279,7 @@ public:
     // mode). Returns the number of records handled.
     std::size_t pump() noexcept {
         if (!r_ || !sink_) return 0;
-        const U now = nowUs();
+        const U now = o_.clock();
         r_->hostBeatUs.store(now, std::memory_order_release);
         if (faulted_.load(std::memory_order_relaxed)) {
             r_->upRead.store(r_->upWrite.load(std::memory_order_acquire), std::memory_order_release);  // drain
@@ -295,7 +301,7 @@ public:
                 emptyUs_ = handled ? lastRecordUs_ : now;
                 break;
             }
-            const U begin = nowUs();
+            const U begin = o_.clock();
             const UpRecord& rec = r_->up[rd % kUpSlots];
             const U epoch = rec.epoch, pos = rec.pos, tUs = rec.tUs;  // copied: the slot is reused once upRead moves
             const std::uint32_t n = rec.n, flags = rec.flags;
@@ -364,7 +370,7 @@ public:
             expected_ += n;
             r_->hostRecords.fetch_add(1, std::memory_order_relaxed);
             // Up-path wake latency: the plugin's callback entry to now.
-            const U t = nowUs();
+            const U t = o_.clock();
             wake_.add(t >= tUs ? t - tUs : 0);
             if (missed) lateRecords_.fetch_add(1, std::memory_order_relaxed);
             // Slack: time left against the nominal read time (DAW entry + L);
@@ -531,7 +537,7 @@ private:
                 return;
             }
             case WakeMode::hybrid: {
-                const U now = nowUs();
+                const U now = o_.clock();
                 const U due = nextDueUs_ > o_.guardUs ? nextDueUs_ - o_.guardUs : 0;
                 // Far from the predicted record: one timed sleep to just before it
                 // (at most recordStaleUs / 4, so a stalled DAW is still detected).
