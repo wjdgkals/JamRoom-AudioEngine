@@ -1,5 +1,5 @@
-state=held
-holder=run-20261226-1957
-started=2026-12-26T19:57:53Z
-heartbeat=2026-12-26T20:41:32Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261226-1957 2026-12-26T20:41:34Z BL-017 end-to-end latency tool done; CI 52002787557 (Linux) and 52005421960 (Windows) running
