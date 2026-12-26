@@ -6,6 +6,7 @@
 //   pair_session_test held|reopen|silent|stall|self|leave|latency|echo DIR
 #include "Measure.hpp"
 #include "PairSession.hpp"
+#include "Recording.hpp"
 #ifdef _WIN32
 #include "WinTimer.hpp"
 #endif
@@ -27,17 +28,24 @@ static void expect(bool ok, const std::string& what) {
 struct Device final : DeviceBackend, DeviceSink {
     int cable{-1};
     std::deque<float> wire;
+    bool recorder{};  // BL-018: what a recorder at its input and output would take
+    recording::Stereo taken;
     pair::eng::SimDevice d{{256}};
     std::atomic<bool> gone{false};
     DeviceSink* sink{};
     std::vector<std::string> outputs() override { return gone ? std::vector<std::string>{} : d.outputs(); }
     bool open(const DeviceRequest& r, Negotiated& a) override { return d.open(r, a); }
-    bool start(DeviceSink& s) override { sink = &s; return d.start(cable < 0 ? s : *this); }
+    bool start(DeviceSink& s) override { sink = &s; return d.start(cable < 0 && !recorder ? s : *this); }
     void stop() override { d.stop(); }
     void close() override { d.close(); }
-    void started(double rate, int buffer) noexcept override { wire.assign(std::size_t(cable + buffer), 0.f); sink->started(rate, buffer); }
+    void started(double rate, int buffer) noexcept override { wire.assign(std::size_t(std::max(cable, 0) + buffer), 0.f); sink->started(rate, buffer); }
     void fault(DeviceFault f) noexcept override { sink->fault(f); }
-    void capture(const float* const*, int channels, int frames) noexcept override {
+    void capture(const float* const* ins, int channels, int frames) noexcept override {
+        if (recorder) {
+            if (taken.in.size() + std::size_t(frames) <= taken.in.capacity()) taken.in.insert(taken.in.end(), ins[0], ins[0] + frames);
+            sink->capture(ins, channels, frames);
+            return;
+        }
         float x[4096]{};
         for (int i = 0; i < frames; ++i) { x[i] = -0.3f * wire.front(); wire.pop_front(); }  // quieter and turned over
         const float* in[]{x, x};
@@ -45,6 +53,10 @@ struct Device final : DeviceBackend, DeviceSink {
     }
     void render(float* const* outs, int channels, int frames) noexcept override {
         sink->render(outs, channels, frames);
+        if (recorder) {
+            if (taken.out.size() + std::size_t(frames) <= taken.out.capacity()) taken.out.insert(taken.out.end(), outs[0], outs[0] + frames);
+            return;
+        }
         wire.insert(wire.end(), outs[0], outs[0] + frames);
     }
 };
@@ -222,6 +234,9 @@ int main(int argc, char** argv) {
     } else if (s == "echo") {
         a.more = {{"echo", "1"}};
         b.dev.cable = 480;
+        a.dev.recorder = true;
+        a.dev.taken.in.reserve(48000 * 40);
+        a.dev.taken.out.reserve(48000 * 40);
         both(25, 25);
         const double device = a.value("latency_echo", "peer_device_ms"), is = (256 + 480) / 48.0;
         std::printf("     the peer's device and cable %.2f ms, reported %.2f\n", is, device);
@@ -229,6 +244,12 @@ int main(int argc, char** argv) {
         std::printf("     %s\n", calm ? "calm" : "disturbed: a wider limit");
         expect(a.value("latency_echo", "found") >= 2 && std::fabs(device - is) < (calm ? 0.6 : 6), "a sound that comes back through the peer's cable gives the time of its device");
         expect(!b.has("latency_echo"), "only the side that asks");
+        // BL-018: an outside recording of the same session, without its help.
+        const auto rec = recording::measure(a.dev.taken, 600);
+        const double back = a.value("latency_echo", "p50"), sum = 2 * a.value("latency", "mean_of_both_ms") + device;
+        std::printf("     recorded there and back %.2f ms (found %u of %u, silences %u), the engine's own %.2f, both ways and the peer's device %.2f\n", rec.delay.middle(), rec.found, rec.tried,
+                    rec.silences, back, sum);
+        expect(rec.found >= 40 && std::fabs(rec.delay.middle() - back) < (calm ? 0.6 : 6) && std::fabs(rec.delay.middle() - sum) < (calm ? 1.2 : 12), "a recording from outside agrees with the engine's own measure");
     } else return 2;
     if (failures) std::printf("---- a\n%s---- b\n%s", a.text.c_str(), b.text.c_str());
     std::printf("SUMMARY failures=%d\n", failures.load());

@@ -31,7 +31,8 @@ build/p2multi --allow-loopback-and-recover 4 24 fault=gap fault_ms=100   # 4.5.5
 | P2 실시간 | `engine_loopback_realtime` | 1 | 없음 | 스레드 가상 장치 2개, 실제 AOO 루프백, 합성 PCM, 명시 Recover, 18 s |
 | 두 컴퓨터용 연결 결정적(BL-017) | `engine_remote_*` | 6 | 없음 | 주소로만 연결한 두 엔진: 한쪽이 늦게 시작, 껐다 다시 켬(잠금 유지, 명시적 Recover), 모르는 주소의 패킷, 포트·기본 루프백, 시계 차이 측정, 측정용 메시지 검사 |
 | 두 컴퓨터 사이의 지연 측정(BL-017) | `path_latency` | 1 | 없음 | 소리 조각 찾기(손실·반전·현·일정한 음), 상대 값의 검사, 시계 차이의 오차, 출력 기록, 가상 시간에서 알려진 지연과의 일치 |
-| 두 컴퓨터용 세션 실시간(BL-017) | `engine_pair_*` | 9 | 없음 | `p2pair` 두 프로세스 45 s, 프로그램 멈춤 뒤 송신 꺼짐 표시, 장치 재열기 실패 뒤 복구, 자기 주소 거부, 상대의 종료 구분, 전체 지연을 장치 기록의 정답과 비교(`latency`), 케이블 되돌림(`echo`) |
+| 외부 녹음 분석(BL-018) | `recording` | 1 | 없음 | WAV 읽기(형식, 잘린 파일, 잘못된 머리글), 지연을 아는 녹음, 잡음·누화·둔한 소리, 버퍼 변경, 늘어나는 지연, 끊김의 수와 길이, 채널 뒤바뀜, 돌아온 소리 없음 |
+| 두 컴퓨터용 세션 실시간(BL-017) | `engine_pair_*` | 9 | 없음 | `p2pair` 두 프로세스 45 s, 프로그램 멈춤 뒤 송신 꺼짐 표시, 장치 재열기 실패 뒤 복구, 자기 주소 거부, 상대의 종료 구분, 전체 지연을 장치 기록의 정답과 비교(`latency`), 케이블 되돌림(`echo`, 같은 합주의 외부 녹음과 대조 포함) |
 | DAW 시험용 본체의 로그(BL-017) | `bridge_daw_calls`, `body_log_steps`, `body_log_session` | 3 | 없음 | DAW가 부른 크기·간격의 집계(가상 시간), 단계별 시간 계산, 흉내 낸 DAW가 연결·Recover·버퍼 변경·Bypass·Stop을 하는 동안의 로그 전체(`session`, 실시간 약 8 s) |
 | 합주 품질 평가 출력(BL-025) | `engine_playing_quality_*`, `engine_recovery_heard-*` | 3 + 3 | 없음 | `quality` 줄의 값을 정답을 아는 신호·집계, 그리고 엔진 출력 파형과 대조(`docs/QUALITY_BL025.md`) |
 | P2 다중 참가자 실시간 | `engine_multi_realtime` | 1 | 없음 | `p2multi` 4명 전체 메시, 20 s(4.5.5d) |
