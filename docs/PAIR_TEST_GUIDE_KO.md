@@ -108,6 +108,7 @@ p2pair --allow-network-and-recover peer=127.0.0.1 port=47810 peer_port=47800 blo
 | `sound` | `lost_blocks`, `zeroed_ms` | 잃은 소리. 0으로 채운 시간은 원본 재생이 아니다 |
 | `interruptions` | `resumed`, `locked` | 저절로 돌아온 끊김과, `r`을 누를 때까지 이어진 무음 |
 | `engine` | `advised_buffer_blocks` | 잰 여유로 계산한 권장 버퍼(적용하지 않음) |
+| | `own_stalls_skipped`, `skipped_ms` | `skip=1`을 켰을 때만: 내 오디오 장치가 잠깐(0.01–0.5초) 멈췄다 돌아와 지금의 소리로 건너뛴 횟수와 시간(`docs/LIFECYCLE_BL022.md` 7절) |
 
 `PAIR status` 줄의 `lost`, `late`, `breaks` 등은 그 줄이 맡은 구간(`over_s`)의 값이다. 이름이 `_total`로 끝나는 값만 누적이다. `none`과 `unknown`은 0이 아니라 **재지 못했다**는 뜻이다.
 

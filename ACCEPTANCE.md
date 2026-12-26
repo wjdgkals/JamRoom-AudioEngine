@@ -63,7 +63,7 @@
 | 재전송 요청량, 모자란 대역폭 | D | `resend-load-*`, `resend-follows`, `resend-spell`, `resend-again` |
 | 패킷 순서 변경 | C, D | `resend-order`, `resend-needless`, `mixed-wireless-*` |
 | 네트워크 지터 | B, C, D | p2lat WAN 조건(4.5.5i), `recover-irregular-*`, `margin-hold-*`, `margin-advice-*` |
-| 자기 장치 콜백 정지 | A, F | `device-held-*` |
+| 자기 장치 콜백 정지 | A, F | `device-held-*`, `life-short-*`(짧은 멈춤 뒤 이어지기, 옵션 `skipStall`) |
 | 장치 클록 편차 | C, E | `engine_clock_clock-*` |
 | 두 컴퓨터의 시계 차이 | C | `headroom-*`, `engine_clock_clock-host` |
 | 적응형 버퍼 크기 변경 | C | `adapt-late-*`, `adapt-once-*`, `adapt-ramp`, `adapt-again`, `adapt-same`, `adapt-three` |

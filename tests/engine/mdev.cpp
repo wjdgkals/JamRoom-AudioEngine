@@ -18,6 +18,7 @@
 #include "MultiMeasure.hpp"
 #include "WinCrash.hpp"
 
+#include <chrono>
 #include <complex>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <thread>
 
 using namespace jamroom::audio;
 using namespace jamroom::audio::p2;
@@ -70,6 +72,8 @@ public:
     // SimDevice (no catch-up: the frame axis falls behind real time); 2 skip
     // like a hardware clock (the skipped frames are lost, the axis stays).
     int stallMode{0};
+    unsigned stallQueued{0};  // modes 1 and 2: callbacks that come at once first
+    unsigned atOnce_{0};
     U reanchors{}, skippedFrames{}, behindFrames{};  // behindFrames: of mode 1, output and input behind the global axis
 
     std::vector<std::string> outputs() override { return {"manual"}; }
@@ -165,7 +169,8 @@ public:
         ++j_;
         exact_ += double(n) * upf;
         if (after) after();
-        if (stallMode && double(vnow) > exact_ + 20000) {
+        if (stallMode && double(vnow) > exact_ + 20000 && ++atOnce_ > stallQueued) {
+            atOnce_ = 0;
             if (stallMode == 1) {  // SimDevice: re-anchor, the frames continue from where they were
                 behindFrames += U((double(vnow) - exact_) / upf);
                 exact_ = double(vnow);
@@ -534,7 +539,30 @@ static void mesh(Sim& s, unsigned n) {
             if (i != j && (s.slotOf[i][j] = s.p[i].eng->addPeer(*s.p[j].eng, j + 1)) < 0) { std::printf("setup addPeer failed\n"); std::exit(2); }
 }
 
+// The scenarios run in virtual time, but the datagrams go through the system:
+// on a busy machine it may hand them over later, and a millisecond then is much
+// virtual time (suspected of life-closed-64 in CI 51872422636: one of its runs
+// silent on both sides). What `i` sent is waited for, and it is said if that was needed.
+struct Handover {
+    U late{}, missing{};
+    void after(const Sim& s, std::size_t i, unsigned sent) {
+        if (!sent || missing > 20) return;  // some go to nobody here
+        const auto there = [&] {
+            std::size_t n = 0;
+            for (std::size_t j = 0; j < s.p.size(); ++j) n += j != i && s.p[j].eng->rxPort().wait(0);
+            return n >= std::min<std::size_t>(sent, s.p.size() - 1);
+        };
+        if (there()) return;
+        for (int ms = 0; ms < 50; ++ms) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (there()) { ++late; return; }
+        }
+        ++missing;
+    }
+};
+
 static void run(Sim& s, std::vector<std::size_t> openNow) {
+    Handover handover;
     vnow = 1000000000;
     s.t0 = g_t0 = vnow;
     U nextOwner = vnow;
@@ -552,7 +580,9 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
         for (auto& q : s.p) {
             bool held = false;
             for (const auto& w : q.txStalls) held |= s.now() >= w.first && s.now() < w.second;
+            const unsigned datagrams = q.eng->txPort().sent;
             const auto sent = held ? 0u : q.eng->txStep();
+            handover.after(s, std::size_t(&q - s.p.data()), q.eng->txPort().sent - datagrams);
             if (sent && vnow >= s.t0 + s.txSettleUs) {
                 if (q.prevTx) q.maxInterval = std::max(q.maxInterval, vnow - q.prevTx);
                 q.prevTx = vnow;
@@ -582,6 +612,7 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
         }
         vnow += 50;
     }
+    if (handover.late) std::printf("INFO %llu datagrams were handed over late by the system and waited for\n", (unsigned long long)handover.late);
     if (std::getenv("MDEV_HASH")) {  // to compare builds: every sample every participant was given
         U h = 1469598103934665603ull, n = 0;
         for (auto& q : s.p)
@@ -7057,10 +7088,13 @@ int main(int argc, char** argv) {
         U jitterUs{};
         double loss{};
         bool recover{};               // Recover 1 s after it
+        bool cut{};                   // no data for 300 ms at 15 s
+        unsigned queued{};            // so many callbacks come at once first, the rest is lost
     };
     struct ShortRun {
         U gaps{}, ends{}, silent{}, old{}, over{}, skips{}, skipped{}, otherFailed{}, late{};
         long before{}, after{};
+        U logged{}, locked{}, loggedFrames{};  // interruptions in the log, those that ended locked
         bool heard{}, open{};
         double backAt{-1};  // first sound after the Recover (s)
         std::size_t hash{};
@@ -7083,6 +7117,10 @@ int main(int argc, char** argv) {
             q.fault = std::make_unique<FaultPlan>();
             q.fault->rules.push_back({0, 10, 19, 1, c.loss});
         }
+        if (c.cut) {
+            q.fault = std::make_unique<FaultPlan>();
+            q.fault->rules.push_back({0, 15, 15.3, 1, 0});
+        }
         std::vector<double> at;
         if (c.ms > 0) at.push_back(12);
         if (c.again > 0) at.push_back(12 + c.again);
@@ -7091,6 +7129,7 @@ int main(int argc, char** argv) {
         make(*s, c.n - 1);
         mesh(*s, c.n);
         q.dev->stallMode = c.mode;
+        q.dev->stallQueued = c.queued;
         q.dev->jitterUs = c.jitterUs;
         for (const double t : at) q.dev->stalls.push_back({t, c.ms});
         const double back = 12 + c.again + c.ms / 1000;
@@ -7105,6 +7144,11 @@ int main(int argc, char** argv) {
         r.skips = q.eng->stats().stallSkips;
         r.skipped = q.eng->stats().stallFrames;
         r.late = q.eng->stats().rxLate;
+        for (const auto& o : q.own.outages) {
+            ++r.logged;
+            r.locked += o.result == Outage::Result::locked;
+            r.loggedFrames += o.frames;
+        }
         for (auto& p : s->p) r.over += p.dev->overCeiling;
         const auto a = analyse(*s, 0, {1}, sec(10), sec(11.9)).src[0];
         r.before = a.lag;
@@ -7185,6 +7229,7 @@ int main(int argc, char** argv) {
                     const auto on = shortRun(c);
                     const std::string n = "life-short-long " + b + ", " + std::to_string(int(ms)) + " ms, hold " + std::to_string(hold) + ": ";
                     expect(on.ends == 1 && on.old == 0 && on.silent >= sec(0.24), n + "locked by its first callback, nothing old");
+                    expect(on.logged == 1 && on.locked == 1, n + "in the log as what locked it");
                     expect(on.open && on.heard && on.backAt >= 0 && on.backAt < 0.1, n + "a Recover is heard within 100 ms");
                 }
         };
@@ -7207,6 +7252,37 @@ int main(int argc, char** argv) {
             go(c, "callbacks of two blocks");
             c.sizes = {block / 2};
             go(c, "callbacks of half a block");
+        };
+        // An interruption after a skip is logged as long as without one.
+        tests["life-short-log-" + b] = [shortRun, block, b] {
+            Short c{block, 0, 2, true, 100};
+            c.cut = true;
+            const auto plain = shortRun(c);
+            c.ms = 200;
+            const auto after = shortRun(c);
+            std::printf("INFO life-short-log %s: %llu frames, after a skip %llu\n", b.c_str(), (unsigned long long)plain.loggedFrames, (unsigned long long)after.loggedFrames);
+            expect(plain.logged == 1 && plain.locked == 1 && after.logged == 1 && after.locked == 1 && plain.loggedFrames >= sec(0.09) &&
+                   after.loggedFrames + block >= plain.loggedFrames && after.loggedFrames <= plain.loggedFrames + block, "life-short-log " + b + ": locked after as long as without a skip before");
+        };
+        // The device catches up with a part of it, then with all of it, also
+        // when that is more than the queue holds.
+        tests["life-short-catch-" + b] = [shortRun, block, b] {
+            for (const double ms : {30., 60., 100., 200.}) {
+                for (const unsigned queued : {1u, 2u, 3u, 4u, 6u}) {
+                    if (queued * block * 1000 / 48 + 20000 > ms * 1000) continue;
+                    Short c{block, ms};
+                    c.queued = queued;
+                    const auto on = shortRun(c);
+                    const std::string n = "life-short-catch " + b + ", " + std::to_string(int(ms)) + " ms, " + std::to_string(queued) + " at once: ";
+                    expect(on.ends == 0 && on.gaps == 0 && on.heard && std::labs(on.after - on.before) <= long(block) + 2 && on.late == 0, n + "goes on, with the delay it had");
+                }
+                Short c{block, ms, 0, false, 500};
+                const auto off = shortRun(c);
+                c.skip = true;
+                const auto on = shortRun(c);
+                const std::string n = "life-short-catch " + b + ", " + std::to_string(int(ms)) + " ms, all at once: ";
+                expect(on.open && on.heard && on.ends == 0 && on.gaps == off.gaps && on.silent <= off.silent + 128 && std::labs(on.after - off.after) <= 2 && on.skipped == 0, n + "no worse than without the option, nothing skipped for good");
+            }
         };
         // The whole program stands still: AOO's queue runs out as it does without
         // the option, so this takes a hold. It is silent for less long.
