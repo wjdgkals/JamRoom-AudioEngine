@@ -1917,6 +1917,7 @@ private:
         bool keepSurplus{};  // B3b: dropped out again soon after a return
         int occDir{};  // guard: +1 draining a backlog, -1 refilling, 0 idle
         bool settledBefore{};  // 4.5.5f: the guard reference had settled before the current outage
+        double each{1};                  // length of its blocks, in blocks of this engine
         double capacity{1};              // BL-035: AOO's audio queue for the stream (frames of this device): a fill of 1
         U steady{};                      // BL-035: 1.5 times the datagrams a tick brings of blocks this short: no backlog
         double fillWas{-1}, came{};      // BL-010 R2: frames queued after the last tick (-1: not playing); frames that came while it plays
@@ -2455,6 +2456,7 @@ private:
         // frames of this device: the sender's rate and block can be others.
         const double theirs = std::max(8000, int(f.header.samplerate)), size = std::max(1, int(f.header.blocksize));
         sl.capacity = std::max(1.0, std::ceil(std::max(std::floor(std::max(0, cfg_.aooBufferMs) * theirs / 1000), double(cfg_.block)) / size)) * size * (rate_ > 0 ? rate_ : 48000.0) / theirs;
+        sl.each = size * (rate_ > 0 ? rate_ : 48000.0) / theirs / double(cfg_.block);
         sl.steady = U(std::ceil(1.5 * double(cfg_.block) * theirs / (size * (rate_ > 0 ? rate_ : 48000.0))));
         // Those 14 are the sender's frames; one more, as the ratio moves.
         if (cfg_.sincResampler)
@@ -2719,7 +2721,7 @@ private:
         }
         if (sl.marginSkip) return;
         if (rxClock_.steps() != sl.needSteps) return;  // another time axis: known again at the next playing tick
-        const double left = sl.needUs + double(seq - sl.needSeq) * period - double(lookUs_);
+        const double left = sl.needUs + double(seq - sl.needSeq) * period * sl.each - double(lookUs_);
         m.blocks.fetch_add(1, std::memory_order_relaxed);
         // Against the configured buffer, without what adaptive has added: what
         // the C1 report means stays the same, and a wait is a late block.
@@ -3036,7 +3038,7 @@ private:
     void seeHeadroom(Slot& sl) noexcept {
         if (!std::exchange(sl.headNew, false) || !sl.headSet || sl.headSteps != rxClock_.steps()) return;
         const double period = double(cfg_.block) * 1e6 / rxClock_.rate();
-        const double left = sl.headUs + double(sl.newest - sl.headSeq) * period - double(clock_.now(clock_.data));
+        const double left = sl.headUs + double(sl.newest - sl.headSeq) * period * sl.each - double(clock_.now(clock_.data));
         sl.headBest = std::max(sl.headBest, left * 1e-6 * rxClock_.rate());
     }
     // After tick sl.k, `queued` frames in AOO's queue (steady: it plays).

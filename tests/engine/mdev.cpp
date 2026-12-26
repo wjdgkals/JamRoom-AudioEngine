@@ -6528,32 +6528,34 @@ int main(int argc, char** argv) {
                 expect(hi - lo <= std::max(64l, long(block) / 2) + 76, n + ": the delay stays");
             }
         };
+    struct Way {  // each datagram up to `most` ms late at random, in order
+        std::deque<U> due;
+        U n{};
+        double most{};
+        double until{1e9};  // s: calm from then on
+        static int verdict(void* d, unsigned, U now) {
+            auto& w = *static_cast<Way*>(d);
+            U z = ++w.n * 0x9E3779B97F4A7C15ull;  // splitmix64
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            const U at = now + 1000 + U((double(now - g_t0) < w.until * 1e6 ? w.most * 1000 : 0.0) * double((z ^ (z >> 31)) % 1000000) / 1e6);
+            w.due.push_back(w.due.empty() ? at : std::max(at, w.due.back()));  // in order
+            return 2;
+        }
+        static bool release(void* d, unsigned, U now) {
+            auto& w = *static_cast<Way*>(d);
+            if (w.due.empty()) return true;
+            if (now < w.due.front()) return false;
+            w.due.pop_front();
+            return true;
+        }
+    };
     // Found by review (APR-008): each block 0 to 25 ms late at random, the queue on
     // the rise. The largest burst raised the goal, for good; then AOO's queue had no
     // room for the next one and dropped everything in it: 5 interruptions, none with mode 3.
     for (const unsigned block : {128u, 64u})
         tests["drift-bursts-" + std::to_string(block)] = [hostRun, hostLine, block] {
-            struct Way {
-                std::deque<U> due;
-                U n{};
-                double most{};
-                static int verdict(void* d, unsigned, U now) {
-                    auto& w = *static_cast<Way*>(d);
-                    U z = ++w.n * 0x9E3779B97F4A7C15ull;  // splitmix64
-                    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-                    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-                    const U at = now + 1000 + U(w.most * 1000 * double((z ^ (z >> 31)) % 1000000) / 1e6);
-                    w.due.push_back(w.due.empty() ? at : std::max(at, w.due.back()));  // in order
-                    return 2;
-                }
-                static bool release(void* d, unsigned, U now) {
-                    auto& w = *static_cast<Way*>(d);
-                    if (w.due.empty()) return true;
-                    if (now < w.due.front()) return false;
-                    w.due.pop_front();
-                    return true;
-                }
-            } way[2];
+            Way way[2];
             const double most = block == 128 ? 25 : 13;
             U gaps[2]{};
             for (const int occ : {3, 5}) {
@@ -6568,6 +6570,29 @@ int main(int argc, char** argv) {
                 if (occ == 5) expect(b.s->p[0].eng->peerStats(0).aooLost == 0 && b.ends == 0, n + "nothing that came was dropped, never locked");
             }
             expect(gaps[1] <= gaps[0], "drift-bursts " + std::to_string(block) + ": no more interruptions than with mode 3");
+        };
+    // Found while BL-038 was designed: the sender's network blocks are smaller than the
+    // listener's. The headroom counted each as one of the listener's: a goal nobody
+    // can reach, refilled until AOO's queue ran over and dropped sound that could be played.
+    for (const auto& [theirs, mine] : {std::pair<unsigned, unsigned>{64, 256}, {128, 256}, {64, 128}, {256, 128}})
+        tests["drift-blocks-" + std::to_string(theirs) + "-" + std::to_string(mine)] = [hostRun, hostLine, theirs = theirs, mine = mine] {
+            for (const double ppm : {0.0, 60.0}) {
+                Way w;
+                w.most = 20;
+                w.until = 60;
+                U lost = 0;
+                const auto b = hostRun(mine, 5, ppm, 300, 500, 0, 0, [&w](Sim& s) { s.p[0].eng->setRxFault({&w, &Way::verdict, nullptr, &Way::release}); },
+                                       [&](double t, Sim& m) { if (t < 70) lost = m.p[0].eng->peerStats(0).aooLost; }, false,
+                                       [theirs](Sim& s) { s.p[1].block = theirs; s.sizes[1] = {theirs}; });
+                const std::string n = "drift-blocks " + std::to_string(theirs) + " to " + std::to_string(mine) + ", " + std::to_string(int(ppm)) + " ppm: ";
+                hostLine(n, b);
+                long lo = std::numeric_limits<long>::max(), hi = 0;
+                for (const auto& [t, x] : b.lag) if (t > 180) { lo = std::min(lo, x); hi = std::max(hi, x); }
+                lost = b.s->p[0].eng->peerStats(0).aooLost - lost;
+                std::printf("INFO %slost %llu blocks on the calm path, %ld to %ld frames from 180 s on\n", n.c_str(), (unsigned long long)lost, lo, hi);
+                expect(lost == 0 && b.ends == 0, n + "nothing dropped once the path is calm, never locked");
+                expect(lo > 0 && hi - lo <= long(mine) / 2 + 76, n + "the delay stays");
+            }
         };
     // Found by review (APR-008): another policy while the reserve is in use. Its
     // floor is no reason to refill the same once more (8 ms that stayed).
