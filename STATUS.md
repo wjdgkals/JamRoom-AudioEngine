@@ -12,23 +12,24 @@
 | 활성 브랜치 | `research/autonomous-audio` |
 | 출발 커밋 | `76248c2`(`research/stage455j1-bridge`, 4.5.5j.1 승인) |
 | 검증된 기준선 | `b640865`(run-20261226-0857에서 승격. BL-015 스테레오, BL-032, BL-016, 모두 기본값은 전과 같음): Linux 51918635055 전체 성공(결정적·실시간, 새니타이저 2종 각 3묶음, multi, 벤치 30 s 8/8). Windows 51908517847 전체 성공(4명 600 s, 6명 3/3, 벤치 8/8). **예외:** 120 s 벤치는 `8bc3099`에서만 돌렸고, 앞선 커밋의 BL-002·BL-028 실패는 미해결 그대로다. 개발 기준선이며 최종 제품 설정도, 128·64 장시간 안정 기준선도 아니다. 이전: `1b20a70`, `3ec9297`, `8bc3099`, `4cb0ec4`, `71552d0`, `80d471f` |
-| 후보 커밋 | `15a7d6b`(`ac0a27c`에 외부 녹음 분석 도구 `p2rec`를 더함. 엔진은 같음. 로컬 결정적 550/550, 실시간 17/17). 앞 후보 `ac0a27c`(BL-017의 DAW 시험 로그): **Windows 52011787990 전체 성공, Linux 52012846658은 새니타이저 10개만 진행 중**. `97c4072`: Windows 52005421960, Linux 52002787557 전체 성공. **기준선으로 올리지 않는다:** 모드 3보다 나쁜 조건이 남아 있다(BL-038) |
+| 후보 커밋 | `37faf20`(BL-032 나머지: 상대가 보낸 비정상 메시지가 엔진을 멈추거나 끝내지 못하게 함, 기본 경로). CI 진행 중. 앞 후보 `15a7d6b`: Windows 52019160280 전체 성공. `ac0a27c`: Linux 52012846658, Windows 52011787990 전체 성공. **기준선으로 올리지 않는다:** 모드 3보다 나쁜 조건이 남아 있다(BL-038) |
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | Development Strategy V3(D-029) + **2026-12-25 우선순위 조정(D-040, D-041)**: Phase C·D 연계, 예방과 복구의 분리, BL-010 앞당김. 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md` 3.2–3.3절, 순서 `ROADMAP.md` 3절 |
 | 진행 단계 | **Phase C·D 연계 개발 중.** Phase A의 BL-028은 분류 완료. Phase B 구현 완료. 완료: BL-010 R1, BL-013 C1, BL-029(APR-005로 기본 적용). 128·64 브릿지 언더런은 미해결이고 최적화는 실제 장치 측정 뒤로 보류(BL-002) |
-| 현재 작업 | BL-018 SYNCROOM 비교 절차와 외부 녹음 분석 도구 구현 완료. CI 확인 중 |
-| 다음 작업 | CI 2개 반영 → BL-006(문서 정합성) → BL-007(벤치 기본 묶음) → BL-039. 승격은 BL-038의 미해결 조건을 적은 채 할 수 있는지 사용자 판단을 받는다 |
+| 현재 작업 | BL-032 나머지 메시지의 검사 구현 완료. CI 확인 중 |
+| 다음 작업 | CI 2개 반영 → BL-007(벤치 기본 묶음) → BL-039. 승격은 BL-038의 미해결 조건을 적은 채 할 수 있는지 사용자 판단을 받는다 |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032·D-037·D-046, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 **모드 5**(APR-008, D-074. 되돌리기 `occ=3`), `txLateBlocks`=리드, `steadyRefill` 켬, `aooResendLimit=-2`. `supplyHoldMs` 0, `trimStart`·`slackPerPeer` 꺼짐 |
 | 미해결 문제 | 두 컴퓨터의 시계 차이로 인한 끊김(BL-004)은 기본값에서 해결(가상, 실제 두 컴퓨터 확인 전), **실제 데이터 부족 한 번이 Recover까지의 무음이 되는 문제**(2명 128에서 불규칙 지각 최대 16 ms면 8/8 잠김. BL-013, BL-010), 공유 실행기에서 콜백이 마감을 넘기면 잠김(BL-028, 분류 완료·회귀 근거 없음, 선점 원인은 실제 장치에서 확인), 128·64 브릿지 언더런(BL-002, 보류·미해결), 128 장시간 지연 변화(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
 
 ## 현재 작업
 
 ```
-id: BL-018 SYNCROOM 비교 방법(Level 2, 도구·시험·문서만, 엔진 변경 없음) — 구현 완료, CI 확인 중. 코드 = 15a7d6b
-done: tools/Recording.hpp(WAV 읽기, 시험 신호, 지연·끊김 계산), p2rec signal/measure, 시험 recording, engine_pair_echo에 외부 녹음 대조, docs/SYNCROOM_COMPARE_KO.md
-checkpoint: 로컬 결정적 550/550, 실시간 17/17. 새 시험의 ASan/UBSan·TSan 보고 0. BL-017의 Windows CI 전체 성공, Linux는 새니타이저만 남음. Linux가 끝나기 전에 Linux 워크플로를 새로 시작하지 않는다
-next_command: gh api "repos/wjdgkals/JamRoom-AudioEngine/actions/runs/52012846658/jobs?per_page=100"; 52019160280/jobs (새 시험: recording, engine_pair_echo)
-then: ① Linux 52012846658 성공이면 BL-017 DAW 로그 완료 처리, 새 코드의 Linux 실행 1회 ② BL-006 ③ BL-007
+id: BL-032 상대가 보낸 나머지 메시지의 검사(Level 3, 기본 경로의 결함 수정) — 구현 완료, CI 확인 중. 코드 = 37faf20
+why: 순서상 BL-006이 먼저였으나, 패킷 하나로 합주가 끝날 수 있는 결함이 더 중요해 앞당겼다. BL-006도 이번에 함께 끝냄
+done: 결함 6건 수정, 시험 cut·garbled·greedy·jump, docs/HOSTILE_BL032.md, D-083. 독립 리뷰 1명 반영
+checkpoint: 로컬 결정적 553/553, 실시간 17/17, 관련 시험 6개의 ASan/UBSan·TSan 보고 0. 37faf20의 bridge는 Linux·Windows 모두 성공(벤치 각 4/4 P, 언더런 0). Windows msvc는 시험의 변수 이름 충돌로 컴파일 실패해 고침(시험만 바뀜)
+next_command: gh api "repos/wjdgkals/JamRoom-AudioEngine/actions/runs/52024532475/jobs?per_page=100"; 52024534444/jobs (새 시험: engine_remote_cut, _garbled, _greedy, _jump)
+then: ① 성공이면 BL-032 완료 처리 ② BL-007 ③ BL-039
 baseline: b640865 유지
 open: SYNCROOM 매뉴얼 원문은 네트워크 정책에 막혀 미확인. APR-009 보류. BL-038의 조건 4가지 미해결. 기본값의 접힘 잡음은 BL-104 승인 전까지 남음
 ```
@@ -37,13 +38,15 @@ open: SYNCROOM 매뉴얼 원문은 네트워크 정책에 막혀 미확인. APR-
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 52012846658 | `d3c505c`(코드 `ac0a27c`) | sanitizers(5분할), bridge, bench 30 s 256·128 direct·bridge | BL-017의 DAW 시험 로그 확인 | 2026-12-26 21:42 |
-| Windows | 52019160280 | `6f8b201`(코드 `15a7d6b`) | 기본(msvc만) | BL-018의 도구와 시험을 MSVC에서 확인 | 2026-12-26 22:36 |
+| Linux | 52024532475 | `37faf20` | sanitizers(5분할), bridge, bench 30 s 256·128 direct·bridge | BL-032 나머지와 BL-018 도구 확인 | 2026-12-26 23:24 |
+| Windows | 52024534444 | `37faf20` | bridge, 같은 bench | BL-032 나머지 확인 | 2026-12-26 23:24 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-26 | Linux | 52012846658 | `d3c505c`(코드 `ac0a27c`) | sanitizers(5분할), bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(build-test, bridge, ASan/UBSan 5/5, TSan 5/5). BL-017 DAW 시험 로그 |
+| 2026-12-26 | Windows | 52019160280 | `6f8b201`(코드 `15a7d6b`) | 기본(msvc만) | **전체 성공**. BL-018 외부 녹음 분석 도구 |
 | 2026-12-26 | Windows | 52011787990 | `f6e02db`(코드 `ac0a27c`) | bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(결정적 547, JUCE 3, 실시간 17. 벤치 4/4 P, 언더런 0). BL-017 DAW 시험 로그 |
 | 2026-12-26 | Windows | 52011755942 | `f6e02db` | bridge | **취소**(벤치 입력의 형식을 잘못 적어 17초 뒤 52011787990으로 다시 시작) |
 | 2026-12-26 | Windows | 52005421960 | `5963e50`(코드 `97c4072`) | bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(결정적 545, JUCE 3, 실시간 16. 벤치 4/4 P, 언더런 0). BL-017 전체 지연 측정 |

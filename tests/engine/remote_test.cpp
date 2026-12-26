@@ -708,15 +708,15 @@ static void jump() {
         until(1, t0, {&a}, false);
         send(f.text());
         send(block(0));
-        constexpr int far = 3000000;  // enough to see it, not to end the computer
-        for (int i = 0; i < 16; ++i) send(block(far - i));
+        constexpr int distant = 3000000;  // enough to see it, not to end the computer
+        for (int i = 0; i < 16; ++i) send(block(distant - i));
         const auto was = std::clock();  // the processor's time: other programs do not count (Windows: all time)
         until(1.05, t0, {&a}, false);
         const double ms = 1000.0 * double(std::clock() - was) / CLOCKS_PER_SEC;
         std::printf("INFO %s50 ms of the engine took %.1f ms\n", n.c_str(), ms);
         expect(a.eng->peerStats(0).arrivals.load() >= 18, n + "the messages arrived");
         expect(ms < 150, n + "a block far ahead costs no more than another");
-        int q = far;
+        int q = distant;
         until(1.2, t0, {&a}, false);
         for (U next = vnow; vnow < t0 + 3000000; next += 2667) {
             send(block(++q));
