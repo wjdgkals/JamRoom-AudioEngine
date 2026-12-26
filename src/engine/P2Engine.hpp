@@ -1507,7 +1507,7 @@ public:
         if (observe(txClock_)) {
             while (txSent_ < captured_.load(std::memory_order_acquire) / cfg_.block) {
                 const U s = txSent_;
-                const U big = std::max<U>(stats_.maxCallback.load(std::memory_order_relaxed), cfg_.block);
+                const U big = std::max<U>(biggest_.load(std::memory_order_relaxed), cfg_.block);
                 const U endFrame = (s + 1) * cfg_.block;
                 // A callback completing block s starts no later than
                 // endFrame - quantum. Do not pull before this position:
@@ -1842,7 +1842,7 @@ private:
     // block k + lead starts at most (largest - g) frames before it: callbacks
     // start at multiples of the common divisor g of their sizes (and of B).
     double slackLimit(U k) const noexcept {
-        const U big = std::max<U>(stats_.maxCallback.load(std::memory_order_relaxed), 1);
+        const U big = std::max<U>(biggest_.load(std::memory_order_relaxed), 1);
         const U g = std::gcd(std::max<U>(1, callbackGcd_.load(std::memory_order_relaxed)), U(cfg_.block));
         const double margin = cfg_.leadSlackMarginUs ? double(cfg_.leadSlackMarginUs) : std::max(1000.0, double(periodUs()) / 2);
         return rxClock_.timeUs(double((k + cfg_.lead) * cfg_.block) - double(big > g ? big - g : 0)) - margin;
@@ -1967,7 +1967,7 @@ private:
     // What the frame queue holds beyond `lead`, with the device's largest
     // callback and one block of its lateness.
     unsigned maxExtra() const noexcept {
-        const U B = cfg_.block, callback = (std::max<U>(stats_.maxCallback.load(std::memory_order_relaxed), 1) + B - 1) / B;
+        const U B = cfg_.block, callback = (std::max<U>(biggest_.load(std::memory_order_relaxed), 1) + B - 1) / B;
         const U holds = FrameQueue::slots - 2, used = cfg_.lead + callback;
         return unsigned(std::min<U>(blocksOf(budget_.mostMs), holds > used ? holds - used : 0));
     }
@@ -3221,6 +3221,7 @@ private:
     void fill(Packet& packet, std::size_t n) noexcept {
         lastCallback_.store(n, std::memory_order_relaxed);
         if (const U g = callbackGcd_.load(std::memory_order_relaxed); !g || n % g) callbackGcd_.store(std::gcd(g, U(n)), std::memory_order_relaxed);
+        if (n > biggest_.load(std::memory_order_relaxed)) biggest_.store(n, std::memory_order_relaxed);
         if (cfg_.input != InputSource::device) synth(n);
         const U pos = packet.stamp.firstFrame;
         bool anyReady = false, supplyOut = false;
@@ -3358,6 +3359,7 @@ private:
         input_.reset();
         captured_.store(0, std::memory_order_release);
         callbackGcd_.store(0, std::memory_order_relaxed);
+        biggest_.store(0, std::memory_order_relaxed);
         lastCallback_.store(cfg_.block, std::memory_order_relaxed);
         synthFrame_ = 0;
     }
@@ -3383,6 +3385,9 @@ private:
     // device thread
     std::atomic<U> captured_{0}, lastCallback_{256};
     std::atomic<U> callbackGcd_{0};  // BL-001: common divisor of the callback sizes since open
+    // BL-022: the largest one since open. Not stats_.maxCallback, which is never
+    // reset: the deadlines would stay those of a larger buffer used before.
+    std::atomic<U> biggest_{0};
     U synthFrame_{};
     // APR-006: frames at the end of the last callback in which nobody played,
     // after somebody did; frames of it that were concealment alone (a hold).

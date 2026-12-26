@@ -3,7 +3,7 @@
 // wrong. Two sessions in this process in real time, virtual devices, UDP on
 // 127.0.0.1, nothing played.
 //
-//   pair_session_test held|reopen|self|leave DIR
+//   pair_session_test held|reopen|silent|self|leave DIR
 #include "PairSession.hpp"
 #ifdef _WIN32
 #include "WinTimer.hpp"
@@ -115,15 +115,27 @@ int main(int argc, char** argv) {
     } else if (s == "reopen") {
         a.act = [&, step = 0](double t, const P2Engine&) mutable -> char {
             if (step == 0 && t > 4) { step = 1; a.dev.gone = true; a.dev.sink->fault(DeviceFault::disconnected); return 0; }
-            if (step == 1 && t > 5) { step = 2; return 't'; }
+            if (step == 1 && t > 4.5) { step = 5; return 'i'; }  // the status now: the regular one may just have been written
+            if (step == 5 && t > 5) { step = 2; return 't'; }
             if (step == 2 && t > 6) { step = 3; a.dev.gone = false; return 't'; }
             if (step == 3 && t > 13) a.dev.d.clearMeters(), step = 4;
             return 0;
         };
         both(16, 16);
         expect(a.has("restart not_listed") && a.has("restart none"), "one restart failed, the next one worked");
-        expect(a.dev.d.peak > 0.01f && a.has("state=faulted:disconnected") && a.has("stream=unknown"), "the peer is heard again after r");
+        expect(a.dev.d.peak > 0.01f && a.has("device_fault reason=disconnected") && a.has("state=faulted:disconnected") && a.has("stream=unknown"), "the peer is heard again after r");
         expect(a.value("locks", "fault") == 1, "the lock is counted as a fault");
+    } else if (s == "silent") {
+        // The driver stops calling for 3 s and says nothing.
+        a.act = [&, step = 0](double t, const P2Engine&) mutable -> char {
+            if (step == 0 && t > 4) { step = 1; a.dev.d.pause(); }
+            if (step == 1 && t > 7) { step = 2; a.dev.d.resume(); }
+            return 0;
+        };
+        both(12, 12);
+        expect(a.has("device open but silent") && a.has("device calls again after") && !a.has("device_fault"), "a says that its driver does not call");
+        expect(!b.has("device open but silent"), "b does not");
+        expect(a.value("locks", "no_ready_sources") + a.value("locks", "deadline") + a.value("locks", "stopped") >= 1 && a.v.everOpen, "the output locked, and opened only with r");
     } else if (s == "leave") {
         both(14, 10);
         expect(a.has("peer ended its session") && a.v.ends == 0 && a.v.outages == 0, "the peer's end is no fault of the line");

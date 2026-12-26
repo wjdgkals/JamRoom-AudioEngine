@@ -254,7 +254,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               resend-options-256 resend-options-128 resend-options-64 resend-buffer  # APR-005
               mixed-wireless-256 mixed-wireless-128 mixed-wireless-64 mixed-lossy-256 mixed-lossy-128 mixed-lossy-64  # BL-024
               mixed-busy-256 mixed-busy-128 mixed-busy-64 mixed-everything-256 mixed-everything-128 mixed-everything-64
-              mixed-other-256 mixed-other-128 mixed-other-64 mixed-repeat)
+              mixed-other-256 mixed-other-128 mixed-other-64 mixed-repeat
+              life-size-256 life-size-128 life-size-64 life-closed-256 life-closed-128 life-closed-64 life-often-256 life-often-128 life-often-64)  # BL-022
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()
@@ -302,7 +303,7 @@ if(JAE_BUILD_TOOLS)
         if(WIN32)
             target_link_libraries(pair_session_test PRIVATE ws2_32 winmm)
         endif()
-        foreach(s held reopen self leave)
+        foreach(s held reopen silent self leave)
             add_test(NAME engine_pair_${s} COMMAND pair_session_test ${s} ${CMAKE_CURRENT_BINARY_DIR})
             set_tests_properties(engine_pair_${s} PROPERTIES TIMEOUT 120 LABELS realtime)
         endforeach()

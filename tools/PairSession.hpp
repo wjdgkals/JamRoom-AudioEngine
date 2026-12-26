@@ -279,7 +279,8 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     U outN[4]{}, outWhy[4]{}, outMeant = 0, outLong = 0, outFrames = 0;
     QueueTrack queue;
     Middle devicePpm, peerPpm;
-    bool stoppedByOperator = false;
+    bool stoppedByOperator = false, faulted = false, deviceSilent = false;
+    U callbacksWere = 0, callbackAt = steadyUs(nullptr);
     constexpr OutputEnd reasons[]{OutputEnd::none, OutputEnd::noReadySources, OutputEnd::deadline, OutputEnd::stopped, OutputEnd::fault, OutputEnd::other};
     const auto takeOutages = [&](double t) {
         Outage x{};
@@ -331,6 +332,23 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
             break;
         }
         const auto state = e.service();
+        // Said when it happens: the next status line may come after a restart.
+        if (const bool f = state == DeviceState::faulted; f != faulted) {
+            faulted = f;
+            if (f) log.line("PAIR t=%.1f device_fault reason=%s (type t to open it again, then r)\n", t, eng::faultName(e.session().fault()));
+        }
+        // A driver can stop calling without saying so: the session stays open.
+        const U callbacks = st.callbacks.load(), at = steadyUs(nullptr);
+        const bool moved = callbacks != callbacksWere || state != DeviceState::open;
+        if (moved) {
+            if (deviceSilent && state == DeviceState::open) log.line("PAIR t=%.1f device calls again after %.1f s\n", t, double(at - callbackAt) / 1e6);
+            deviceSilent = false;
+            callbacksWere = callbacks;
+            callbackAt = at;
+        } else if (!deviceSilent && at - callbackAt > 1000000) {
+            deviceSilent = true;
+            log.line("PAIR t=%.1f device open but silent for 1 s: its driver does not call (type t if it stays so)\n", t);
+        }
         Result r{};
         while (e.poll(r)) {
             if (r.command.kind != CommandKind::recover || r.command.id != recoverId) continue;
@@ -363,7 +381,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
             if (e.session().outputOpen()) stoppedByOperator = true;
             err = e.restart();
             if (err == OpenError::none) e.start();  // restart() starts the workers only if they ran: not after one that failed
-            deviceSince = steadyUs(nullptr);
+            deviceSince = callbackAt = steadyUs(nullptr);
             queue.restart();
             log.line("PAIR t=%.1f restart %s (output locked: type r)\n", t, eng::openErrorName(err));
             if (err == OpenError::none) opened();

@@ -6879,6 +6879,182 @@ int main(int argc, char** argv) {
         }
     };
 
+    // BL-022 (docs/LIFECYCLE_BL022.md): participant 0's device is closed at 12 s
+    // and opened again `closed` ms later, with callbacks of another size. Both
+    // Recover 2 s after that. From 18 s on participant 0 gets its data `late` ms
+    // late, or participant 1's TX worker is held up for `txLate` ms, twice a second.
+    struct Life { unsigned block, before, after; double closed{}, late{}, txLate{}; bool reopen{true}; U gapUs{667}; };
+    struct LifeSide { PerSource quiet{}; U gaps{}, ends{}, missing{}; };
+    struct LifeRun { LifeSide side[2]; U nonZeroLocked{}, slackTicks{}, slackExpired{}, txLate{}, over{}; };
+    const auto lifeRun = [](const Life& c) {
+        auto s = build(2);
+        s->block = c.block;
+        s->aooMs = c.block == 256 ? 10 : 5;
+        s->seconds = 24;
+        s->openGapUs = c.gapUs;
+        s->wakeTimes = true;
+        s->sizes = {{c.before}, {c.block}};
+        auto& q = s->p[0];
+        if (c.late > 0) q.fault = std::make_unique<FaultPlan>();
+        for (double t = 18; t < 23; t += 0.5) {
+            if (c.late > 0) q.fault->rules.push_back({0, t, t + c.late / 1000, 2, 0});
+            if (c.txLate > 0) q.txStalls.push_back({t, t + c.txLate / 1000});
+        }
+        make(*s, 1);
+        mesh(*s, 2);
+        LifeRun r{};
+        U locked = 0, opened = 0, gaps[2]{}, ends[2]{}, missing[2]{};
+        int step = 0;
+        s->event = [&](double t, Sim& m) {
+            auto& e = *m.p[0].eng;
+            if (step == 0 && t >= 12 && c.reopen) { step = 1; e.close(); m.p[0].opened = false; locked = m.frame() + c.before; m.p[0].dev->sizes = {c.after}; }
+            if (step == 1 && t >= 12 + c.closed / 1000) { step = 2; if (!m.open(0)) expect(false, "life: opened again"); }
+            if (step == 2 && t >= 14 + c.closed / 1000) { step = 3; opened = m.frame(); for (auto& p : m.p) p.own.recover(); }
+            if (step != 4 && t >= 17.5) {
+                step = 4;
+                for (int i = 0; i < 2; ++i) {
+                    gaps[i] = m.p[std::size_t(i)].eng->peerStats(0).gaps;
+                    missing[i] = m.p[std::size_t(i)].eng->peerStats(0).framesMissing;
+                    for (int k = 1; k < int(outputEnds); ++k) ends[i] += m.p[std::size_t(i)].eng->session().outputEndCount(OutputEnd(k));
+                }
+                r.slackTicks = e.stats().rxSlackTicks;
+                r.slackExpired = e.stats().rxSlackExpired;
+                r.txLate = e.stats().txLateSent + e.stats().txLate;
+            }
+        };
+        run(*s, {0, 1});
+        for (int i = 0; i < 2; ++i) {
+            const auto& e = *s->p[std::size_t(i)].eng;
+            auto& x = r.side[i];
+            x.gaps = e.peerStats(0).gaps - gaps[i];
+            x.missing = e.peerStats(0).framesMissing - missing[i];
+            for (int k = 1; k < int(outputEnds); ++k) x.ends += e.session().outputEndCount(OutputEnd(k));
+            x.ends -= ends[i];
+            x.quiet = analyse(*s, std::size_t(i), {std::size_t(1 - i)}, sec(16.5), sec(17.8)).src[0];
+            r.over += s->p[std::size_t(i)].dev->overCeiling;
+        }
+        r.slackTicks = s->p[0].eng->stats().rxSlackTicks - r.slackTicks;
+        r.slackExpired = s->p[0].eng->stats().rxSlackExpired - r.slackExpired;
+        r.txLate = s->p[0].eng->stats().txLateSent + s->p[0].eng->stats().txLate - r.txLate;
+        for (U f = locked; f < opened && f < q.dev->left.size(); ++f) r.nonZeroLocked += q.dev->left[f] != 0.f;
+        return r;
+    };
+    const auto lifeLine = [](const std::string& n, const LifeRun& r) {
+        std::printf("INFO %s:", n.c_str());
+        for (int i = 0; i < 2; ++i)
+            std::printf(" p%d hears at %ld (failed %llu/%llu), later gaps %llu ends %llu missing %llu;", i, r.side[i].quiet.lag, (unsigned long long)r.side[i].quiet.failed, (unsigned long long)r.side[i].quiet.checked,
+                        (unsigned long long)r.side[i].gaps, (unsigned long long)r.side[i].ends, (unsigned long long)r.side[i].missing);
+        std::printf(" p0 waits in vain %llu, tx late %llu, not silent while locked %llu\n", (unsigned long long)r.slackExpired, (unsigned long long)r.txLate, (unsigned long long)r.nonZeroLocked);
+    };
+    // As if the device had had the small buffer all along: data as late as the
+    // lead absorbs is waited for, and late sending is judged by its size.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["life-size-" + std::to_string(block)] = [lifeRun, lifeLine, block] {
+            const auto compare = [&](const Life& c, const std::string& n) {
+                auto same = c;
+                same.before = block;
+                const auto a = lifeRun(same), b = lifeRun(c);
+                lifeLine(n + ", same size before", a);
+                lifeLine(n + ", 1024 before", b);
+                bool equal = a.slackExpired == b.slackExpired && a.txLate == b.txLate;
+                for (int i = 0; i < 2; ++i) equal &= a.side[i].gaps == b.side[i].gaps && a.side[i].ends == b.side[i].ends && a.side[i].quiet.lag == b.side[i].quiet.lag;
+                expect(equal, n + ": plays as with the small buffer from the start");
+                expect(clean(b.side[0].quiet) && clean(b.side[1].quiet) && b.nonZeroLocked == 0 && b.over == 0, n + ": both are heard after Recover, nothing before it");
+                return b;
+            };
+            const auto late = compare({block, 1024, block, 100, block == 256 ? 14.0 : 8.0}, "life-size " + std::to_string(block) + ", data late");
+            expect(late.side[0].gaps == 0 && late.side[0].ends == 0 && late.slackTicks > 0, "life-size " + std::to_string(block) + ": late data is waited for, no interruption");
+            const auto tx = compare({block, 1024, block, 100, 0, 12}, "life-size " + std::to_string(block) + ", sending late");
+            expect(tx.txLate > 0, "life-size " + std::to_string(block) + ": blocks sent late are known to be late");
+        };
+    // However long it was closed, what came meanwhile stays as no delay: at most
+    // a block above what the first opening gives at any phase of the devices.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["life-closed-" + std::to_string(block)] = [lifeRun, block] {
+            long most[2]{};
+            for (int k = 0; k < 8; ++k) {
+                Life c{block, block, block};
+                c.reopen = false;
+                c.gapUs = U(k * (block / 48.0) * 125);
+                const auto r = lifeRun(c);
+                for (int i = 0; i < 2; ++i) most[i] = std::max(most[i], r.side[i].quiet.lag);
+            }
+            const long limit = std::max(most[0], most[1]) + long(block);  // the block a start can leave on top (docs/LATENCY_B1.md)
+            long first = 0;
+            for (const double closed : {0., 20., 300., 1000., 2000.}) {
+                const auto r = lifeRun({block, block, block, closed});
+                const std::string n = "life-closed " + std::to_string(block) + ", " + std::to_string(int(closed)) + " ms: ";
+                std::printf("INFO %sdelay %ld and %ld, first opening at most %ld and %ld\n", n.c_str(), r.side[0].quiet.lag, r.side[1].quiet.lag, most[0], most[1]);
+                expect(clean(r.side[0].quiet) && clean(r.side[1].quiet) && r.side[0].quiet.lag <= limit && r.side[1].quiet.lag <= limit, n + "heard, at most a block above the first opening");
+                const long both = r.side[0].quiet.lag + r.side[1].quiet.lag;
+                if (closed == 20) first = both;
+                if (closed > 20) expect(both <= first + long(block), n + "no more than after 20 ms: nothing piled up");
+                expect(r.nonZeroLocked == 0 && r.over == 0, n + "silent until Recover");
+            }
+        };
+    // Many times, with other sizes and rates: how the last one plays.
+    struct Often { unsigned block; std::vector<unsigned> sizes; std::vector<double> rates; bool both, compare{true}; };  // compare: both at one rate
+    const auto oftenRun = [](const Often& c, const std::string& n) {
+        auto s = build(2);
+        s->block = c.block;
+        s->aooMs = c.block == 256 ? 10 : 5;
+        const double from = 10, each = 1.5;
+        const double end = from + each * double(c.sizes.size());
+        s->seconds = end + 12;
+        s->wakeTimes = true;
+        s->sizes = {{c.block}, {c.block}};
+        make(*s, 1);
+        mesh(*s, 2);
+        std::size_t k = 0;
+        double at = -1;
+        U gaps[2]{}, ends[2]{};
+        bool marked = false;
+        s->event = [&](double t, Sim& m) {
+            if (k < c.sizes.size() && t >= from + each * double(k)) {
+                for (std::size_t i = 0; i < (c.both ? 2u : 1u); ++i) {
+                    m.p[i].eng->close();
+                    m.p[i].dev->sizes = {c.sizes[k]};
+                    m.p[i].dev->rate = c.rates[k % c.rates.size()];
+                    if (!m.open(i)) expect(false, n + ": opened again");
+                }
+                ++k;
+                at = t + 0.7;
+            }
+            if (at > 0 && t >= at) { at = -1; for (auto& p : m.p) p.own.recover(); }
+            if (!marked && t >= end + 2) {
+                marked = true;
+                for (std::size_t i = 0; i < 2; ++i) {
+                    gaps[i] = m.p[i].eng->peerStats(0).gaps;
+                    for (int j = 1; j < int(outputEnds); ++j) ends[i] += m.p[i].eng->session().outputEndCount(OutputEnd(j));
+                }
+            }
+        };
+        run(*s, {0, 1});
+        for (std::size_t i = 0; i < 2; ++i) {
+            const auto& e = *s->p[i].eng;
+            U now = 0;
+            for (int j = 1; j < int(outputEnds); ++j) now += e.session().outputEndCount(OutputEnd(j));
+            const auto a = analyse(*s, i, {1 - i}, sec(end + 2), sec(end + 6)).src[0];
+            const auto& p = e.peerStats(0);
+            double power = 0;  // of the ident noise, whatever the rates are
+            const auto& out = s->p[i].dev->left;
+            for (std::size_t f = out.size() - 96000; f < out.size(); ++f) power += double(out[f]) * out[f] / 96000;
+            std::printf("INFO %s: p%zu open %d stream %s delay %ld..%ld (failed %llu/%llu) gaps %llu ends %llu queue %.2f corr %.1f ppm, level %.4f\n", n.c_str(), i, int(e.session().outputOpen()), streamStateName(e.peerStream(0)), a.lag, a.lagEnd,
+                        (unsigned long long)a.failed, (unsigned long long)a.checked, (unsigned long long)(p.gaps - gaps[i]), (unsigned long long)(now - ends[i]), double(p.fillSum) / 1000 / double(std::max<U>(1, p.fillN)), double(p.corrMilliPpm) / 1000, std::sqrt(power));
+            expect(e.session().outputOpen() && e.peerStream(0) == StreamState::playing && p.gaps == gaps[i] && now == ends[i] && power > 1e-5 && s->p[i].dev->overCeiling == 0, n + ": p" + std::to_string(i) + " hears the other without interruption");
+            if (c.compare) expect(clean(a) && a.lag <= long(c.block == 64 ? 8 : 6) * long(c.block), n + ": p" + std::to_string(i) + ", the original, no delay piled up");
+        }
+    };
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["life-often-" + std::to_string(block)] = [oftenRun, block] {
+            const std::string b = "life-often " + std::to_string(block);
+            oftenRun({block, {64, 1024, 128, 480, 256, 1024, block}, {48000}, false}, b + " sizes");
+            oftenRun({block, {64, 1024, 128, 480, 256, 1024, block}, {48000}, true}, b + " sizes, both");
+            oftenRun({block, {block}, {44100}, false, false}, b + " to 44100");
+            oftenRun({block, {block, block}, {44100, 48000}, false}, b + " to 44100 and back");
+            oftenRun({block, {block}, {44100}, true, false}, b + " both to 44100");
+        };
+
     std::vector<std::string> names;
     for (int i = 1; i < argc; ++i) names.push_back(argv[i]);
     if (names.empty()) for (auto& [k, v] : tests) names.push_back(k);
