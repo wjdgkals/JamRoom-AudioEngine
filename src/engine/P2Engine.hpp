@@ -2024,6 +2024,7 @@ private:
             // lead less. AOO keeps its block (and sees no gap: its tags are
             // counted by calls), so all that is queued lasts as long as before.
             --sl.back;
+            if (sl.headExtra) --sl.headExtra;  // given up for good: not missed later
             setExtra(sl, sl.extra - 1);
             ++sl.marginExtra;  // queued more, until the occupancy control is done
             sl.stats.extraBack.fetch_add(1, std::memory_order_relaxed);
