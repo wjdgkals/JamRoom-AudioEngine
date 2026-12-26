@@ -4,6 +4,7 @@
 #include "PathLatency.hpp"
 
 #include <cstdio>
+#include <tuple>
 
 using namespace jamroom::audio;
 using namespace jamroom::audio::p2;
@@ -158,8 +159,49 @@ static void tap() {
     expect(same, "the output passes unchanged");
 }
 
+// The whole way in virtual time: what one device takes in comes out of another
+// one a known time later, whose clock shows something else.
+static void known() {
+    static U now;
+    for (const auto& [block, late, ahead] : {std::tuple{64u, 611u, 0.0}, {128u, 1000u, 3.7e6}, {256u, 2307u, -2.9e6}, {441u, 24000u, 5e7}}) {
+        Still x, y;
+        Tap in(x, {nullptr, [](void*) noexcept -> U { return now; }});
+        Tap out(y, {nullptr, [](void*) noexcept -> U { return now; }});
+        struct Line final : DeviceSink {
+            U f{}, late{};
+            void started(double, int) noexcept override {}
+            void fault(DeviceFault) noexcept override {}
+            void capture(const float* const*, int, int) noexcept override {}
+            void render(float* const* o, int, int n) noexcept override { for (int i = 0; i < n; ++i, ++f) o[0][i] = o[1][i] = f < late ? 0.f : trace::ident(5, f - late, 0.03f); }
+        } from, to;
+        to.late = late;
+        (void)in.start(from);
+        (void)out.start(to);
+        float l[512], r[512], c[512];
+        float* outs[]{l, r};
+        const float* ins[]{c};
+        Snippet s;
+        bool have = false;
+        U f = 0;
+        for (double t = 6e7; f < 90000; f += block, t = 6e7 + double(f) * 1e6 / 48000) {
+            for (unsigned i = 0; i < block; ++i) c[i] = trace::ident(5, f + i, 0.03f);
+            if (f > 20000 && !have) in.ask();
+            now = U(t);
+            in.capture(ins, 1, int(block));
+            have |= in.take(s);
+            now = U(t + ahead);  // the listener's clock
+            out.render(outs, 2, int(block));
+        }
+        const auto ms = have ? Meter::search(out, s, double(s.at) + ahead, 5000, 650000) : std::nullopt;
+        std::printf("     block %u: %.3f ms, reported %.3f\n", block, late / 48.0, ms.value_or(-1));
+        expect(ms && std::fabs(*ms - late / 48.0) < 0.03, "a known delay is reported to a sample");
+        expect(!Meter::search(out, s, double(s.at) + ahead - 3e5, 5000, 100000), "none where the sound is not");
+    }
+}
+
 int main() {
     finding();
+    known();
     pieces();
     clocks();
     tap();

@@ -272,6 +272,14 @@ public:
     }
     // Any thread: whether what comes in is sent now, and what comes is played.
     void state(bool sending, bool open, std::int32_t inputFrames) noexcept { sending_ = sending; open_ = open; inputFrames_ = inputFrames; }
+    // The latency in ms of `s`, which came in at `at` of our clock; none: not found.
+    static std::optional<double> search(const Tap& tap, const Snippet& s, double at, double before, double after) {
+        Tap::Heard h;
+        if (at < before || !tap.heard(U(at - before), U(at + after), h) || h.at.empty()) return {};
+        const auto m = find(s, h.x);
+        if (m.at < 0) return {};
+        return (h.timeUs(std::size_t(m.at)) - at) / 1000;
+    }
     Report report() const { std::lock_guard<std::mutex> g(m_); return r_; }
 
 private:
@@ -311,14 +319,6 @@ private:
             link_.post(std::move(b));
         }
     }
-    // The latency in ms of `s`, which came in at `at` of our clock; none: not found.
-    std::optional<double> search(const Snippet& s, double at, double before, double after) {
-        Tap::Heard h;
-        if (at < before || !tap_.heard(U(at - before), U(at + after), h) || h.at.empty()) return {};
-        const auto m = find(s, h.x);
-        if (m.at < 0) return {};
-        return (h.timeUs(std::size_t(m.at)) - at) / 1000;
-    }
     void loop() {
         U next = 0;
         bool isOwn = false, isDue = false;
@@ -347,14 +347,14 @@ private:
             constexpr double length = double(Snippet::frames) * 1e6 / 44100 + 50000;  // its end, and a callback more
             if (isDue && double(now) > dueAt + double(farthestUs) + length) {
                 isDue = false;
-                const auto ms = search(due, dueAt, unsure + double(marginUs), double(farthestUs) + length);
+                const auto ms = search(tap_, due, dueAt, unsure + double(marginUs), double(farthestUs) + length);
                 std::lock_guard<std::mutex> g(m_);
                 r_.heardTried += open_;  // locked meanwhile: nothing was to be found
                 if (ms) { r_.heard.ms.push_back(*ms); r_.unsureMs = std::max(r_.unsureMs, unsure / 1000); }
             }
             if (isOwn && double(now) > double(own.at) + double(echoUs) + length) {
                 isOwn = false;
-                const auto ms = search(own, double(own.at), 0, double(echoUs) + length);
+                const auto ms = search(tap_, own, double(own.at), 0, double(echoUs) + length);
                 std::lock_guard<std::mutex> g(m_);
                 r_.echoTried += open_;
                 if (ms) r_.echo.ms.push_back(*ms);
