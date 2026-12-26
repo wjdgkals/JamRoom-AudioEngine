@@ -38,13 +38,14 @@ next_task: BL-016 리샘플러(또는 BL-033)
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 51896466585 | `f7a5b36`(코드 `68b40a2`) | sanitizers, bridge, bench `30\|256 128\|direct bridge` | 브릿지 수정(`23af92f`)과 BL-025 | 2026-12-26 |
+| Linux | 51906060190 | `db74b7a`(코드 `abd2d76`) | sanitizers, bridge, multi, bench `30\|256 128\|direct bridge direct:stereo=1 bridge:stereo=1` | BL-015, BL-032 | 2026-12-26 |
 | Windows | 51903132892 | `2ea0fc1`(코드 `abd2d76`) | bridge, bench `30\|256 128\|direct bridge direct:stereo=1 bridge:stereo=1` | BL-015, BL-032. **bridge F 확정**(4/8: 256·128 브릿지의 모노·스테레오 각 1, 언더런 1·1·6·5. 원인은 모두 `daw_interval`·`wake`, 본체 처리 최대 70 µs, 잃은 블록 0. BL-002), msvc 진행 중 | 2026-12-26 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-26 | Linux | 51896466585 | `f7a5b36`(코드 `68b40a2`) | sanitizers, bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(build-test, bridge, ASan/UBSan 3/3, TSan 3/3) |
 | 2026-12-26 | Windows | 51901452048 | `759400d`(코드 `d7857e9`) | bridge, bench 30 s 256·128 direct·bridge, `stereo=1` 끔·켬 | msvc **F**(시험의 변수 이름 `small`이 Windows 매크로와 충돌해 컴파일 실패, `f13f048`에서 수정). bridge 성공, 벤치 8/8 P(언더런 0, 원본 100 %) |
 | 2026-12-26 | Windows | 51896496426 | `f7a5b36`(코드 `68b40a2`) | bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(msvc, bridge). BL-025 확인 |
 | 2026-12-26 | Windows | 51891586259 | `67093d4`(코드 `23af92f`) | bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(msvc 결정적 453, JUCE 3, 실시간 14. pluginval 포함 bridge 성공. 벤치 4/4 P, 언더런 0). 브릿지 수정 3건 확인 |
