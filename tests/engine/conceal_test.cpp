@@ -567,7 +567,7 @@ void work() {
                     const std::string n = "work: " + std::to_string(length) + " of " + std::to_string(every) + " frames lost, " + std::to_string(block) + (two ? " stereo" : "") + ", callback " + std::to_string(size);
                     std::printf("INFO %s: at most %zu searches in a callback, %zu in all, %zu of %zu frames filled\n", n.c_str(), most, searches, filled, gone);
                     expect(!lengthened && searches > 0, n + ": one search in 64 frames at most");
-                    if (every >= 64) expect(searches + 1 >= (frames - 4096 - 2048) / every - size / every, n + ": every hole of a sender with blocks of 32 or more has its own");
+                    if (every >= 64) expect(searches + 1 >= (frames - 4096 - 2048) / every - size / every, n + ": holes 64 frames apart have a search each");
                     a.resize(frames - 2048);
                     b.resize(frames - 2048);
                     a.insert(a.end(), b.begin(), b.end());
@@ -578,7 +578,7 @@ void work() {
                 }
             }
     // What is heard of the short ones: no louder than the sound was, never over
-    // more than 64 frames, gone at once with a Stop.
+    // more than 64 frames.
     for (const unsigned block : {64u, 256u}) {
         std::vector<Lost> lost;
         for (std::size_t i = 8192; i + 4096 < frames; i += 1000) { lost.push_back({i, i + 8}); lost.push_back({i + 20, i + 600}); }
@@ -589,9 +589,11 @@ void work() {
             const std::size_t from = lost[k].from;
             float peak = 0;
             for (std::size_t i = from - 1200; i < from; ++i) peak = std::max(peak, std::fabs(y[i]));
+            // It begins where the sound was, and goes nowhere from there but down.
+            step |= std::fabs(y[from] - y[from - 1]) > 0.05f * std::fabs(y[from - 1]) + 1e-6f;
             for (std::size_t i = from; i < from + 64; ++i) {
+                step |= std::fabs(y[i]) > std::fabs(y[i - 1]) + 1e-6f;
                 quiet &= std::fabs(y[i]) <= peak;
-                step |= std::fabs(y[i] - y[i - 1]) > 0.08f;
             }
             for (std::size_t i = from + 64; i < lost[k].to; ++i) silent &= y[i] == 0.f;
         }
@@ -609,6 +611,45 @@ void work() {
         expect(none && !c.active() && c.next() == 0.f, "work: no number spreads from it, nothing is left after a reset");
         c.brief(480, 0.4f);
         expect(!c.active(), "work: nothing played, nothing filled");
+        // How to come back was found out for another sound: not after a reset.
+        std::mt19937 rng(2);
+        for (int i = 0; i < 4000; ++i) c.original(float(rng() % 2000) / 5000.f - 0.2f);
+        c.begin(480, 0);
+        const unsigned noisy = c.fade();
+        c.reset();
+        for (int i = 0; i < 100; ++i) c.original(x[std::size_t(i)]);
+        c.brief(480, x[99]);
+        expect(noisy == Concealer::quick && c.active() && c.fade() == Concealer::join, "work: another stream is not cross-faded as the one before");
+    }
+    // The right side has its own sound in a short fill, too.
+    {
+        std::vector<float> right(frames);
+        for (std::size_t i = 0; i < frames; ++i) right[i] = -x[i];
+        const auto y = playSides(x, right, losses(frames, 16, 5, 3, 4), 64, 64, {64, 480});
+        bool apart = y.stereo && y.filled > 0;
+        for (std::size_t i = 0; i < frames; ++i) apart &= y.right[i] == -y.left[i];
+        expect(apart, "work: both sides are filled together, each from its own");
+    }
+    // Neither another stream nor a device that jumps on is a way around it.
+    {
+        auto q = std::make_unique<FrameQueue>();
+        q->reset(64);
+        auto tail = std::make_unique<FrameQueue::Tail>();
+        std::vector<float> out(16);
+        std::size_t searches = 0;
+        const FrameQueue::Shape shape{64, 480};
+        for (U b = 0; b < 8; ++b) {
+            Holes holes{};
+            if (b == 7) holes.add(0, 4);
+            (void)q->write(b, x.data() + b * 64, true, 0, nullptr, Shortage::data, false, holes);
+        }
+        for (U pos = 0; pos < 7 * 64 + 16; pos += 16) searches += q->read(pos, 16, out.data(), 0, tail.get(), shape).searches;
+        const unsigned since = tail->searched;
+        tail->forget();
+        const bool kept = searches == 1 && since == 16 && tail->searched == since;
+        (void)q->read(7 * 64 + 16, 16, out.data(), 0, tail.get(), shape);
+        FrameQueue::jump(*tail, shape);
+        expect(kept && tail->missing && tail->fill.active() && tail->searched == 32, "work: no other way to a search within 64 frames");
     }
 }
 }  // namespace

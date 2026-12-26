@@ -41,7 +41,7 @@ public:
     static constexpr unsigned apart = 64;                  // BL-033: from one search to the next, at least
     static constexpr unsigned quick = 16;                  // the shortest cross-fade into the originals
 
-    void reset() noexcept { known_ = credit_ = 0; stop(); }
+    void reset() noexcept { known_ = credit_ = 0; fade_ = join; stop(); }
     // The fill going on ends here.
     void stop() noexcept { length_ = pos_ = 0; }
     // 0 to 1 without a corner at either end: a change of level or slope made
