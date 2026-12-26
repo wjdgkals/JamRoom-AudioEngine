@@ -1,5 +1,5 @@
-state=held
-holder=run-20261226-0257
-started=2026-12-26T02:57:36Z
-heartbeat=2026-12-26T03:38:43Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261226-0257 2026-12-26T03:39:33Z BL-022 DAW buffer changes and two plugins; CI in progress
