@@ -2232,6 +2232,48 @@ int main(int argc, char** argv) {
         expect(gd.thdnShortDb <= std::max(up.thdnShortDb, dn.thdnShortDb) + 3 && gd.sweepDevDb <= std::max(up.sweepDevDb, dn.sweepDevDb) + 0.5, "goal-quality: no worse than a 100-200 ppm clock difference (within 3 dB THD+N, 0.5 dB response)");
     };
 
+    // BL-016: a sender at another rate. The filter reaches over 14 of its
+    // frames, which last longer here (one more: the ratio moves): so much more
+    // is filled per hole than with AOO's own, and there is no step at its end.
+    tests["sinc-rates"] = [] {
+        for (const auto& [rate, reach] : {std::pair<double, U>{32000, 22}, {44100, 17}, {48000, 15}}) {
+            U filled[2]{}, lost = 0;
+            double bend[2]{}, quiet = 0;
+            for (int k = 0; k < 3; ++k) {  // no loss, then loss: with the better one, with AOO's own
+                auto s = build(2);
+                s->noRef = true;
+                s->seconds = 16;
+                s->sizes.assign(2, {256});
+                s->p[0].sinc = k < 2;
+                s->p[0].rec.supplyHoldMs = 500;
+                s->p[0].rec.conceal = true;
+                auto f = std::make_unique<FaultPlan>();
+                f->lossByTime = true;
+                if (k) f->rules.push_back({0, 11.0, 14.0, 1, 0.05});
+                s->p[0].fault = std::move(f);
+                make(*s, 1);
+                s->p[1].dev->rate = rate;
+                s->p[0].dev->gen = [](U) { return 0.f; };
+                s->p[1].dev->gen = [rate = rate](U i) { return float(0.2 * std::sin(6.283185307179586 * std::fmod(220 * double(i) / rate, 1.0))); };
+                mesh(*s, 2);
+                run(*s, {0, 1});
+                const auto& out = s->p[0].dev->left;
+                double most = 0;
+                for (U i = sec(10.5); i < sec(14.5); ++i) most = std::max(most, std::fabs(double(out[i]) - 2.0 * out[i - 1] + out[i - 2]));
+                const auto& q = s->p[0].eng->peerStats(0);
+                if (!k) { quiet = most; expect(q.framesPlayed > sec(5) && most > 0, "sinc-rates " + std::to_string(int(rate)) + ": heard"); continue; }
+                filled[k - 1] = q.framesConcealed;
+                bend[k - 1] = most;
+                lost = q.aooLost;
+            }
+            const std::string n = "sinc-rates " + std::to_string(int(rate)) + ": ";
+            const U more = filled[0] - filled[1];
+            std::printf("INFO %slost %llu, filled %llu (AOO's own: %llu), bend %.5f (without loss %.5f; AOO's own %.5f)\n", n.c_str(), (unsigned long long)lost, (unsigned long long)filled[0], (unsigned long long)filled[1], bend[0], quiet, bend[1]);
+            expect(lost > 5 && filled[0] > filled[1] && more % reach == 0 && more / reach <= lost, n + "each hole is filled as much longer as it is felt");
+            expect(bend[0] < quiet + 4 * 0.2 / 64, n + "no step");
+        }
+    };
+
     // BL-016: the same signals with the better resampler: what the clocks'
     // difference takes from the treble with AOO's own (3 to 4 dB) stays.
     tests["sinc-quality"] = [] {

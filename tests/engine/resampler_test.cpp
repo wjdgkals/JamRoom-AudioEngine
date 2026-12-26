@@ -32,8 +32,8 @@ struct Pair {
 
 void same() {
     std::mt19937 rng(7);
-    for (int channels : {1, 2, 3})
-        for (auto [from, to] : {std::pair{256, 256}, {128, 128}, {64, 64}, {64, 256}, {256, 64}, {441, 256}}) {
+    for (int channels : {1, 2, 3, 8})
+        for (auto [from, to] : {std::pair{256, 256}, {128, 128}, {64, 64}, {64, 256}, {256, 64}, {441, 256}, {4096, 256}, {2, 64}}) {
             Pair p(from, to, channels);
             jamroom::Resampler off;
             off.setup(from, to, 48000, 48000, channels, false);

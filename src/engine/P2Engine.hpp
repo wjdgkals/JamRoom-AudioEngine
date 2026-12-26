@@ -1876,6 +1876,7 @@ private:
         int zeros{};    // frames of lost blocks taken from AOO, less those handed on as `zeroed` blocks
         std::array<std::pair<int, int>, 8> holes{};  // BL-014: where they are, in frames from the start of the sink's next output
         unsigned holesN{};
+        int feltReach{}, feltOn{};  // BL-016: how much longer a hole is felt, and what of that is due in the next block (frames)
         unsigned streams{};  // APR-006: how many the sender has started
         bool stereo{};       // BL-015: its stream has two channels
         std::atomic<U> channelsSeen{0};  // published: epoch << 2 | channels
@@ -2418,24 +2419,28 @@ private:
     // The holes in the block the sink has just given out; what is left of them
     // is due in the next one, whether this one plays or not. BL-016: the better
     // resampler looks at 14 frames before the two that AOO's own blends, so a hole
-    // is heard so much longer (`felt`; one frame more, as its ratio moves). What
-    // counts as lost stays the same.
+    // is felt so much longer (`felt`). What counts as lost stays the same.
     Holes takeHoles(Slot& sl, Holes* felt = nullptr) noexcept {
-        Holes in{};
-        const int size = int(cfg_.block), tail = cfg_.sincResampler ? jamroom::SincTable::taps - 1 : 0;
+        Holes in{}, more{};
+        const int size = int(cfg_.block);
         unsigned left = 0;
-        int until = 0;
+        int until = std::min(sl.feltOn, size), on = std::max(0, sl.feltOn - size);
+        more.add(0, until);
         for (unsigned i = 0; i < sl.holesN; ++i) {
             const auto [from, to] = sl.holes[i];
             in.add(std::clamp(from, 0, size), std::clamp(to, 0, size));
-            if (felt) {
-                const int end = std::clamp(to + tail, 0, size);
-                felt->add(std::clamp(from, until, size), end);
+            if (from < size) {
+                const int end = std::clamp(to + sl.feltReach, 0, size), begin = std::clamp(from, 0, size);
+                if (more.n && begin <= until) more.at[more.n - 1].to = std::uint16_t(std::max(until, end));
+                else more.add(begin, end);
                 until = std::max(until, end);
+                on = std::max(on, to + sl.feltReach - size);
             }
-            if (to + tail > size) sl.holes[left++] = {from - size, to - size};
+            if (to > size) sl.holes[left++] = {from - size, to - size};
         }
         sl.holesN = left;
+        sl.feltOn = sl.feltReach ? on : 0;
+        if (felt) *felt = sl.feltReach ? more : in;
         return in;
     }
     // Frames of lost blocks still to come (without the extra frames).
@@ -2449,6 +2454,9 @@ private:
         aoo_format_storage f{};
         if (sl.srcId < 0 || !aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_format, &f, sizeof(f))) return;
         sl.stereo = f.header.nchannels >= 2;
+        // Those 14 are the sender's frames; one more, as the ratio moves.
+        if (cfg_.sincResampler)
+            sl.feltReach = int(std::ceil((jamroom::SincTable::taps - 2) * (rate_ > 0 ? rate_ : 48000.0) / std::max(8000, int(f.header.samplerate)))) + 1;
         sl.channelsSeen.store((sl.rxSeen << 2) | (sl.stereo ? 2u : 1u), std::memory_order_release);
     }
     void countCost(U since) noexcept {
@@ -2523,6 +2531,8 @@ private:
             sl.askNow = false;
             sl.zeros = 0;
             sl.holesN = 0;
+            sl.feltReach = cfg_.sincResampler ? jamroom::SincTable::taps - 1 : 0;
+            sl.feltOn = 0;
             sl.came = 0;
             sl.cameTicks = sl.bursts = sl.burstSize = sl.between = sl.arrivedAt = 0;
             sl.fillWas = sl.lowest = -1;
@@ -2822,6 +2832,7 @@ private:
         if (aoo_sink_set_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_reset, nullptr, 0))
             sl.stats.resets.fetch_add(1, std::memory_order_relaxed);
         sl.holesN = 0;  // the sink's output was emptied with its queue
+        sl.feltOn = 0;
         sl.zeros = 0;
     }
     // One RX tick of one participant: playable = the AOO sink produced PCM.
