@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261225-2357 2026-12-26T00:42:13Z BL-022 device reopen fix, APR-009 requested; CI 51869799128 and 51872422636 pending
+state=held
+holder=run-20261226-0057
+started=2026-12-26T00:57:59Z
+heartbeat=2026-12-26T00:57:59Z
+note=-
