@@ -10,7 +10,8 @@
 // What counts what is queued is AOO's arithmetic, step for step: how much can be
 // read and written, and so every decision about the stream, is the same as with
 // AOO's own. For the samples it needs ahead, the output of `sinc` is `delay` frames
-// older.
+// older. Only for a sender of a higher rate there is more room (BL-035): with AOO's
+// the block that completes a read can fail to fit, and then nothing plays any more.
 //
 // BL-034: the last sample of a read can lie between the last frame written and the
 // next one, which is not here yet (by up to 1 - srfrom / srto of a frame: 0.08 from
@@ -23,6 +24,7 @@
 #include "common.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 namespace jamroom {
@@ -33,8 +35,14 @@ public:
     void setup(std::int32_t nfrom, std::int32_t nto, std::int32_t srfrom, std::int32_t srto, std::int32_t nchannels, bool sinc) {
         table_ = sinc ? &SincTable::get() : nullptr;
         behind_ = !sinc && srfrom < srto;
+        other_ = srfrom != srto;
         nchannels_ = std::max<std::int32_t>(1, nchannels);
         space_ = std::int32_t(std::max(nfrom, nto) * nchannels_ * 2.5);  // AOO_RESAMPLER_SPACE
+        // BL-035: a read takes `need` frames. If one more block does not fit while
+        // there is less than that, no read ever succeeds: AOO's space is too small
+        // for a sender of a much higher rate (1.5 times with equal blocks).
+        const auto need = std::int32_t(std::ceil(double(nto) * srfrom / std::max(1, srto) * 1.02)) + 1;  // 2 %: both clocks
+        space_ = std::max(space_, (need + nfrom) * nchannels_);
         // Whole frames (AOO's ring ended within one if the block was odd: the
         // channels changed places). Behind what can still be read: the frames
         // before it, and one ahead.
@@ -53,6 +61,9 @@ public:
     void update(double srfrom, double srto) { ratio_ = srfrom == srto ? 1 : srto / srfrom; }
     std::int32_t write_available() { return std::int32_t(double(space_) - balance_); }
     std::int32_t read_available() { return std::int32_t(balance_ * ratio_); }
+    // In samples of the sender, as the blocks before it are counted (BL-035: they
+    // were taken for its own, whatever the two rates).
+    std::int32_t queued() { return other_ ? std::int32_t(balance_) : read_available(); }
     void write(const aoo_sample* data, std::int32_t n) {
         const std::int32_t frames = n / nchannels_;
         if (frames <= 0) return;
@@ -94,6 +105,7 @@ private:
 
     const SincTable* table_{};  // nullptr: straight lines
     bool behind_{};             // read one frame later
+    bool other_{};              // the sender's rate is another
     std::vector<float> buffer_;
     std::int32_t nchannels_{1}, space_{}, frames_{}, wrpos_{};
     double rdpos_{}, balance_{}, ratio_{1};

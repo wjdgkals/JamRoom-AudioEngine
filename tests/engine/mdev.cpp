@@ -2305,6 +2305,91 @@ int main(int argc, char** argv) {
             }
     };
 
+    // BL-035: devices at rates far apart. Of a sender of more than about 1.5 times
+    // its own rate a listener never heard anything: AOO's resampler had no room for
+    // what one of its blocks takes. Both ways at once, in a quiet line and in a bad one.
+    tests["rate-far"] = [] {
+        struct Case { std::vector<double> rates; const char* bad; };
+        std::vector<Case> cases;
+        for (const char* bad : {"quiet", "loss", "stall", "late", "clocks"})
+            for (const auto& [a, b] : {std::pair<double, double>{48000, 96000}, {48000, 88200}, {44100, 96000}, {48000, 192000}, {96000, 96000}})
+                if (*bad == 'q' || b == 96000) cases.push_back({{a, b}, bad});
+        cases.push_back({{48000, 96000, 44100}, "quiet"});
+        cases.push_back({{48000, 96000, 44100}, "loss"});
+        for (unsigned B : {256u, 128u, 64u})
+            for (const auto& c : cases) {
+                const std::string bad = c.bad;
+                const std::size_t N = c.rates.size();
+                auto s = build(unsigned(N));
+                s->block = B;
+                s->aooMs = B == 256 ? 10 : 5;
+                s->noRef = true;
+                s->wakeTimes = true;
+                s->seconds = 26;
+                s->sizes.assign(N, {B});
+                for (auto& q : s->p) {
+                    q.rec.supplyHoldMs = 500;
+                    q.fault = std::make_unique<FaultPlan>();
+                    q.fault->lossByTime = true;
+                    if (bad == "loss") q.fault->rules.push_back({0, 12.0, 18.0, 1, 0.03});
+                    if (bad == "stall") { q.fault->stallAt = 12000000; q.fault->stallTo = 12045000; q.fault->apartUs = 20; }
+                    if (bad == "late") { q.fault->swapEvery = 50; q.fault->swapUs = 4000; }
+                }
+                make(*s, unsigned(N - 1));
+                for (std::size_t i = 0; i < N; ++i) {
+                    s->p[i].dev->rate = c.rates[i];
+                    if (bad == "clocks") s->p[i].dev->ppm = i ? -80 : 80;
+                    // A tone of its own, silent for the first 0.1 s of every second.
+                    s->p[i].dev->gen = [rate = c.rates[i], hz = 220.0 * double(i + 1)](U k) {
+                        const double t = std::fmod(double(k) / rate, 1.0) - 0.1;
+                        return t < 0 ? 0.f : float(0.15 * std::sin(6.283185307179586 * hz * t));
+                    };
+                }
+                mesh(*s, unsigned(N));
+                run(*s, [&] { std::vector<std::size_t> all(N); std::iota(all.begin(), all.end(), std::size_t(0)); return all; }());
+                for (std::size_t i = 0; i < N; ++i) {
+                    const auto& out = s->p[i].dev->left;
+                    const double r = c.rates[i], mine = B * 1000 / r;
+                    // Where the tones begin again (the earliest sender), ms after they were played.
+                    const auto delay = [&](int sec) {
+                        for (U k = U(sec * r + 0.1 * r); k < U(sec * r + 0.3 * r) && k < out.size(); ++k)
+                            if (std::fabs(out[k]) > 0.01) return double(k) * 1000 / r - sec * 1000 - 100;
+                        return -1.0;
+                    };
+                    double most = 0, top = 0;
+                    for (U k = U(10.2 * r); k < U(10.9 * r); ++k) {
+                        most = std::max(most, std::fabs(double(out[k]) - 2.0 * out[k - 1] + out[k - 2]));
+                        top = std::max(top, std::fabs(double(out[k])));
+                    }
+                    std::string who;
+                    double slowest = 0, own = 2.0 / 32768;  // the tones' own curvature, and the rounding to 16 bits
+                    for (std::size_t j = 0; j < N; ++j)
+                        if (j != i) {
+                            who += (who.empty() ? "" : "+") + std::to_string(int(c.rates[j]));
+                            slowest = std::max(slowest, B * 1000 / c.rates[j]);
+                            own += 0.15 * std::pow(6.283185307179586 * 220 * double(j + 1) / std::min(r, c.rates[j]), 2);
+                        }
+                    const std::string n = "rate-far " + bad + " " + std::to_string(B) + ", " + std::to_string(int(r)) + " hears " + who + ": ";
+                    U gaps = 0, lost = 0, falses = 0;
+                    double played = 1e9;
+                    for (unsigned j = 0; j + 1 < N; ++j) {
+                        const auto& q = s->p[i].eng->peerStats(j);
+                        gaps += q.gaps;
+                        falses += q.falseGaps;
+                        lost += q.aooLost;
+                        played = std::min(played, double(q.framesPlayed) / r);
+                    }
+                    const double before = delay(11), after = delay(24);
+                    std::printf("INFO %stop %.3f, bend %.1f times its own, delay %.2f then %.2f ms, played %.2f s, gaps %llu, lost %llu\n", n.c_str(), top, most / own, before, after, played, (unsigned long long)gaps, (unsigned long long)lost);
+                    expect(top > 0.14 && played > 25 && s->p[i].eng->session().outputOpen(), n + "heard to the end");
+                    expect(most <= 2 * own, n + "no tick");
+                    const double plan = mine * (P2Config{}.lead + 3) + s->aooMs + 2 * slowest;  // lead, tick and device; AOO's buffer in whole blocks, one of them on its way
+                    expect(before > 0 && before <= plan && after > 0 && after <= plan, n + "no more delay than its buffers");
+                    expect(falses == 0 && gaps == (bad == "stall" ? N - 1 : 0), n + "nothing interrupts it but the line");
+                }
+            }
+    };
+
     // BL-016: the same signals with the better resampler: what the clocks'
     // difference takes from the treble with AOO's own (3 to 4 dB) stays.
     tests["sinc-quality"] = [] {

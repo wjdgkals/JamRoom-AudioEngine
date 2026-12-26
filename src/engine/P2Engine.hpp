@@ -1331,20 +1331,12 @@ public:
         adaptive_ = cfg_.adaptive.on && cfg_.leadSlack && cfg_.occupancy.mode >= 3;
         policy_.store(int(cfg_.adaptive.policy), std::memory_order_relaxed);
         budget_ = P2Config::Adaptive::budget(cfg_.adaptive.policy);
-        resendLimit_ = cfg_.aooResendLimit;
-        toDeadline_ = resendLimit_ == -2;
+        toDeadline_ = cfg_.aooResendLimit == -2;
         // C4: 3 later blocks (AOO's rule, for blocks merely out of order) are 4 ms
         // with 64 frames but 16 ms with 256: there the time to answer would be
         // gone. The same time for every size of the sender's blocks instead.
         askAfter_ = adaptive_ && toDeadline_ ? 192 : 0;
-        if (toDeadline_) resendLimit_ = 5;
-        if (resendLimit_ < 0) resendLimit_ = unsigned(std::max(0, cfg_.aooBufferMs)) * 48 < 3 * cfg_.block ? 0 : 5;
-        aooCapacity_ = std::max<U>(1, (U(std::max(0, cfg_.aooBufferMs)) * 48 + cfg_.block - 1) / cfg_.block) * cfg_.block;
-        resyncNeed_ = cfg_.recovery.resyncBlocks;
-        if (!resyncNeed_) {  // auto: blocks in the AOO sink buffer (at 48 kHz) + 2
-            const unsigned frames = unsigned(std::max(0, cfg_.aooBufferMs)) * 48;
-            resyncNeed_ = (frames + cfg_.block - 1) / cfg_.block + 2;
-        }
+        sizeBuffer(rate_);
         session_.setSources(cfg_.peers);
         if (cfg_.deviceStallMs) session_.setStallLimit(std::max(100u, cfg_.deviceStallMs) * U(1000));
         session_.setSupplyHold(cfg_.recovery.supplyHoldMs, cfg_.recovery.supplyHoldRefill, cfg_.recovery.conceal ? VirtualDevice::maxSupplyFillMs : 0);
@@ -1924,6 +1916,7 @@ private:
         bool keepSurplus{};  // B3b: dropped out again soon after a return
         int occDir{};  // guard: +1 draining a backlog, -1 refilling, 0 idle
         bool settledBefore{};  // 4.5.5f: the guard reference had settled before the current outage
+        double capacity{1};              // BL-035: AOO's audio queue for the stream (frames of this device): a fill of 1
         double fillWas{-1}, came{};      // BL-010 R2: frames queued after the last tick (-1: not playing); frames that came while it plays
         U cameTicks{};                   // in how many ticks
         double refBefore{};              // mean queue (occF) when the last outage began (0: not known)
@@ -1990,7 +1983,7 @@ private:
         float fill = 0.f;
         return sl.rxOn && (sl.st == StreamState::playing || (adaptive_ && sl.down && sl.st == StreamState::resync)) && sl.srcId >= 0 &&
                aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_buffer_fill_ratio, &fill, sizeof(fill)) &&
-               double(fill) * double(aooCapacity_) < double(cfg_.block + 1);
+               double(fill) * sl.capacity < double(cfg_.block + 1);
     }
     // The latest time (us) tick k may wait to. The first callback that reads
     // block k + lead starts at most (largest - g) frames before it: callbacks
@@ -2093,7 +2086,7 @@ private:
     // Frames in a participant's AOO queue (-1: not known).
     double queued(Slot& sl) const noexcept {
         float fill = 0.f;
-        return sl.srcId >= 0 && aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_buffer_fill_ratio, &fill, sizeof(fill)) ? double(fill) * double(aooCapacity_) : -1.0;
+        return sl.srcId >= 0 && aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_buffer_fill_ratio, &fill, sizeof(fill)) ? double(fill) * sl.capacity : -1.0;
     }
     // C4: how many blocks have still not come that were queued by now before the
     // wait. Not counted: what the ticks that are due will take (`done`: of these,
@@ -2125,7 +2118,7 @@ private:
         const U holds = FrameQueue::slots - 2, used = cfg_.lead + callback;
         return unsigned(std::min<U>(blocksOf(budget_.mostMs), holds > used ? holds - used : 0));
     }
-    unsigned blocksOf(double ms) const noexcept { return (unsigned(ms * 48) + cfg_.block - 1) / cfg_.block; }
+    unsigned blocksOf(double ms) const noexcept { return (unsigned(ms * (rate_ > 0 ? rate_ : 48000.0) / 1000) + cfg_.block - 1) / cfg_.block; }
     unsigned floorExtra() const noexcept { return budget_.floorMs > 0 ? std::min(blocksOf(budget_.floorMs), maxExtra()) : 0; }
     unsigned keepExtra() const noexcept { return blocksOf(budget_.keepMs); }
     void setExtra(Slot& sl, unsigned blocks) noexcept {
@@ -2233,7 +2226,7 @@ private:
                              sl.lastArrivalUs ? now - std::min(now, sl.lastArrivalUs) : ~U(0), wakeLate, fill, why, sl.u,
                              sl.stats.resets.load(std::memory_order_relaxed)});
         if (adaptive_) {
-            const double queued = playing && fill >= 0.f ? double(fill) * double(aooCapacity_) : -1.0;
+            const double queued = playing && fill >= 0.f ? double(fill) * sl.capacity : -1.0;
             // Per block of time: a tick that runs late finds more, those after it less.
             const U lag = rxK_ > sl.k + 1 ? rxK_ - sl.k - 1 : 0;
             const double in = queued - sl.fillWas + double(cfg_.block) - (double(lag) - double(std::exchange(sl.lagWas, lag))) * double(cfg_.block);
@@ -2298,7 +2291,7 @@ private:
     // until 100 ms have shown the least there is, or that there is no more. At
     // most 300 ms in all, also if it begins anew: then all of it stays.
     void dropLate(Slot& sl, bool playable, float** out, double rate, float& fill) noexcept {
-        const double B = double(cfg_.block), nominal = double(aooCapacity_), queued = double(fill) * nominal;
+        const double B = double(cfg_.block), nominal = sl.capacity, queued = double(fill) * nominal;
         sl.watching = false;
         if (!playable || fill < 0.f) { sl.lowest = -1; return; }
         const double half = (sl.cameTicks ? std::max(B, sl.came / double(sl.cameTicks)) : B) / 2;
@@ -2454,6 +2447,10 @@ private:
         aoo_format_storage f{};
         if (sl.srcId < 0 || !aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_format, &f, sizeof(f))) return;
         sl.stereo = f.header.nchannels >= 2;
+        // BL-035: the buffer AOO made for this stream (source_desc::do_update), in
+        // frames of this device: the sender's rate and block can be others.
+        const double theirs = std::max(8000, int(f.header.samplerate)), size = std::max(1, int(f.header.blocksize));
+        sl.capacity = std::max(1.0, std::ceil(std::max(std::floor(std::max(0, cfg_.aooBufferMs) * theirs / 1000), double(cfg_.block)) / size)) * size * (rate_ > 0 ? rate_ : 48000.0) / theirs;
         // Those 14 are the sender's frames; one more, as the ratio moves.
         if (cfg_.sincResampler)
             sl.feltReach = int(std::ceil((jamroom::SincTable::taps - 2) * (rate_ > 0 ? rate_ : 48000.0) / std::max(8000, int(f.header.samplerate)))) + 1;
@@ -2737,7 +2734,7 @@ private:
         const bool guarding = draining(sl);
         if (std::exchange(sl.guarding, guarding) && !guarding) sl.marginExtra = 0;
         if (plays && fill >= 0.f && sl.newest >= 0) {
-            const double queued = double(fill) * double(aooCapacity_);
+            const double queued = double(fill) * sl.capacity;
             const U k = sl.k + 1 + U(std::max(0.0, std::floor((queued - 1) / double(cfg_.block))));
             sl.needUs = cfg_.leadSlack ? slackLimit(k + sl.extra) : tickDue(k);
             sl.needSeq = sl.newest + 1;
@@ -3012,7 +3009,7 @@ private:
     bool excessAfterBurst(const Slot& sl, float fill) const noexcept {
         const auto& O = cfg_.occupancy;
         return !adaptive_ && O.mode && O.dropExcess && sl.down && sl.settledBefore && sl.burst >= 3 && !rhythmic(sl, sl.burst) && fill >= 0.f &&
-               double(fill) * double(aooCapacity_) > double(aooCapacity_) + 1.5 * double(cfg_.block);
+               double(fill) * sl.capacity > sl.capacity + 1.5 * double(cfg_.block);
     }
     // Mode 5. A look at the socket that found new blocks: how early the newest
     // is. The clock is read after the socket: never earlier than it was.
@@ -3077,7 +3074,7 @@ private:
     void occupancy(Slot& sl, bool steady, float fill) noexcept {
         const auto& O = cfg_.occupancy;
         if (!O.mode) return;
-        if (O.mode == 5) nextHeadroom(sl, steady && fill >= 0.f, double(fill) * double(aooCapacity_));
+        if (O.mode == 5) nextHeadroom(sl, steady && fill >= 0.f, double(fill) * sl.capacity);
         if (!steady || fill < 0.f) {  // not playing: the reference is retaken after the resync
             sl.occN = 0;
             sl.occRef = -1;
@@ -3103,13 +3100,13 @@ private:
         }
         // BL-013 C2: after a wait several ticks run at once; what they will
         // take is no excess.
-        const double occ = double(fill) * double(aooCapacity_) - (adaptive_ && rxK_ > sl.k + 1 ? double((rxK_ - sl.k - 1) * cfg_.block) : 0.0);
+        const double occ = double(fill) * sl.capacity - (adaptive_ && rxK_ > sl.k + 1 ? double((rxK_ - sl.k - 1) * cfg_.block) : 0.0);
         sl.occF = sl.occN++ ? sl.occF + (occ - sl.occF) / std::max(1.0, O.filterSec * tps) : occ;
         if (sl.occRef < 0) {
             if (double(sl.occN) < O.settleSec * tps) return;
             // Never hold a backlog. BL-030: half of what always comes at once is none.
             const double atOnce = halfBurst(sl);
-            sl.occRef = std::max(0.0, std::min(sl.occF, double(aooCapacity_) + atOnce));
+            sl.occRef = std::max(0.0, std::min(sl.occF, sl.capacity + atOnce));
             sl.stats.occRef.store(U(std::lround(sl.occRef)), std::memory_order_relaxed);
             // Mode 4: the first mean within the band is the goal, else (it
             // came with a backlog) the reference.
@@ -3157,8 +3154,8 @@ private:
             // The sender's callbacks may have grown since the goal was taken:
             // what always comes at once is needed on top of the buffer.
             if (const double burst = halfBurst(sl); burst > 0) {
-                sl.occGoal = std::max(sl.occGoal, double(aooCapacity_) + burst);
-                sl.occStop = std::max(sl.occStop, double(aooCapacity_) + burst);
+                sl.occGoal = std::max(sl.occGoal, sl.capacity + burst);
+                sl.occStop = std::max(sl.occStop, sl.capacity + burst);
             }
             // Whatever the reason, less than half a block left after a tick is
             // the end of the drain, and the goal was too low.
@@ -3225,11 +3222,11 @@ private:
             sl.trimN = 0;
             return;
         }
-        const double q = double(fill) * double(aooCapacity_);
+        const double q = double(fill) * sl.capacity;
         sl.trimMin = sl.trimN++ ? std::min(sl.trimMin, q) : q;
         if (double(sl.trimN) < cfg_.trimWindowSec * tps) return;
         // 1/8 block: the resampler's fraction (measured: 767 of 768 queued).
-        sl.trimDue = sl.trimMin >= double(aooCapacity_) + 0.875 * double(cfg_.block);
+        sl.trimDue = sl.trimMin >= sl.capacity + 0.875 * double(cfg_.block);
         sl.trimN = 0;
     }
 
@@ -3652,9 +3649,19 @@ private:
         const float* ins[]{buf, right};
         capture(ins, two ? 2 : 1, n);
     }
+    // The AOO buffer in blocks of a device at `rate` (BL-035: it was counted as if
+    // that were always 48 kHz). Workers stopped.
+    void sizeBuffer(double rate) noexcept {
+        const U B = cfg_.block, frames = U(double(std::max(0, cfg_.aooBufferMs)) * (rate > 0 ? rate : 48000.0) / 1000);
+        aooCapacity_ = std::max<U>(1, (frames + B - 1) / B) * B;
+        resendLimit_ = toDeadline_ ? 5 : cfg_.aooResendLimit >= 0 ? cfg_.aooResendLimit : frames < 3 * B ? 0 : 5;
+        resyncNeed_ = cfg_.recovery.resyncBlocks ? cfg_.recovery.resyncBlocks : unsigned((frames + B - 1) / B) + 2;  // auto: blocks in the AOO sink buffer + 2
+        for (auto& sl : *slots_) sl.capacity = double(aooCapacity_);
+    }
     static void resetThunk(void* p) noexcept { static_cast<P2Engine*>(p)->resetDevice(); }
     void resetDevice() noexcept {  // DeviceSession::open, callbacks quiescent
         rate_ = session_.negotiated().rate;  // before the first callback, which reads both
+        sizeBuffer(rate_);
         if (shape_.conceal) shape_.conceal = std::clamp(unsigned(rate_ / 100), 1u, cfg_.recovery.concealFrames);  // APR-006: 10 ms at any rate
         endOutages();
         for (auto& sl : *slots_) {

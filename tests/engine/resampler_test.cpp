@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // BL-016 (docs/RESAMPLER_BL016.md): the sink's resampler alone, against AOO's own.
-//   same       what can be read and written is the same at every step
+//   same       what can be read and written is the same at every step (rates up to its own)
 //   response   level and error of a sine, 100 Hz to 20 kHz, 1 to 200 ppm
 //   copy       equal clocks: the same samples, 7 frames later
 //   channels   each channel as if it were alone; nothing old after clear()
-//   edge       another rate, any block size: every sample lies on the straight line
+//   edge       another rate, any block size: a read is never out of reach (BL-035), every sample lies on the straight line
 //              between two of the sender's (BL-034), also at the end of what has come
 //   cost       time per block (report only)
 #include "JamroomResampler.hpp"
@@ -212,18 +212,22 @@ void channels() {
 // Noise: every wrong sample shows, and so does a peak above the sender's.
 void edge() {
     for (int channels : {1, 2, 3})
-        for (double rate : {8000., 32000., 44100., 47995.2, 48000., 48004.8, 96000.})
+        for (double rate : {8000., 32000., 44100., 47995.2, 48000., 48004.8, 88200., 96000., 192000.})
             for (auto [from, to] : {std::pair{256, 256}, {128, 128}, {64, 64}, {441, 256}, {64, 256}}) {
                 const bool other = std::fabs(rate - 48000) > 100, behind = other && rate < 48000;
                 jamroom::Resampler r;
                 r.setup(from, to, other ? int(rate) : 48000, 48000, channels, false);
                 std::mt19937 rng(11);
                 std::vector<float> x(std::size_t(from * channels)), y(std::size_t(to * channels)), sent(std::size_t(channels), 0.f);
-                long got = 0, ahead = 0;
-                double most = 0, peak = 0;
+                long ahead = 0;
+                double most = 0, peak = 0, part = 0;
+                long whole = behind ? 0 : 1;  // whole + part: where the next sample is read, in frames of the sender
                 bool dry = false;
+                // BL-035: there is always room for the block that completes a read.
+                // The clocks: 200 ppm apart, one way and the other.
                 for (int k = 0; k < 3000; ++k) {
-                    r.update(rate, 48000);
+                    const double sr = other && rate > 48000 ? 48000 * (1 + (k / 100 % 2 ? 1 : -1) * 200e-6) : 48000;
+                    r.update(rate, sr);
                     while (r.read_available() < to * channels && r.write_available() >= from * channels) {
                         for (auto& v : x) v = float(int(rng() % 2001) - 1000) * 1e-3f;
                         sent.insert(sent.end(), x.begin(), x.end());  // after one silent frame
@@ -232,19 +236,23 @@ void edge() {
                     if ((dry = r.read_available() < to * channels)) break;
                     r.read(y.data(), to * channels);
                     const long last = long(sent.size()) / channels - 1;
-                    for (int i = 0; i < to; ++i, ++got) {
-                        const double t = double(got) * rate / 48000 + (behind ? 0 : 1);
-                        const long n = long(t);
-                        ahead += t > double(last) + 1e-9;
+                    for (int i = 0; i < to; ++i) {
+                        const long n = whole;
+                        const double f = part;
+                        part += rate / sr;
+                        whole += long(part);
+                        part -= double(long(part));
+                        ahead += double(n - last) + f > 1e-9;
                         for (int c = 0; c < channels; ++c) {
                             const double a = sent[std::size_t(n * channels + c)], b = sent[std::size_t(std::min(n + 1, last) * channels + c)], v = y[std::size_t(i * channels + c)];
-                            most = std::max(most, std::fabs(v - (a + (t - double(n)) * (b - a))));
+                            most = std::max(most, std::fabs(v - (a + f * (b - a))));
                             peak = std::max(peak, std::fabs(v));
                         }
                     }
                 }
                 const std::string n = "edge " + std::to_string(int(rate)) + ", " + std::to_string(channels) + " ch, " + std::to_string(from) + " to " + std::to_string(to);
-                if (dry) { std::printf("INFO %s: the ring is too small for these\n", n.c_str()); continue; }
+                expect(!dry, n + ": always room for what a read takes");
+                if (dry) continue;
                 std::printf("INFO %s: %ld samples before the next frame had come, furthest off %.6f, peak %.3f\n", n.c_str(), ahead, most, peak);
                 expect(most <= 1e-5 && peak <= 1 + 1e-6, n + ": on the line, never above the sender's peak");
                 expect(!other || !ahead, n + ": both ends of the line had come");
