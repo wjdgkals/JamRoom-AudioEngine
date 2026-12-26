@@ -335,7 +335,15 @@ struct FaultPlan {
     // BL-013 C4: nothing passes in [stallAt, stallTo); then what waited comes
     // one by one, `apartUs` apart, until the line has caught up.
     U stallAt{}, stallTo{}, apartUs{};
+    // BL-037: until jitterTo each datagram takes up to jitterUs longer, in order.
+    U jitterUs{}, jitterTo{};
+    std::minstd_rand jitter{1};
     int pass(U now) {
+        if (jitterUs && now < g_t0 + jitterTo) {
+            const U at = now + jitter() % jitterUs;
+            due.push_back(due.empty() ? at : std::max(at, due.back()));
+            return 2;
+        }
         if (stallTo && now >= g_t0 + stallAt && (now < g_t0 + stallTo || (!due.empty() && now < due.back()))) {
             due.push_back(due.empty() ? g_t0 + stallTo : due.back() + apartUs);
             return 2;
@@ -2488,7 +2496,10 @@ int main(int argc, char** argv) {
                 std::printf("INFO %stop %.3f, played %.2f s, gaps %llu, stale %llu, reference %llu frames of a buffer of %.0f, %u blocks\n", n.c_str(), top, double(q.framesPlayed) / me.rate,
                             (unsigned long long)q.gaps, (unsigned long long)q.staleResets, (unsigned long long)q.occRef, buffer, s->p[i].eng->bufferBlocks());
                 expect(top > 0.14 && double(q.framesPlayed) > 19 * me.rate && q.gaps == 0 && q.staleResets == 0, n + "heard, nothing interrupts it");
-                expect(std::fabs(double(q.occRef) - buffer) <= 2, n + "counted in its own frames");
+                // BL-037: and half of what comes at once beyond what one tick takes. Where one
+                // block lasts three ticks or more that is always so; else it depends on the phase.
+                const double each = you.block * me.rate / you.rate / me.block, top1 = std::max(0.0, std::ceil(1 / each) * each - 1) * me.block / 2;
+                expect(double(q.occRef) >= buffer + (each >= 3 ? top1 : 0) - 2 && double(q.occRef) <= buffer + top1 + 2, n + "counted in its own frames");
                 expect(s->p[i].eng->bufferBlocks() == (unsigned(me.rate / 100) + me.block - 1) / me.block, n + "its buffer in blocks at its own rate");
             }
         }
@@ -2504,6 +2515,10 @@ int main(int argc, char** argv) {
         bool adapt{};
         std::vector<Rule> late{};
         unsigned callback{};  // the sender's (0: its block)
+        double mineRate{48000}, theirsRate{48000};
+        double jitterMs{}, jitterSec{};  // until then
+        unsigned seed{1};
+        double rateLater{};   // from 12 s on, the sender's device opened again (0: not)
     };
     struct PairHeard {
         std::unique_ptr<Sim> s;
@@ -2526,22 +2541,37 @@ int main(int argc, char** argv) {
         f.rules = c.late;
         if (c.loss > 0) f.rules.push_back({0, 11.0, c.seconds, 1, c.loss});
         if (c.stallMs > 0) { f.stallAt = 12000000; f.stallTo = 12000000 + U(c.stallMs * 1000); f.apartUs = 20; }
+        f.jitterUs = U(c.jitterMs * 1000); f.jitterTo = U(c.jitterSec * 1e6); f.jitter.seed(c.seed);
         make(s, 1);
         s.p[1].dev->ppm = c.ppm;
-        s.p[1].dev->gen = [](U k) {  // silent for the first 0.1 s of every second
-            const double t = std::fmod(double(k) / 48000, 1.0) - 0.1;
+        s.p[0].dev->rate = c.mineRate;
+        s.p[1].dev->rate = c.theirsRate;
+        s.p[1].dev->gen = [rate = c.theirsRate](U k) {  // silent for the first 0.1 s of every second
+            const double t = std::fmod(double(k) / rate, 1.0) - 0.1;
             return t < 0 ? 0.f : float(0.15 * std::cos(6.283185307179586 * 440 * t));
         };
         mesh(s, 2);
         std::array<U, 5> a{};
         const auto read = [&] { const auto& p = s.p[0].eng->peerStats(0); return std::array<U, 5>{p.aooLost, p.resendAsked, p.aooResent, p.gaps, p.arrivals}; };
-        s.event = [&](double t, Sim&) { if (t < 11) a = read(); };
+        int step = 0;
+        s.event = [&](double t, Sim& m) {
+            if (t < 11) a = read();
+            auto& q = m.p[1];
+            if (c.rateLater > 0 && !step && t >= 12) {
+                step = 1;
+                q.eng->close();
+                q.dev->rate = c.rateLater;
+                expect(m.open(1), "pair: the sender's device opened again");
+            }
+            if (step == 1 && t >= 12.5) { step = 2; q.own.recover(); }
+        };
         run(s, {0, 1});
         const auto b = read();
         r.lost = b[0] - a[0]; r.asked = b[1] - a[1]; r.used = b[2] - a[2]; r.gaps = b[3] - a[3]; r.blocks = b[4] - a[4];
         const auto& out = s.p[0].dev->left;
         const auto delay = [&](int sec) {
-            for (U k = U(sec) * 48000 + 4800; k < U(sec) * 48000 + 14400 && k < out.size(); ++k) if (std::fabs(out[k]) > 0.05) return double(k) / 48 - sec * 1000 - 100;
+            const double R = c.mineRate;
+            for (U k = U((sec + 0.1) * R); k < U((sec + 0.3) * R) && k < out.size(); ++k) if (std::fabs(out[k]) > 0.05) return double(k) * 1000 / R - sec * 1000 - 100;
             return -1.0;
         };
         r.before = delay(10);
@@ -2625,6 +2655,61 @@ int main(int argc, char** argv) {
             if (r.gaps == same.gaps) expect(std::abs(a - b) <= one + 1, n + "advised " + std::to_string(a) + " blocks, for the same blocks " + std::to_string(b));
             expect(r.gaps <= 1 && r.after > 0, n + "one interruption at most, heard again");
             if (adapt) expect(r.lost == 0, n + "what came late at once is kept");
+        }
+    };
+
+    // Other rates: a block of another length by a fraction of a tick.
+    tests["pair-rates"] = [pairRun, pairLine, pairName] {
+        struct Case { double mine, theirs; unsigned block, other; };
+        for (const auto& [a, b, m, t] : {Case{44100, 48000, 64, 64}, Case{48000, 44100, 128, 128}, Case{48000, 96000, 128, 128}, Case{44100, 48000, 128, 64}}) {
+            Pair c;
+            c.mine = m; c.theirs = t; c.mineRate = a; c.theirsRate = b; c.aooMs = 20; c.loss = 0.05; c.resend = 0;
+            const auto never = pairRun(c);
+            c.resend = -2; c.rttMs = 4;
+            const auto r = pairRun(c);
+            const std::string n = pairName("pair-rates", c) + std::to_string(int(a)) + " from " + std::to_string(int(b)) + ": ";
+            pairLine(n + "never: ", never); pairLine(n, r);
+            expect(r.gaps == 0 && r.lost * 4 < never.lost, n + "most blocks are repaired");
+        }
+    };
+    // The buffer advised starts from the one AOO made: three of 256 at 15 ms are
+    // twelve of 64, not the eleven or so it was asked for.
+    tests["pair-advice"] = [pairRun, pairLine, pairName] {
+        for (const auto& [t, aoo, made] : {std::tuple<unsigned, int, int>{256, 11, 12}, {128, 11, 10}, {64, 11, 9}}) {
+            Pair c;
+            c.mine = 64; c.theirs = t; c.aooMs = aoo; c.seconds = 9;  // too short to advise less
+            const auto r = pairRun(c);
+            const auto& e = *r.s->p[0].eng;
+            const std::string n = pairName("pair-advice", c);
+            pairLine(n, r);
+            expect(int(r.st().bufferFrames) == made * 64, n + "the buffer made: " + std::to_string(r.st().bufferFrames.load()) + " frames");
+            expect(int(e.advisedBlocks(0)) == made && r.st().margin.seconds > 0, n + "advised from it");
+        }
+    };
+    // The sender comes back with blocks of another length: nothing counted in the
+    // old ones is used, and lost blocks are repaired again.
+    tests["pair-change"] = [pairRun, pairLine, pairName] {
+        for (const auto& [from, to] : {std::pair<double, double>{48000, 96000}, {96000, 48000}}) {
+            Pair c;
+            c.mine = c.theirs = 128; c.aooMs = 20; c.theirsRate = from; c.rateLater = to; c.loss = 0.05; c.rttMs = 4; c.seconds = 24;
+            const auto r = pairRun(c);
+            const std::string n = pairName("pair-change", c) + std::to_string(int(from)) + " then " + std::to_string(int(to)) + ": ";
+            pairLine(n, r);
+            expect(r.gaps <= 1 && r.st().framesPlayed > U(22 * 48000), n + "one interruption, heard again");
+            expect(r.used > r.lost, n + "most blocks are repaired");
+        }
+    };
+    // Found by review: blocks brought together by jitter while the stream begins
+    // are no reason to keep more queued for good.
+    tests["pair-start"] = [pairRun, pairLine, pairName] {
+        for (unsigned seed = 1; seed <= 24; ++seed) {
+            Pair c;
+            c.mine = 64; c.theirs = 256; c.seconds = 16; c.jitterMs = 14; c.jitterSec = 14; c.seed = seed * 7919;
+            const auto r = pairRun(c);
+            const std::string n = pairName("pair-start", c) + std::to_string(seed) + ": ";
+            pairLine(n, r);
+            std::printf("INFO %sreference %llu\n", n.c_str(), (unsigned long long)r.st().occRef);
+            expect(r.after > 0 && r.st().occRef <= 512 + 96 + 2, n + "no more is kept than one block needs");
         }
     };
 

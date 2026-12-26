@@ -2472,6 +2472,7 @@ private:
         if (std::exchange(sl.each, each) != each) {  // BL-037: what was counted in blocks of the other length
             sl.needSet = sl.marginOut = false;
             sl.shift = nothing;
+            sl.marginExtra = 0;
             sl.bursts = 0;
         }
         sl.steady = U(std::ceil(1.5 * double(cfg_.block) * theirs / (size * (rate_ > 0 ? rate_ : 48000.0))));
@@ -3047,7 +3048,9 @@ private:
     // Half of what always comes at once (frames): the mean queue has that much on
     // top. Beyond what one tick takes: that many come in every one (BL-037).
     double onTop(const Slot& sl, U n) const noexcept { return std::max(0.0, double(n) * sl.each - 1) * double(cfg_.block) / 2; }
-    double halfBurst(const Slot& sl) const noexcept { return rhythmic(sl, 0) ? onTop(sl, sl.burstSize) : 0; }
+    // Where one block is a burst already, two that jitter has brought together
+    // say nothing: as for the goal (BL-037 review: 2.7 ms that stayed).
+    double halfBurst(const Slot& sl) const noexcept { return sl.each >= 3 ? steadyBurst(sl) : rhythmic(sl, 0) ? onTop(sl, sl.burstSize) : 0; }
     // The same for the goal, which stays: what came at once in each of the last 16 or more. An uneven
     // path delivers in bursts as well, each of another size: the largest of
     // them raised the goal until the next burst found no room in AOO's queue (APR-008 review).
