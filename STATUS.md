@@ -25,7 +25,7 @@
 
 ```
 id: BL-015(Level 3, 구현 1 + 독립 리뷰 1) 네트워크 스테레오, BL-032 상대 값 검사. 코드 = abd2d76
-done: S1–S3, 도구 stereo=1, 시험(stereo-* 16개, core_stereo, engine_conceal_stereo, engine_remote_hostile), docs/STEREO_BL015.md. 기본은 모노
+done: S1–S3, 도구 stereo=1, 시험(stereo-* 19개, core_stereo, engine_conceal_stereo, engine_remote_hostile), docs/STEREO_BL015.md. 기본은 모노
 checkpoint: 로컬 결정적 482/482, 실시간 14/14, ASan/UBSan 보고 0(최종 코드), TSan 보고 0(d7857e9). Windows bridge F 4건(아래, BL-002 분류), msvc 진행 중
 next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51903132892/jobs 와 51896466585/jobs
 then: ① 51896466585가 끝났으면 68b40a2(엔진 23af92f)의 승격 판단 ② Linux CI 시작(sanitizers, bridge, multi, bench 30|256 128|direct bridge direct:stereo=1 bridge:stereo=1. 51896466585가 도는 동안 시작하면 취소된다) ③ 통과하면 BL-015 S1–S4, BL-032 완료
