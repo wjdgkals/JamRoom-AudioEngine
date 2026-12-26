@@ -20,7 +20,7 @@ on:
         type: boolean
         default: false
       defaults_ab_key:
-        description: "legacy (APR-003, 4 participants, 256) or refill (APR-004, 2-4 participants, 128)"
+        description: "legacy (APR-003, 4 participants, 256) refill (APR-004, 2-4 participants, 128) or occ (APR-008, 3 against 5)"
         type: string
         default: legacy
       asio:

@@ -37,8 +37,8 @@ open: APR-007·APR-008·APR-009 승인 대기
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 51928383963 | `1977d75`(코드 `d75c983`) | sanitizers, bridge, bench `30\|256 128\|direct bridge` | BL-034·035 . bridge **F**(벤치 3/4 P, 128 브릿지 언더런 2, 원인 `wake`, BL-002). 나머지 진행 중 | 2026-12-26 |
-| Windows | 51928385984 | 같음 | bridge, 같은 bench | BL-034·035 . bridge 성공(4/4 P, 언더런 0). msvc 진행 중 | 2026-12-26 |
+| Linux | 51939251114 | `76152b8`(코드 `57fd46c`) | sanitizers, bridge, multi, bench `30\|256 128\|direct bridge direct:occ=3 bridge:occ=3` | APR-008 전환과 리뷰 수정 | 2026-12-26 11:15 |
+| Windows | 51934035317 | `b68e064`(리뷰 수정 전의 모드 5) | bridge, multi, bench 같음 | bridge 성공(8/8 P). **multi F**(아래 이력). msvc 진행 중 | 2026-12-26 10:24 |
 
 ## CI 이력 (최근 것을 위에 추가)
 

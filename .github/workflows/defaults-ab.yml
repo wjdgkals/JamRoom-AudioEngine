@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The engine defaults against the ones before, on one runner, alternating, a
 # fixed number of runs. key=legacy: APR-003 (D-032), all options, 4 participants
-# at 256 (0 new, 1 old). key=refill (0 old, 1 new): APR-004 (D-037), steadyRefill alone, 2 to 4 at 128 frames. Loopback, virtual
+# at 256 (0 new, 1 old). key=refill (0 old, 1 new): APR-004 (D-037), steadyRefill alone, 2 to 4 at 128 frames. key=occ (3 old, 5 new): APR-008, 2 at 128 and 4 at 256. Loopback, virtual
 # devices. Every run is recorded; none is repeated. The job fails only when a
 # run gives no result: the comparison is read from the table.
 name: Defaults comparison (real time)
@@ -64,7 +64,8 @@ jobs:
             if [ $rc -ne 0 ]; then grep -E '^(options|silence|outage|silence_gap|peer=)' "$out" | cut -c1-700 || true; fi
           }
           for r in $(seq 1 "$PAIRS"); do
-            order="0 1"; [ $((r % 2)) -eq 0 ] && order="1 0"
+            order="0 1"; [ "$KEY" = occ ] && order="3 5"
+            [ $((r % 2)) -eq 0 ] && order="${order#* } ${order% *}"
             for l in $order; do
               if [ "$KEY" = refill ]; then
                 b="block=128 lead=3 aoo_ms=5 dev=128"
@@ -72,6 +73,10 @@ jobs:
                 run gap3_128 "$l" "$r" 3 $b fault=gap fault_ms=100
                 run gap4_128 "$l" "$r" 4 $b fault=gap fault_ms=100
                 run churn4_128 "$l" "$r" 4 $b churn=1
+              elif [ "$KEY" = occ ]; then
+                run pair128 "$l" "$r" 2 block=128 lead=3 aoo_ms=5 dev=128
+                run normal4 "$l" "$r" 4
+                run churn4 "$l" "$r" 4 churn=1
               else
                 run loss5_conceal "$l" "$r" 4 fault=loss fault_ms=2000 loss=0.05 conceal=1
                 run churn "$l" "$r" 4 churn=1
@@ -79,7 +84,7 @@ jobs:
             done
           done
           echo "== table"; cat ab.log
-          for s in $(grep -oE 'scenario=[a-z0-9_]+' ab.log | cut -d= -f2 | sort -u); do for l in 0 1; do
+          for s in $(grep -oE 'scenario=[a-z0-9_]+' ab.log | cut -d= -f2 | sort -u); do for l in $([ "$KEY" = occ ] && echo 3 5 || echo 0 1); do
             grep "scenario=$s $KEY=$l " ab.log > one.log
             echo "ABSUM scenario=$s $KEY=$l runs=$(wc -l < one.log) failed=$(grep -vc ' rc=0 ' one.log || true) refills=$(sum refills one.log) false_gaps=$(sum false_gaps one.log)"
           done; done
