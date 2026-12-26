@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261226-0557 2026-12-26T07:00:29Z BL-016 resampler (off by default) done; Windows msvc+multi and Linux TSan running; Linux CI to start next
+state=held
+holder=run-20261226-0757
+started=2026-12-26T07:57:47Z
+heartbeat=2026-12-26T07:57:47Z
+note=-
