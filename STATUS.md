@@ -24,11 +24,12 @@
 ## 현재 작업
 
 ```
-id: BL-033 보완을 찾는 횟수의 상한(Level 3, 옵션 `conceal`, 기본 꺼짐) — 구현 완료, CI 확인 중. 코드 = f9f75a4
-done: 참가자마다 64프레임에 한 번. 독립 리뷰 1명 반영(이음 시간 초기화, 시험 보강). 한계는 docs/CONCEAL_BL014.md 8.4절
-checkpoint: Linux 51986250357은 TSan 3개만 진행 중(BL-036·037), Windows 51996723627은 msvc 진행 중(bridge 성공)
-next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51986250357/jobs, 51996723627/jobs
-then: ① 51986250357이 끝난 뒤에 BL-033의 Linux CI를 시작(sanitizers, bridge, bench 30 s 256·128 direct·bridge. 먼저 시작하면 TSan이 취소됨) ② BL-036·037 완료 처리 ③ 다음 자율 항목: BL-017의 남은 일(DAW 시험 결과 수집 형식, 전체 지연 측정 방법), BL-006, BL-018
+id: BL-017 전체 지연 측정(Level 2, 도구만, 보고 전용. 엔진 동작·기본값·판정 변경 없음)
+why: 두 컴퓨터 로그의 latency_ms가 not_measured다. 연주자가 느끼는 값(내 입력 → 상대의 출력)이 없으면 BL-201·203과 SYNCROOM 비교(BL-018)를 할 수 없다
+goal: 보내는 쪽이 입력의 짧은 조각과 시각을 측정용 포트로 알리고 받는 쪽이 실제 출력에서 찾는다. 두 방향의 평균은 회선의 비대칭과 무관해야 한다. 상대 쪽 케이블로 되돌려 재는 실제 왕복(echo)도 잰다
+done_when: 한 프로세스의 정답(같은 시계의 기록)과 일치, 시계가 다른 두 쪽, 알려진 되돌림 지연을 시험으로 확인. 안내 문서 갱신
+checkpoint: 시작
+pending: BL-033의 Linux CI(51986250357의 TSan이 끝난 뒤), BL-036·037 완료 처리
 baseline: b640865 유지
 open: APR-009 보류. 모드 3보다 나쁜 조건 4가지 미해결(BL-038). 기본값의 접힘 잡음은 BL-104 승인 전까지 남음
 ```
