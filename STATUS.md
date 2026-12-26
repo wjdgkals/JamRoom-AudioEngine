@@ -38,12 +38,13 @@ open: APR-007·APR-008·APR-009 승인 대기
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
 | Linux | 51896466585 | `f7a5b36`(코드 `68b40a2`) | sanitizers, bridge, bench `30\|256 128\|direct bridge` | 브릿지 수정(`23af92f`)과 BL-025 | 2026-12-26 |
-| Windows | 51896496426 | `f7a5b36`(코드 `68b40a2`) | bridge, 같은 bench | MSVC, `p2win` 빌드, 새 시험 | 2026-12-26 |
+| Windows | 51901452048 | `759400d`(코드 `d7857e9`) | bridge, bench `30\|256 128\|direct bridge direct:stereo=1 bridge:stereo=1` | BL-015 MSVC와 실시간 | 2026-12-26 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-26 | Windows | 51896496426 | `f7a5b36`(코드 `68b40a2`) | bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(msvc, bridge). BL-025 확인 |
 | 2026-12-26 | Windows | 51891586259 | `67093d4`(코드 `23af92f`) | bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(msvc 결정적 453, JUCE 3, 실시간 14. pluginval 포함 bridge 성공. 벤치 4/4 P, 언더런 0). 브릿지 수정 3건 확인 |
 | 2026-12-26 | Linux | 51886582746(최종) | `ef18bcb` | sanitizers, bridge, multi, bench | 실행 전체는 **F**(벤치의 128 브릿지 `skip=1` 1건, BL-002). 나머지는 모두 성공: build-test, multi(6명 포함), ASan/UBSan 3/3, TSan 3/3(경합 보고 0) |
 | 2026-12-26 | Windows | 51886584908 | `ef18bcb` | bridge, multi, bench 30 s 256·128 direct·bridge·`skip=1` | msvc 성공, bridge 성공(벤치 6/6 P, 언더런 0). multi **F**: 2~4명 20 s와 4명 120 s는 P. **4명 600 s F**(p0이 311 s에 `deadline`으로 잠겨 끝까지 무음. p0의 콜백 처리 최대 6,976 µs로 마감 5,333 µs 초과, 나머지 1,829–2,770. 데이터 부족 0. BL-028), `gap3s_n4`·`churn_n4_r2` F(`deadline`), 6명 3/3·`gap100_n6` F(BL-107). CPU 4명 85–100 %의 느린 실행기 |
