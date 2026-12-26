@@ -102,6 +102,8 @@ p2pair --allow-network-and-recover peer=127.0.0.1 port=47810 peer_port=47800 blo
 | `sending` | `silent_while_open_s` | 내 출력은 열려 있는데 내 소리는 **0으로 나간** 시간. 0이 아니면 상대가 무음을 들은 것이다. 이 프로그램이 0.25초 넘게 멈추면(`program_held_up`) 안전을 위해 송신이 꺼지고, `r`을 다시 눌러야 켜진다 |
 | `network` | `rtt_ms` | 왕복 시간. **절반이 한쪽 지연이라고 볼 수 없다.** `p99`와 `p50`의 차이가 회선의 흔들림이다 |
 | | `lost`, `peer_away_s` | 답이 없던 질문 수(작은 측정용 패킷이며 소리가 아니다)와, 3초 넘게 아무 답도 없던 시간 |
+| `quality` | `original_pct`, `interruptions_per_min`, `longest_clean_s` | **먼저 볼 줄.** 처음 들린 때부터 끝까지 상대의 원본이 나온 비율, 분당 끊긴 횟수, 빠진 소리가 없던 가장 긴 시간. `locked_ms`는 `r`을 다시 누를 때까지 무음이던 시간이다(`docs/QUALITY_BL025.md`) |
+| `quality_output` | `ticks_cut`, `ticks_start`, `cpu_pct` | 내 출력이 갑자기 무음이 되거나 갑자기 시작한 횟수(틱 소리), 이 프로그램의 CPU |
 | `clock` | `peer_clock_ppm` | 상대 컴퓨터의 시계가 내 것보다 빠른 정도(100만분율). 2분 뒤부터 나온다. 양쪽 로그의 부호는 반대이고 크기는 비슷해야 한다 |
 | `devices` | `device_ppm` | 오디오 장치가 그 컴퓨터의 시계보다 빠른 정도(중앙값) |
 | `queue` | `trend_ms_per_min` | 쌓여 있는 소리가 분당 늘거나 주는 양. 끊기지 않은 가장 긴 구간에서 첫 1분을 뺀 값이다. **한쪽이 계속 줄고 다른 쪽이 늘면** BL-004의 문제다. `mean_correction_ppm`이 0이 아니면 엔진이 일부러 줄이거나 늘린 몫이 섞여 있다 |

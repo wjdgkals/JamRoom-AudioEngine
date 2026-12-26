@@ -75,7 +75,7 @@ struct Side {
     bool has(const std::string& s) const { return text.find(s) != std::string::npos; }
     // The number after `key` in the summary line `line`, -1: not there.
     double value(const std::string& line, const std::string& key) const {
-        const auto a = text.find("PAIR summary " + line);
+        const auto a = text.find("PAIR summary " + line + " ");
         if (a == std::string::npos) return -1;
         const auto b = text.find(" " + key + "=", a);
         if (b == std::string::npos || b > text.find('\n', a)) return -1;
@@ -128,6 +128,8 @@ int main(int argc, char** argv) {
         expect(a.dev.d.peak > 0.01f && a.has("device_fault reason=disconnected") && a.has("state=faulted:disconnected") && a.has("stream=unknown"), "the peer is heard again after r");
         expect(a.has("state=faulted:disconnected output=locked sending=no") && b.has("peer_sending=no"), "neither side takes the closed device for one that sends");
         expect(a.value("locks", "fault") == 1, "the lock is counted as a fault");
+        expect(a.value("quality", "locked_ms") > 1500 && a.value("quality", "original_pct") < 95 && a.value("quality_output", "output_silent_ms") >= 0,
+               "BL-025: the time without the device until r is no time the peer was heard");
     } else if (s == "silent" || s == "stall") {
         // The driver stops calling for 3 s and says nothing; t and r a second later.
         const bool limit = s == "stall";
@@ -152,6 +154,8 @@ int main(int argc, char** argv) {
         expect(a.has("peer ended its session") && a.v.ends == 0 && a.v.outages == 0, "the peer's end is no fault of the line");
         expect(a.value("locks", "no_ready_sources") == 0 && a.value("locks", "on_purpose") == 1 && a.value("interruptions", "locked") == 0 && a.value("sound", "stream_breaks") == 0,
                "nor in the summary");
+        expect(a.value("quality", "listened_s") > 3 && a.value("quality", "locked_ms") == 0 && a.value("quality", "lasting_silences") == 0 && a.value("quality_output", "cpu_pct") > 0,
+               "BL-025: nor in the quality of what was heard");
         for (const auto* x : {&a, &b}) expect(x->value("network", "lost") >= 0 && x->value("network", "lost") <= 2, "no question counts as lost on a whole line");
     } else return 2;
     if (failures) std::printf("---- a\n%s---- b\n%s", a.text.c_str(), b.text.c_str());

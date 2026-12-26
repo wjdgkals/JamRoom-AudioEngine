@@ -184,7 +184,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     target_link_libraries(mdev PRIVATE jae_engine jae_bridge)
     target_compile_options(mdev PRIVATE ${jae_warnings})
     if(WIN32)  # a crash prints a symbolized stack (tests/engine/WinCrash.hpp)
-        target_link_libraries(mdev PRIVATE dbghelp)
+        target_link_libraries(mdev PRIVATE dbghelp winmm)
     endif()
     if(MSVC)
         target_compile_options(mdev PRIVATE /Zi)
@@ -242,6 +242,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               refill-mix-3-128 refill-mix-4-256 refill-mix-4-128 refill-short refill-loss  # BL-027
               slot-wait slot-two slot-same slot-limit  # BL-012 B2
               txlate-stall txlate-limit txlate-variable  # BL-019
+              heard-256 heard-128 heard-64  # BL-025
               hold-return hold-old hold-timeout hold-repeat hold-stop hold-fault hold-leave hold-stale  # APR-002
               recover-256 recover-128 recover-64 recover-irregular-256 recover-irregular-128 recover-irregular-64
               recover-burst recover-callbacks recover-ends recover-unheard recover-three recover-log  # BL-010
@@ -272,6 +273,18 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               reanchor-sim-listener reanchor-sim-sender reanchor-hw-listener reanchor-hw-sender)
         add_test(NAME engine_clock_${s} COMMAND mdev ${s})
         set_tests_properties(engine_clock_${s} PROPERTIES TIMEOUT 1800 LABELS engine)
+    endforeach()
+    # BL-025: the numbers of tools/PlayingQuality.hpp on known signals.
+    add_executable(playing_quality_test tests/engine/playing_quality_test.cpp)
+    target_include_directories(playing_quality_test PRIVATE tools)
+    target_link_libraries(playing_quality_test PRIVATE jae_engine)
+    target_compile_options(playing_quality_test PRIVATE ${jae_warnings})
+    if(WIN32)
+        target_link_libraries(playing_quality_test PRIVATE ws2_32 winmm)
+    endif()
+    foreach(s ticks listening device)
+        add_test(NAME engine_playing_quality_${s} COMMAND playing_quality_test ${s})
+        set_tests_properties(engine_playing_quality_${s} PROPERTIES TIMEOUT 120 LABELS engine)
     endforeach()
     add_test(NAME engine_quality COMMAND mdev quality)  # 4.5.5f CP6: synthetic signals through the path
     set_tests_properties(engine_quality PROPERTIES TIMEOUT 1800 LABELS engine)

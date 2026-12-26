@@ -31,6 +31,7 @@ build/p2multi --allow-loopback-and-recover 4 24 fault=gap fault_ms=100   # 4.5.5
 | P2 실시간 | `engine_loopback_realtime` | 1 | 없음 | 스레드 가상 장치 2개, 실제 AOO 루프백, 합성 PCM, 명시 Recover, 18 s |
 | 두 컴퓨터용 연결 결정적(BL-017) | `engine_remote_*` | 6 | 없음 | 주소로만 연결한 두 엔진: 한쪽이 늦게 시작, 껐다 다시 켬(잠금 유지, 명시적 Recover), 모르는 주소의 패킷, 포트·기본 루프백, 시계 차이 측정, 측정용 메시지 검사 |
 | 두 컴퓨터용 세션 실시간(BL-017) | `engine_pair_*` | 5 | 없음 | `p2pair` 두 프로세스 45 s, 프로그램 멈춤 뒤 송신 꺼짐 표시, 장치 재열기 실패 뒤 복구, 자기 주소 거부, 상대의 종료 구분 |
+| 합주 품질 평가 출력(BL-025) | `engine_playing_quality_*`, `engine_recovery_heard-*` | 3 + 3 | 없음 | `quality` 줄의 값을 정답을 아는 신호·집계, 그리고 엔진 출력 파형과 대조(`docs/QUALITY_BL025.md`) |
 | P2 다중 참가자 실시간 | `engine_multi_realtime` | 1 | 없음 | `p2multi` 4명 전체 메시, 20 s(4.5.5d) |
 | AOO 비교 벤치(4.5.5h) | `aoobench_legacy_2p`, `aoobench_official_2p`(`JAE_AOO_OFFICIAL=ON`일 때) | 1–2 | 없음 | 결정적 가상 시간, 2명 128/128, 클릭 전부 식별·공백 0·0 구간 0. 비교 계열은 `tools/aoobench/compare.py`, `docs/AOO_COMPARE_455H.md` |
 | JUCE 어댑터(Windows) | `juce_glue`, `juce_wasapi_list`, `juce_asio` | 3 | 없음(이름 열거만) | 스크립트 백엔드로 JuceBackend 연결 확인, WASAPI 이름 열거, ASIO 미포함 확인 |

@@ -16,6 +16,7 @@
 // coefficients estimate the gain and pan the personal mix applied.
 #include "P2Engine.hpp"
 #include "MultiMeasure.hpp"
+#include "PlayingQuality.hpp"
 #include "WinCrash.hpp"
 #include "bridge/HostBackend.hpp"
 
@@ -4921,6 +4922,48 @@ int main(int argc, char** argv) {
             expect(after == 0 && on.outages.back().lasting(), n + "silent for good once locked, although the stream comes back");
         }
     };
+    // BL-025: what tools/PlayingQuality.hpp says of a session, against the output itself.
+    for (const auto& [block, lead, aoo] : plans)
+        tests["heard-" + std::to_string(block)] = [goneRun, block = block, lead = lead, aoo = aoo] {
+            struct Heard { Gone g; playing::Listening l; playing::TickMeter m; playing::Breaks b; };
+            const auto go = [&](std::vector<Rule> rules, unsigned hold, bool conceal, double again = 0) {
+                auto h = std::make_unique<Heard>();
+                double last = 0;
+                GoneCase c{block, lead, aoo, std::move(rules), 14};
+                c.hold = hold;
+                c.fine = [&](double t, Sim& s) {
+                    auto& q = s.p[0];
+                    if (again > 0 && t >= again) { again = 0; q.press(); }
+                    h->l.step(t - std::exchange(last, t), t > 8, q.eng->session().outputOpen(), playing::framesOf(q.eng->peerStats(0)));
+                };
+                h->g = goneRun(c, conceal);
+                const auto& y = h->g.out();
+                h->m.push(&y[sec(9)], &y[sec(9)], y.size() - sec(9));
+                for (const auto& o : h->g.outages) h->b.add(o, 1.0 / 48);
+                std::printf("INFO heard-%u hold %u conceal %d: %s %s\n", block, hold, int(conceal), playing::soundText(h->l, h->b, 48000).c_str(), playing::ticksText(h->m, 48000).c_str());
+                return h;
+            };
+            const std::string n = "heard-" + std::to_string(block) + ": ";
+            const auto within = [](double a, double b, double by) { return std::fabs(a - b) <= by; };
+            const auto total = [](const Heard& h) { const auto& f = h.l.frames(); return f.original + f.zeroed + f.gap; };
+            const auto clean = go({}, 500, false);
+            expect(clean->l.originalPct(48000) == 100 && clean->m.cuts() == 0 && clean->m.starts() == 0 && clean->m.silentFrames() == 0 && within(clean->l.cleanSeconds(), clean->l.seconds(), 1e-3),
+                   n + "nothing wrong: all of it original, no tick");
+            const std::vector<Rule> rules{{0, 11.0, 11.04, 1, 0}, {0, 11.5, 12.5, 1, 0.05}};
+            const auto off = go(rules, 500, false), on = go(rules, 500, true);
+            for (const auto* h : {off.get(), on.get()}) {
+                const auto& f = h->l.frames();
+                expect(within(double(total(*h)) / 48000, h->l.openSeconds(), 1.5 * block / 48000) && within(double(f.filled + f.silent), double(f.zeroed + f.gap), block), n + "original, lost and gap frames are the whole time; the missing ones filled or silent");
+                expect(h->l.lockedSeconds() == 0 && h->b.lasting == 0 && !h->b.backMs.empty() && f.zeroed > 0 && f.lostBlocks > 0, n + "short interruptions and lost blocks, never locked");
+            }
+            const auto &a = off->l.frames(), &b = on->l.frames();
+            expect(a.original == b.original && a.zeroed == b.zeroed && a.gap == b.gap && a.filled == 0 && b.filled > 0, n + "concealment changes nothing of what counts as original or missing");
+            expect(within(double(off->m.silentFrames()), double(a.zeroed + a.gap), 8.0 * double(a.lostBlocks + 4)), n + "the output is silent for as long as is missing");  // the sound may be 0 beside a gap, a fade-in begins at 0
+            expect(off->m.cuts() > 0 && on->m.cuts() == 0 && on->m.starts() == 0, n + "ticks without concealment, none with it");
+            const auto locked = go({rules[0]}, 0, false, 12.5);
+            expect(locked->b.lasting == 1 && within(locked->l.lockedSeconds(), 1.47, 0.05) && within(locked->l.originalPct(48000), 100 * (1 - locked->l.lockedSeconds() / locked->l.seconds()), 0.7),
+                   n + "without a hold it is silent until Recover, and that time counts as missing");
+        };
     tests["fill-long"] = [goneRun, fillsOf, fillLine] {
         GoneCase c;
         c.rules = {{0, 11.0, 11.8, 1, 0}};

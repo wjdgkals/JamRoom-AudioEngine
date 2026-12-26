@@ -41,6 +41,7 @@
 // Nothing is resumed without a Recover pressed in the plugin.
 #include "P2Engine.hpp"
 #include "Measure.hpp"
+#include "PlayingQuality.hpp"
 #include "SilenceReport.hpp"
 #include "bridge/HostBackend.hpp"
 #include "device/SimDevice.hpp"
@@ -210,6 +211,7 @@ struct Side {
     std::unique_ptr<StreamLog> streamLog;  // BL-001
     silence::Ends ends;
     silence::Outages outages;  // BL-010
+    playing::Listening heard;  // BL-025
     U silencedAtOpen{}, silencedAtStop{}, notReadyAtOpen{}, notReadyAtStop{}, missingAtOpen{}, missingAtStop{}, zeroedAtOpen{}, zeroedAtStop{};
 };
 
@@ -566,9 +568,14 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::microseconds(2667));
     }
     bool stopped = false;
+    const double cpu0 = playing::cpuSeconds();
+    double qualityT = double(steadyUs(nullptr) - t0) / 1e6;
+    const double qualityT0 = qualityT;
     for (;;) {
         const U now = steadyUs(nullptr);
         const double t = double(now - t0) / 1e6;
+        const double passed = t - std::exchange(qualityT, t);
+        for (auto* s : S) s->heard.step(passed, s->applied && !stopped, s->eng->session().outputOpen(), playing::framesOf(s->eng->peerStats(0)));
         if (t >= seconds) break;
         for (auto* s : S) {
             s->eng->heartbeat();
@@ -607,6 +614,7 @@ int main(int argc, char** argv) {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+    const double cpuPct = 100 * (playing::cpuSeconds() - cpu0) / (qualityT - qualityT0);
     U nonZeroAfterStopA = 0, nonZeroAfterStopB = B.dev->nonZero;
     if (bridge) {
         nonZeroAfterStopA = dawSide.nonZeroAfterStop.load();
@@ -694,6 +702,7 @@ int main(int argc, char** argv) {
     const auto ba = measure::analyse(outA, handA, B.tr.log[trace::ring], seeds[1], amp, from, to, 48000, 19200, kSearchCap);
     measure::print("e2e a->b", ab);
     measure::print("e2e b->a", ba);
+    double growths[2]{};  // b->a (heard by a), a->b
     {   // 4.5.5j.1 latency growth: p50 of the first and last third of the window.
         const U third = (to - from) / 3;
         const auto ab1 = measure::analyse(B.tr.output, B.tr.log[trace::handoff], ringA, seeds[0], amp, from, from + third, 48000, 19200, kSearchCap);
@@ -702,6 +711,8 @@ int main(int argc, char** argv) {
         const auto ba3 = measure::analyse(outA, handA, B.tr.log[trace::ring], seeds[1], amp, to - third, to, 48000, 19200, kSearchCap);
         std::printf("growth a->b first_p50=%.3f last_p50=%.3f delta_ms=%.3f lag=%ld..%ld b->a first_p50=%.3f last_p50=%.3f delta_ms=%.3f lag=%ld..%ld\n",
                     ab1.p50, ab3.p50, ab3.p50 - ab1.p50, ab.lagMin, ab.lagMax, ba1.p50, ba3.p50, ba3.p50 - ba1.p50, ba.lagMin, ba.lagMax);
+        growths[0] = ba3.p50 - ba1.p50;
+        growths[1] = ab3.p50 - ab1.p50;
     }
     silence::print("a", A.ends, outA, from, to, *A.streamLog, A.tr, &B.tr, t0);
     silence::print("b", B.ends, B.tr.output, from, to, *B.streamLog, B.tr, &A.tr, t0);
@@ -711,6 +722,18 @@ int main(int argc, char** argv) {
     silence::margins("b", *B.eng);
     silence::losses("a", *A.eng);
     silence::losses("b", *B.eng);
+    for (int i = 0; i < 2; ++i) {  // BL-025: the engine's streams from Recover to Stop; the output (a DAW's behind the bridge) and the latency of this window
+        const auto& m = i == 0 ? ba : ab;
+        const auto& out = i == 0 ? outA : B.tr.output;
+        playing::Breaks b;
+        for (const auto& x : S[i]->outages.v) b.add(x, 1.0 / 48);
+        playing::TickMeter ticks;
+        const U last = std::min<U>(to, out.count());
+        if (last > from) ticks.push(out.data() + from, out.data() + from, last - from);
+        std::printf("quality %s %s latency_ms_p50=%s p95=%s p99=%s growth_ms=%s latency_kind=virtual_devices\n", i == 0 ? "b->a" : "a->b", playing::soundText(S[i]->heard, b, 48000).c_str(),
+                    playing::number(m.p50, 2).c_str(), playing::number(m.p95, 2).c_str(), playing::number(m.p99, 2).c_str(), playing::number(growths[i], 2).c_str());
+        std::printf("quality_output listener=%s %s cpu_pct=%.1f cpu_of=both_participants_and_virtual_devices\n", S[i]->name, playing::ticksText(ticks, 48000).c_str(), cpuPct);
+    }
     if (bridge) {
         // The same two directions at the body's device (HostBackend callbacks):
         // the engine's own result; the difference to the lines above is the bridge.

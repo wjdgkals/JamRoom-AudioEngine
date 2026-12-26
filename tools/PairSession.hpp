@@ -9,6 +9,7 @@
 // with peer=, unencrypted and without authentication: known peers only.
 // The log carries no addresses, device names, user names or paths.
 #include "PeerProbe.hpp"
+#include "PlayingQuality.hpp"
 #include "device/SimDevice.hpp"  // faultName, openErrorName
 
 #include <condition_variable>
@@ -227,7 +228,9 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     const auto clock = [&] { return host.clock.now(host.clock.data); };
     probe::Link link(host.clock);
     if (!link.open(!o.loopback, std::uint16_t(o.port + 2))) return fail("port in use (port= gives the first of three)");
-    P2Engine e(device, o.cfg, host.clock, host.sleeper);
+    playing::MeteredDevice metered(device);  // BL-025: destroyed after the engine that uses it
+    metered.meter().watch(false);
+    P2Engine e(metered, o.cfg, host.clock, host.sleeper);
     if (!e.portsOpen()) return fail("port in use (port= gives the first of three)");
     if (host.threadInit) e.setThreadInit(host.threadInit);
     if (e.addRemote(o.at(1), o.at(0), 1) != 0) return fail("peer address");
@@ -280,6 +283,9 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     U seen[6]{};
     U outN[4]{}, outWhy[4]{}, outMeant = 0, outLong = 0, outFrames = 0;
     QueueTrack queue;
+    playing::Listening heard;
+    playing::Breaks breaks;
+    const double cpu0 = playing::cpuSeconds();
     Middle devicePpm, peerPpm;
     bool stoppedByOperator = false, faulted = false, deviceSilent = false;
     U callbacksWere = 0, callbackAt = steadyUs(nullptr);
@@ -289,6 +295,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         while (e.takeOutage(x)) {
             if (!x.heard) continue;  // the output was locked: nobody heard it
             if (left || stoppedByOperator) { ++outMeant; continue; }
+            breaks.add(x, toMs);
             ++outN[std::size_t(x.result) & 3];
             ++outWhy[std::size_t(x.why) & 3];
             if (x.lasting()) log.line("PAIR t=%.1f interruption why=%s result=locked (silent until r)\n", t, shortageName(x.why));
@@ -376,11 +383,12 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         }
         case 's':
             stoppedByOperator = true;
+            metered.meter().watch(false);
             log.line("PAIR t=%.1f emergency_stop ack=%d\n", t, int(e.emergencyStop()));
             break;
         case 't':
             if (!free()) { log.line("PAIR t=%.1f restart refused: daw_bridge_active\n", t); break; }
-            if (e.session().outputOpen()) stoppedByOperator = true;
+            if (e.session().outputOpen()) { stoppedByOperator = true; metered.meter().watch(false); }
             err = e.restart();
             if (err == OpenError::none) e.start();  // restart() starts the workers only if they ran: not after one that failed
             deviceSince = callbackAt = steadyUs(nullptr);
@@ -414,6 +422,10 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         }
         v.everOpen |= open;
         count(open && !left, t);
+        // From the first r on: the output is meant to be open, unless the operator or the peer ended it.
+        const bool due = v.everOpen && !left && !stoppedByOperator;
+        heard.step(pause, due, open, playing::framesOf(p));
+        metered.meter().watch(due);
         noteEnds(t);
         takeOutages(t);
         const bool nowSending = e.input().enabled() && state == DeviceState::open;  // a closed or faulted device sends nothing
@@ -466,6 +478,8 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     count(false, t);
     noteEnds(t);
     takeOutages(t);
+    metered.meter().watch(false);
+    const double cpuPct = t > 0 ? 100 * (playing::cpuSeconds() - cpu0) / t : playing::unknown;
     if (!link.self()) link.goodbye();  // the engine goes on until the peer knows
     (void)e.emergencyStop();
     e.close();
@@ -498,6 +512,9 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     log.line("PAIR summary engine tx_late=%llu rx_late=%llu (in counted_s) rx_wake_late_max_ms=%.2f clock_steps=%llu advised_buffer_blocks=%u of %u threads_priority=%u own_stalls_skipped=%llu skipped_ms=%.1f\n", ull(total.txLate),
              ull(total.rxLate), double(st.rxWakeLateMaxUs.load()) / 1000, ull(st.clockSteps.load()), e.advisedBlocks(0), e.bufferBlocks(), e.threadInitOk(), ull(st.stallSkips.load()),
              double(st.stallFrames.load()) * toMs);
+    const double rate = 1000 / toMs;
+    log.line("PAIR summary quality %s latency_ms=not_measured\n", playing::soundText(heard, breaks, rate).c_str());
+    log.line("PAIR summary quality_output %s cpu_pct=%.1f cpu_of=this_program (from the first r on, while neither side had ended it)\n", playing::ticksText(metered.meter(), rate).c_str(), cpuPct);
     v.ran = !link.self();
     v.contact = s.contact;
     v.ends = std::accumulate(std::begin(ends), std::end(ends), U(0));

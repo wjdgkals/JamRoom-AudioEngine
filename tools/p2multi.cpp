@@ -74,6 +74,7 @@
 #include "P2Engine.hpp"
 #include "Measure.hpp"
 #include "MultiMeasure.hpp"
+#include "PlayingQuality.hpp"
 #include "SilenceReport.hpp"
 #include "legacy/MultiMeasure455f.hpp"
 #include "device/SimDevice.hpp"
@@ -159,6 +160,8 @@ struct Side {
     silence::Outages outages;  // BL-010
     std::vector<int> slotOf;              // sender index -> slot (-1: none)
     std::vector<SlotSnap> slotOpen, slotStop;
+    std::vector<playing::Listening> heard;  // BL-025, by sender
+    std::vector<U> who;                     // its Outage::who
     U nonZeroAfterStop{};
     U recoverRejected{};
 };
@@ -383,9 +386,21 @@ int main(int argc, char** argv) {
     U leftUs = 0, joinedUs = 0;
     int reused = 0, joinFailed = 0;
     std::vector<char> joinedAt(std::size_t(engines), 0);
+    for (auto& s : S) { s.heard.resize(std::size_t(engines)); s.who.resize(std::size_t(engines)); }
+    double qualityT = double(steadyUs(nullptr) - t0) / 1e6;
     for (;;) {
         const U now = steadyUs(nullptr);
         const double t = double(now - t0) / 1e6;
+        const double passed = t - std::exchange(qualityT, t);
+        for (int i = 0; i < engines; ++i)
+            for (int j = 0; j < engines; ++j) {
+                auto& s = S[std::size_t(i)];
+                const int slot = s.slotOf[std::size_t(j)];
+                const bool gone = left && (i == leaver || j == leaver);
+                if (slot < 0 || gone) continue;
+                s.who[std::size_t(j)] = s.eng->peerWho(unsigned(slot));
+                s.heard[std::size_t(j)].step(passed, s.applied && !stopped, s.eng->session().outputOpen(), playing::framesOf(s.eng->peerStats(unsigned(slot))));
+            }
         if (t >= seconds) break;
         for (auto& s : S) {
             s.eng->heartbeat();
@@ -558,6 +573,10 @@ int main(int argc, char** argv) {
                 run = z ? run + 1 : 0;
                 longest = std::max(longest, run);
             }
+            playing::TickMeter ticks;  // BL-025
+            const U last = std::min<U>(to, s.tr.output.count());
+            if (last > from) ticks.push(out + from, out + from, last - from);
+            std::printf("quality_output%s listener=%s %s cpu_pct=%.1f cpu_of=all_participants_and_virtual_devices\n", label, s.name.c_str(), playing::ticksText(ticks, 48000).c_str(), cpuPct);
             std::printf("outpcm%s listener=%s blocks=%llu silent_blocks=%llu longest_silent_run=%llu\n", label, s.name.c_str(),
                         (ull)blocksN, (ull)silent, (ull)longest);
         }
@@ -752,6 +771,13 @@ int main(int argc, char** argv) {
                             p.fillN ? double(p.fillSum.load()) / 1000 / double(p.fillN.load()) : 0.0, (ull)p.occRef.load());
                 growthMax = std::max(growthMax, growth);
                 excessDropsAll += p.excessDrops.load();
+                {   // BL-025, from Recover to Stop; the latency: of this window
+                    playing::Breaks br;
+                    for (const auto& x : s.outages.v) if (x.who == s.who[std::size_t(j)]) br.add(x, 1.0 / 48);
+                    std::printf("quality%s %s->%s %s latency_ms_p50=%s p95=%s p99=%s growth_ms=%s latency_kind=virtual_devices\n", label, S[std::size_t(j)].name.c_str(), s.name.c_str(),
+                                playing::soundText(s.heard[std::size_t(j)], br, 48000).c_str(), playing::number(pct(L, 0.5), 2).c_str(), playing::number(pct(L, 0.95), 2).c_str(),
+                                playing::number(pct(L, 0.99), 2).c_str(), playing::number(growth, 2).c_str());
+                }
                 if (growthLimit > 0 && growth > growthLimit) peerOk = false;
             }
             worstDelivery = std::min(worstDelivery, delivery);
