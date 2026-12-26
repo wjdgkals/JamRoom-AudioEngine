@@ -1,5 +1,5 @@
-state=held
-holder=run-20261226-2057
-started=2026-12-26T21:42:49Z
-heartbeat=2026-12-26T21:42:49Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261226-2057 2026-12-26T21:42:52Z BL-017 DAW test log done, CI 52011787990 and 52012846658 running
