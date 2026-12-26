@@ -3,7 +3,7 @@
 // wrong. Two sessions in this process in real time, virtual devices, UDP on
 // 127.0.0.1, nothing played.
 //
-//   pair_session_test held|reopen|silent|self|leave DIR
+//   pair_session_test held|reopen|silent|stall|self|leave DIR
 #include "PairSession.hpp"
 #ifdef _WIN32
 #include "WinTimer.hpp"
@@ -37,13 +37,14 @@ struct Side {
     Device dev;
     std::string text;       // its log
     pair::Verdict v;
+    std::string stallMs{"0"};
     std::atomic<bool> mayRecover{true};
     std::function<char(double, const P2Engine&)> act;  // seconds, engine: an operator's key or 0
     void run(int port, int peerPort, double seconds, const std::string& path, U seed, bool toItself = false) {
         std::remove(path.c_str());
         pair::Options o;
         if (!o.parse({{"peer", toItself ? "10.0.0.1" : "127.0.0.1"}, {"port", std::to_string(port)}, {"peer_port", std::to_string(peerPort)},
-                      {"seconds", std::to_string(seconds)}, {"status_s", "2"}, {"log", path}})) { expect(false, o.error); return; }
+                      {"seconds", std::to_string(seconds)}, {"status_s", "2"}, {"stall_ms", stallMs}, {"log", path}})) { expect(false, o.error); return; }
         if (toItself) inet_pton(AF_INET, "127.0.0.1", &o.peer.sin_addr);  // as one's own address in a network: every interface is open
         {
             pair::Log log;
@@ -113,29 +114,39 @@ int main(int argc, char** argv) {
         expect(b.has("peer_sending=no"), "b says that the peer sends silence");
         expect(!a.v.sentAll && a.value("sending", "silent_while_open_s") > 3, "the summary has the silent time");
     } else if (s == "reopen") {
-        a.act = [&, step = 0](double t, const P2Engine&) mutable -> char {
-            if (step == 0 && t > 4) { step = 1; a.dev.gone = true; a.dev.sink->fault(DeviceFault::disconnected); return 0; }
-            if (step == 1 && t > 4.5) { step = 5; return 'i'; }  // the status now: the regular one may just have been written
-            if (step == 5 && t > 5) { step = 2; return 't'; }
-            if (step == 2 && t > 6) { step = 3; a.dev.gone = false; return 't'; }
-            if (step == 3 && t > 13) a.dev.d.clearMeters(), step = 4;
+        // Everything counts from when the output has been open for a while (t1).
+        a.act = [&, step = 0, t1 = 0.0](double t, const P2Engine& e) mutable -> char {
+            if (step == 0 && t > 3 && e.session().outputOpen()) { step = 1; t1 = t; a.dev.gone = true; a.dev.sink->fault(DeviceFault::disconnected); return 0; }
+            if (step == 1 && t > t1 + 0.5) { step = 2; return 'i'; }  // the status now: the regular one may just have been written
+            if (step == 2 && t > t1 + 1) { step = 3; return 't'; }
+            if (step == 3 && t > t1 + 2) { step = 4; a.dev.gone = false; return 't'; }
+            if (step == 4 && t > t1 + 9) { step = 5; a.dev.d.clearMeters(); }
             return 0;
         };
         both(16, 16);
         expect(a.has("restart not_listed") && a.has("restart none"), "one restart failed, the next one worked");
         expect(a.dev.d.peak > 0.01f && a.has("device_fault reason=disconnected") && a.has("state=faulted:disconnected") && a.has("stream=unknown"), "the peer is heard again after r");
+        expect(a.has("state=faulted:disconnected output=locked sending=no") && b.has("peer_sending=no"), "neither side takes the closed device for one that sends");
         expect(a.value("locks", "fault") == 1, "the lock is counted as a fault");
-    } else if (s == "silent") {
-        // The driver stops calling for 3 s and says nothing.
-        a.act = [&, step = 0](double t, const P2Engine&) mutable -> char {
-            if (step == 0 && t > 4) { step = 1; a.dev.d.pause(); }
-            if (step == 1 && t > 7) { step = 2; a.dev.d.resume(); }
+    } else if (s == "silent" || s == "stall") {
+        // The driver stops calling for 3 s and says nothing; t and r a second later.
+        const bool limit = s == "stall";
+        if (limit) a.stallMs = "500";
+        float peak = -1;
+        a.act = [&, step = 0, t1 = 0.0](double t, const P2Engine& e) mutable -> char {
+            if (step == 0 && t > 3 && e.session().outputOpen()) { step = 1; t1 = t; a.mayRecover = false; a.dev.d.pause(); }
+            if (step == 1 && t > t1 + 2.9) { step = 2; a.dev.d.clearMeters(); }
+            if (step == 2 && t > t1 + 3) { step = 3; a.dev.d.resume(); }
+            if (step == 3 && t > t1 + 4) { step = 4; peak = a.dev.d.peak; return 't'; }
+            if (step == 4 && t > t1 + 4.5) { step = 5; a.mayRecover = true; }
+            if (step == 5 && t > t1 + 8) { step = 6; a.dev.d.clearMeters(); }
             return 0;
         };
-        both(12, 12);
-        expect(a.has("device open but silent") && a.has("device calls again after") && !a.has("device_fault"), "a says that its driver does not call");
-        expect(!b.has("device open but silent"), "b does not");
-        expect(a.value("locks", "no_ready_sources") + a.value("locks", "deadline") + a.value("locks", "stopped") >= 1 && a.v.everOpen, "the output locked, and opened only with r");
+        both(16, 16);
+        if (limit) expect(a.has("device_fault reason=stalled") && a.value("locks", "fault") == 1 && peak == 0.f, "a fault: nothing is played when the driver comes back");
+        else expect(a.has("device open but silent") && a.has("device calls again after") && !a.has("device_fault"), "a says that its driver does not call");
+        expect(!b.has("device open but silent") && !b.has("device_fault"), "b does not");
+        expect(peak >= 0 && a.value("time", "recovers") == 2 && a.dev.d.peak > 0.01f, "opened again only with r, and the peer is heard");
     } else if (s == "leave") {
         both(14, 10);
         expect(a.has("peer ended its session") && a.v.ends == 0 && a.v.outages == 0, "the peer's end is no fault of the line");

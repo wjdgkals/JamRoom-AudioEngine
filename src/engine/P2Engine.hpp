@@ -629,6 +629,12 @@ struct P2Config {
     // Research comparison only: tag spacing at the nominal rate (no fitted
     // rate). Default: the fitted device rate.
     bool nominalTags{false};
+    // BL-022 (docs/LIFECYCLE_BL022.md 6; 0: off, the default): a device that has
+    // not called for this long (ms, at least 100) is a fault (`stalled`): the
+    // output locks until restart() and Recover. Off, a driver that hangs and comes
+    // back is first given what was queued before it hung, and then nothing is
+    // heard for as long as it hung. The DAW bridge has such a limit of its own.
+    unsigned deviceStallMs{};
     // Stage 4.5.5d: participant slots = Audio Core sources of the personal
     // mix (1..packetSources). 1 is the Stage 4.5.5c one-peer engine.
     unsigned peers{1};
@@ -1231,6 +1237,7 @@ public:
             resyncNeed_ = (frames + cfg_.block - 1) / cfg_.block + 2;
         }
         session_.setSources(cfg_.peers);
+        if (cfg_.deviceStallMs) session_.setStallLimit(std::max(100u, cfg_.deviceStallMs) * U(1000));
         session_.setSupplyHold(cfg_.recovery.supplyHoldMs, cfg_.recovery.supplyHoldRefill, cfg_.recovery.conceal ? VirtualDevice::maxSupplyFillMs : 0);
         for (auto& sl : *slots_) sl.queue.reset(cfg_.block, adaptive_ ? FrameQueue::slots : FrameQueue::normal);
         input_.setInputOpen(true);

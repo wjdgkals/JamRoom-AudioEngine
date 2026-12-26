@@ -419,6 +419,7 @@ struct Sim {
     unsigned block{256};                       // BL-001: network block
     int occ{-1};                               // BL-001: P2Config::Occupancy::mode (-1: default)
     bool dropExcess{true};                     // P2Config::Occupancy::dropExcess
+    unsigned stallMs{};                        // BL-022: P2Config::deviceStallMs
     double headSettle{-1};                     // BL-004: P2Config::Occupancy::headSettleSec (-1: default)
     U openGapUs{667};                          // BL-001: device start phases
     int slack{-1};                             // BL-001: P2Config::leadSlack (-1: default)
@@ -472,6 +473,7 @@ static void make(Sim& s, unsigned slots) {
         if (s.headSettle >= 0) c.occupancy.headSettleSec = s.headSettle;
         c.trimStart = s.trim || std::getenv("MDEV_TRIM");
         c.trimWindowSec = s.trimWindow;
+        c.deviceStallMs = s.stallMs;
         if (const char* e = std::getenv("MDEV_REFILL")) c.steadyRefill = std::atoi(e) != 0;
         if (s.refill >= 0) c.steadyRefill = s.refill != 0;
         c.slackPerPeer = s.perPeer || std::getenv("MDEV_SLACK_PEER");
@@ -6966,6 +6968,77 @@ int main(int argc, char** argv) {
             expect(late.side[0].gaps == 0 && late.side[0].ends == 0 && late.slackTicks > 0, "life-size " + std::to_string(block) + ": late data is waited for, no interruption");
             const auto tx = compare({block, 1024, block, 100, 0, 12}, "life-size " + std::to_string(block) + ", sending late");
             expect(tx.txLate > 0, "life-size " + std::to_string(block) + ": blocks sent late are known to be late");
+        };
+    // The reserve of `adaptive` has the room the small buffer gives it.
+    tests["life-adapt"] = [] {
+        U most[2]{};
+        for (const unsigned before : {64u, 1024u}) {
+            auto s = build(2);
+            s->block = 64;
+            s->aooMs = 5;
+            s->seconds = 21;
+            s->adapt = true;
+            s->sizes = {{before}, {64}};
+            auto& q = s->p[0];
+            q.rec.supplyHoldMs = 500;
+            q.fault = std::make_unique<FaultPlan>();
+            q.fault->rules.push_back({0, 17, 17.045, 2, 0});
+            make(*s, 1);
+            mesh(*s, 2);
+            int step = 0;
+            s->event = [&](double t, Sim& m) {
+                if (step == 0 && t >= 12) { step = 1; m.p[0].eng->close(); m.p[0].dev->sizes = {64}; if (!m.open(0)) expect(false, "life-adapt: opened again"); }
+                if (step == 1 && t >= 14) { step = 2; for (auto& p : m.p) p.own.recover(); }
+            };
+            run(*s, {0, 1});
+            most[before == 1024] = q.eng->peerStats(0).extraMax;
+        }
+        std::printf("INFO life-adapt: largest reserve %llu blocks, after 1024 %llu\n", (unsigned long long)most[0], (unsigned long long)most[1]);
+        expect(most[0] > 12 && most[1] == most[0], "life-adapt: as much reserve after a larger buffer as without one");
+    };
+    // A driver hangs for `ms` and comes back by itself (deviceStallMs).
+    struct Hang { bool faulted{}, heard{}, open{}; U after{}; std::size_t hash{}; };
+    const auto hangRun = [](unsigned block, double ms, unsigned limit) {
+        auto s = build(2);
+        s->block = block;
+        s->aooMs = block == 256 ? 10 : 5;
+        s->seconds = 24;
+        s->stallMs = limit;
+        s->sizes = {{block}, {block}};
+        make(*s, 1);
+        mesh(*s, 2);
+        auto& q = s->p[0];
+        q.dev->stallMode = 2;
+        if (ms > 0) q.dev->stalls.push_back({12, ms});
+        Hang r{};
+        int step = 0;
+        s->event = [&](double t, Sim& m) {
+            auto& e = *m.p[0].eng;
+            if (step == 0 && t >= 17) {
+                step = 1;
+                r.faulted = e.session().state() == DeviceState::faulted && e.session().fault() == DeviceFault::stalled;
+                r.open = e.session().outputOpen();
+                const auto& out = m.p[0].dev->left;
+                for (U f = sec(12 + ms / 1000) - m.p[0].dev->base; f < out.size(); ++f) r.after += out[f] != 0.f;
+                if (r.faulted && e.restart() != OpenError::none) expect(false, "life-hang: opened again");
+            }
+            if (step == 1 && t >= 18.5) { step = 2; if (r.faulted) for (auto& p : m.p) p.own.recover(); }
+        };
+        run(*s, {0, 1});
+        const auto a = analyse(*s, 0, {1}, sec(20), sec(23.5));
+        r.heard = clean(a.src[0]);
+        r.hash = hashOut(*s);
+        std::printf("INFO life-hang %u, %.0f ms, limit %u: faulted %d, output open %d, non-zero frames after it %llu, heard after restart and Recover %d (delay %ld)\n", block, ms, limit, int(r.faulted), int(r.open), (unsigned long long)r.after, int(r.heard), a.src[0].lag);
+        return r;
+    };
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["life-hang-" + std::to_string(block)] = [hangRun, block] {
+            const std::string n = "life-hang " + std::to_string(block) + ": ";
+            const auto off = hangRun(block, 3000, 0), on = hangRun(block, 3000, 500);
+            expect(off.after > 0, n + "off, sound from before the hang is played after it (known)");
+            expect(on.faulted && !on.open && on.after == 0 && on.heard, n + "on, a fault: silent until restart and Recover, then heard whole");
+            const auto brief = hangRun(block, 60, 500), briefOff = hangRun(block, 60, 0), none = hangRun(block, 0, 500), noneOff = hangRun(block, 0, 0);
+            expect(!brief.faulted && brief.hash == briefOff.hash && none.hash == noneOff.hash, n + "on, a short hang or none: the output is the same sample for sample");
         };
     // However long it was closed, what came meanwhile stays as no delay: at most
     // a block above what the first opening gives at any phase of the devices.

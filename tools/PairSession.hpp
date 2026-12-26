@@ -92,7 +92,7 @@ struct Options {
     static const Map& keys() {
         static const Map k{{"peer", ""}, {"port", "47800"}, {"peer_port", ""}, {"seconds", "600"}, {"status_s", "10"}, {"level_db", "-30"},
                            {"input", "ident"}, {"log", ""}, {"block", "256"}, {"lead", "2"}, {"aoo_ms", ""}, {"occ", ""}, {"adapt", ""},
-                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"legacy", "0"}};
+                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"legacy", "0"}};
         return k;
     }
     static bool number(const std::string& s, double lo, double hi, double& v) {
@@ -135,6 +135,7 @@ struct Options {
         if (!get("occ").empty()) { if (!num("occ", 0, 5, v)) return false; cfg.occupancy.mode = int(v); }
         if (!get("resend").empty()) { if (!num("resend", -2, 64, v)) return false; cfg.aooResendLimit = int(v); }
         if (!get("hold_ms").empty()) { if (!num("hold_ms", 0, 500, v)) return false; cfg.recovery.supplyHoldMs = unsigned(v); }
+        if (!get("stall_ms").empty()) { if (!num("stall_ms", 0, 5000, v)) return false; cfg.deviceStallMs = unsigned(v); }
         if (!get("conceal").empty()) { if (!num("conceal", 0, 1, v)) return false; cfg.recovery.conceal = v == 1; }
         if (!get("adapt").empty() && !cfg.adaptive.set(get("adapt"))) { error = "adapt=0|1|low|stability"; return false; }
         input = get("input");
@@ -231,8 +232,8 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     if (e.addRemote(o.at(1), o.at(0), 1) != 0) return fail("peer address");
     const auto free = [&] { return !host.deviceIsFree || host.deviceIsFree(); };
     if (!free()) return fail("daw_bridge_active (a JamRoom Bridge plugin is active in a DAW; the DAW owns the audio device)");
-    log.line("PAIR config rate=%u buffer=%d inputs=%d input=%s level_db=%.1f block=%u lead=%u aoo_ms=%d seconds=%.0f same_computer=%d %s\n", request.rate, request.buffer,
-             request.inputs, o.input.c_str(), o.levelDb, o.cfg.block, o.cfg.lead, o.cfg.aooBufferMs, o.seconds, int(o.loopback), optionsText(o.cfg).c_str());
+    log.line("PAIR config rate=%u buffer=%d inputs=%d input=%s level_db=%.1f block=%u lead=%u aoo_ms=%d seconds=%.0f same_computer=%d stall_ms=%u %s\n", request.rate, request.buffer,
+             request.inputs, o.input.c_str(), o.levelDb, o.cfg.block, o.cfg.lead, o.cfg.aooBufferMs, o.seconds, int(o.loopback), o.cfg.deviceStallMs, optionsText(o.cfg).c_str());
     auto err = e.open(request);
     if (err != OpenError::none) {
         log.line("PAIR error=device open %s\n", eng::openErrorName(err));
@@ -341,13 +342,13 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         const U callbacks = st.callbacks.load(), at = steadyUs(nullptr);
         const bool moved = callbacks != callbacksWere || state != DeviceState::open;
         if (moved) {
-            if (deviceSilent && state == DeviceState::open) log.line("PAIR t=%.1f device calls again after %.1f s\n", t, double(at - callbackAt) / 1e6);
+            if (deviceSilent && state == DeviceState::open) log.line("PAIR t=%.1f device calls again after %.1f s (type t, then r: without t nothing is heard for as long again)\n", t, double(at - callbackAt) / 1e6);
             deviceSilent = false;
             callbacksWere = callbacks;
             callbackAt = at;
         } else if (!deviceSilent && at - callbackAt > 1000000) {
             deviceSilent = true;
-            log.line("PAIR t=%.1f device open but silent for 1 s: its driver does not call (type t if it stays so)\n", t);
+            log.line("PAIR t=%.1f device open but silent for 1 s: its driver does not call (type t, then r)\n", t);
         }
         Result r{};
         while (e.poll(r)) {
@@ -382,6 +383,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
             err = e.restart();
             if (err == OpenError::none) e.start();  // restart() starts the workers only if they ran: not after one that failed
             deviceSince = callbackAt = steadyUs(nullptr);
+            deviceSilent = faulted = false;  // another device now: said again if it is no better
             queue.restart();
             log.line("PAIR t=%.1f restart %s (output locked: type r)\n", t, eng::openErrorName(err));
             if (err == OpenError::none) opened();
@@ -413,9 +415,9 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         count(open && !left, t);
         noteEnds(t);
         takeOutages(t);
-        const bool nowSending = e.input().enabled();
+        const bool nowSending = e.input().enabled() && state == DeviceState::open;  // a closed or faulted device sends nothing
         if (sending && !nowSending) {
-            log.line("PAIR t=%.1f sending stopped reason=%s: the peer hears silence%s\n", t, sendOffName(e.input().offReason()), open ? " (type r)" : "");
+            log.line("PAIR t=%.1f sending stopped reason=%s: the peer hears silence%s\n", t, sendOffName(e.input().enabled() ? SendOff::deviceFault : e.input().offReason()), open ? " (type r)" : "");
             ++sendOffs;
         }
         sending = nowSending;
