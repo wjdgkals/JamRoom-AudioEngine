@@ -2458,7 +2458,8 @@ private:
         if (cfg_.sincResampler)
             sl.feltReach = int(std::ceil((jamroom::SincTable::taps - 2) * (rate_ > 0 ? rate_ : 48000.0) / std::max(8000, int(f.header.samplerate)))) + 1;
         else  // BL-034: a stream of a lower rate is read one of its frames later
-            sl.feltReach = f.header.samplerate < rate_ ? int(std::ceil(rate_ / std::max(8000, int(f.header.samplerate)))) : 0;
+            // (more than that many of mine, also at a whole ratio: the clocks differ)
+            sl.feltReach = f.header.samplerate < std::int32_t(rate_) ? int(rate_ / std::max(8000, int(f.header.samplerate))) + 1 : 0;
         sl.channelsSeen.store((sl.rxSeen << 2) | (sl.stereo ? 2u : 1u), std::memory_order_release);
     }
     void countCost(U since) noexcept {

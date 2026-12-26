@@ -81,6 +81,24 @@ void same() {
                 if (step % 5000 == 4999) { p.own.clear(); p.sinc.clear(); off.clear(); at = 0; in_ = 0; }
             }
             const std::string n = std::to_string(channels) + " ch, " + std::to_string(from) + " to " + std::to_string(to);
+            // A slower sender, read one frame later: counted the same.
+            aoo::dynamic_resampler own;
+            own.setup(from, to, 44100, 48000, channels);
+            off.setup(from, to, 44100, 48000, channels, false);
+            for (int step = 0; step < 5000; ++step) {
+                const double sr = 48000.0 * (1 + double(int(rng() % 2001) - 1000) * 1e-6);
+                own.update(44100.0, sr);
+                off.update(44100.0, sr);
+                while (own.read_available() < to * channels && own.write_available() >= from * channels) {
+                    own.write(in.data(), from * channels);
+                    off.write(in.data(), from * channels);
+                }
+                if (own.read_available() >= to * channels) {
+                    own.read(a.data(), to * channels);
+                    off.read(c.data(), to * channels);
+                }
+                ok = ok && own.read_available() == off.read_available() && own.write_available() == off.write_available();
+            }
             expect(ok && reads > 1000, "same: as much to read and to write at every step (" + n + ")");
             if (whole) expect(exact, "same: off, the samples are AOO's own (" + n + ")");
         }
