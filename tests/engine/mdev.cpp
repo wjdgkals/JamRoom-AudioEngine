@@ -2274,6 +2274,36 @@ int main(int argc, char** argv) {
         }
     };
 
+    // BL-034: senders at other rates, nothing lost: no tick where a block of theirs
+    // ends (up to 155 times the tone's own curvature with AOO's own resampler).
+    tests["rate-ticks"] = [] {
+        for (double rate : {32000., 44100., 48000.})
+            for (U B : {U(256), U(128), U(64)}) {
+                auto s = build(2);
+                s->block = unsigned(B);
+                s->noRef = true;
+                s->seconds = 14;
+                s->sizes.assign(2, {unsigned(B)});
+                make(*s, 1);
+                s->p[1].dev->rate = rate;
+                s->p[0].dev->gen = [](U) { return 0.f; };
+                s->p[1].dev->gen = [rate = rate](U i) { return float(0.2 * std::sin(6.283185307179586 * std::fmod(220 * double(i) / rate, 1.0))); };
+                mesh(*s, 2);
+                run(*s, {0, 1});
+                const auto& out = s->p[0].dev->left;
+                double most = 0, top = 0;
+                for (U i = sec(10.5); i < sec(13.5); ++i) {
+                    most = std::max(most, std::fabs(double(out[i]) - 2.0 * out[i - 1] + out[i - 2]));
+                    top = std::max(top, std::fabs(double(out[i])));
+                }
+                const double own = top * std::pow(6.283185307179586 * 220 / 48000, 2);
+                const std::string n = "rate-ticks " + std::to_string(int(rate)) + ", " + std::to_string(B) + ": ";
+                std::printf("INFO %stop %.4f, sharpest bend %.6f, %.1f times the tone's own\n", n.c_str(), top, most, most / own);
+                expect(top > 0.05 && s->p[0].eng->peerStats(0).framesPlayed > sec(5), n + "heard");
+                expect(most <= 4 * own, n + "no tick");
+            }
+    };
+
     // BL-016: the same signals with the better resampler: what the clocks'
     // difference takes from the treble with AOO's own (3 to 4 dB) stays.
     tests["sinc-quality"] = [] {

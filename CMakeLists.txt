@@ -205,7 +205,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_executable(resampler_test tests/engine/resampler_test.cpp)
     target_link_libraries(resampler_test PRIVATE jae_engine)
     target_compile_options(resampler_test PRIVATE ${jae_warnings})
-    foreach(s same response copy channels cost)
+    foreach(s same response copy channels edge cost)
         add_test(NAME engine_resampler_${s} COMMAND resampler_test ${s})
     endforeach()
     # BL-017: two engines that know each other by address (docs/PAIR_TEST_GUIDE_KO.md).
@@ -275,7 +275,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               stereo-mixed-256 stereo-mixed-128 stereo-mixed-64 stereo-mixed-variable-256 stereo-mixed-variable-128 stereo-mixed-variable-64  # BL-015
               stereo-same-256 stereo-same-128 stereo-same-64 stereo-loss-256 stereo-loss-128 stereo-loss-64
               stereo-daw-256 stereo-daw-128 stereo-daw-64 stereo-balance stereo-change stereo-stop stereo-load
-              sinc-same-256 sinc-same-128 sinc-same-64 sinc-quality sinc-rates)  # BL-016
+              sinc-same-256 sinc-same-128 sinc-same-64 sinc-quality sinc-rates rate-ticks)  # BL-016
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()

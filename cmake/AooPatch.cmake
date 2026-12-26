@@ -102,8 +102,10 @@
 # block has the size of that format, with a rate within a factor of 2 of it.
 #
 # BL-016, sink.hpp and sink.cpp: the resampler of a source is
-# src/engine/JamroomResampler.hpp, which is AOO's own unless the thread that sets
-# the source up asked for the better one (jamroom_aoo_sinc, off by default).
+# src/engine/JamroomResampler.hpp: AOO's arithmetic and straight lines, unless the
+# thread that sets the source up asked for the better one (jamroom_aoo_sinc, off
+# by default). BL-034: it does not read the frame that has not come yet, and the
+# channels of blocks of an odd size keep their places.
 #
 # The fetched tree stays as verified by its manifest; the patched copy of
 # source.cpp is written to the build tree and compiled instead. The
