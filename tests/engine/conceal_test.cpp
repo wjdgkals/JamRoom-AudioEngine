@@ -6,6 +6,7 @@
 //   callbacks  the same output for every callback size, holes at any offset
 //   limits     length, level, silence, and a new participant
 //   stereo     two sides, filled together (BL-015)
+//   work       holes as often as a sender likes: bounded work in the callback (BL-033)
 #include "P2Engine.hpp"
 
 #include <cstdio>
@@ -214,7 +215,7 @@ void quality() {
 void callbacks() {
     const std::vector<float> sounds[]{instrument(0, 48000 * 3), kit(1, 48000 * 3)};  // a long and a short cross-fade
     for (const bool snare : {false, true})
-    for (const auto& [block, sent] : {std::pair<unsigned, unsigned>{64, 64}, {128, 128}, {256, 256}, {256, 64}, {64, 256}, {1024, 64}})
+    for (const auto& [block, sent] : {std::pair<unsigned, unsigned>{64, 64}, {128, 128}, {256, 256}, {256, 64}, {64, 256}, {1024, 64}, {64, 16}, {256, 32}, {64, 8}})  // the last: more than one hole in 64 frames
         for (const unsigned offset : {0u, 1u, 37u, sent - 1}) {
             const auto& x = sounds[snare];
             const auto lost = losses(x.size(), sent, offset, 8, 3);
@@ -524,6 +525,92 @@ void stereo() {
             expect(good, n + "each frame has its own right side");
         }
 }
+
+// BL-033. What a hole costs is a search; how many there are in a callback must
+// not be up to the sender. `length` of every `every` frames lost.
+void work() {
+    const std::size_t frames = 48000 * 2;
+    const auto x = instrument(0, frames), other = instrument(5, frames);
+    for (const unsigned block : {64u, 256u})
+        for (const auto& [every, length] : {std::pair<unsigned, unsigned>{8, 3}, {32, 18}, {63, 34}, {64, 34}, {128, 66}})
+            for (const bool two : {false, true}) {
+                std::vector<float> first;
+                for (const unsigned size : {16u, 64u, 256u, 1024u}) {
+                    auto q = std::make_unique<FrameQueue>();
+                    q->reset(block, FrameQueue::slots);  // 1024 frames of the smallest
+                    auto tail = std::make_unique<FrameQueue::Tail>();
+                    std::vector<float> l(block), r(block), a(frames), b(frames);
+                    std::size_t most = 0, searches = 0, filled = 0, gone = 0;
+                    bool lengthened = false;
+                    U written = 0;
+                    for (std::size_t pos = 0; pos + 2048 <= frames; pos += size) {
+                        for (; written * block < pos + size; ++written) {
+                            Holes holes{};
+                            const std::size_t at = written * block;
+                            for (std::size_t i = 0; i < block; ++i) {
+                                const bool lost = at + i >= 4096 && (at + i) % every < length;
+                                l[i] = lost ? 0.f : x[at + i];
+                                r[i] = lost ? 0.f : other[at + i];
+                                gone += lost;
+                                if (!lost) continue;
+                                if (holes.n && holes.at[holes.n - 1].to == i) ++holes.at[holes.n - 1].to;
+                                else holes.add(int(i), int(i) + 1);
+                            }
+                            (void)q->write(written, l.data(), true, 0, nullptr, Shortage::data, false, holes, 1, two ? r.data() : nullptr);
+                        }
+                        const auto res = q->read(pos, size, a.data() + pos, 0, tail.get(), {64, 480}, b.data() + pos);
+                        most = std::max(most, res.searches);
+                        lengthened |= res.searches > (size + 63) / 64;
+                        searches += res.searches;
+                        filled += res.concealed;
+                    }
+                    const std::string n = "work: " + std::to_string(length) + " of " + std::to_string(every) + " frames lost, " + std::to_string(block) + (two ? " stereo" : "") + ", callback " + std::to_string(size);
+                    std::printf("INFO %s: at most %zu searches in a callback, %zu in all, %zu of %zu frames filled\n", n.c_str(), most, searches, filled, gone);
+                    expect(!lengthened && searches > 0, n + ": one search in 64 frames at most");
+                    if (every >= 64) expect(searches + 1 >= (frames - 4096 - 2048) / every - size / every, n + ": every hole of a sender with blocks of 32 or more has its own");
+                    a.resize(frames - 2048);
+                    b.resize(frames - 2048);
+                    a.insert(a.end(), b.begin(), b.end());
+                    if (first.empty()) first = a;
+                    // The last callbacks reach different ends.
+                    expect(std::equal(first.begin(), first.begin() + long(frames - 4096), a.begin()) &&
+                               std::equal(first.begin() + long(frames - 2048), first.end() - 2048, a.begin() + long(frames - 2048)), n + ": the same sound");
+                }
+            }
+    // What is heard of the short ones: no louder than the sound was, never over
+    // more than 64 frames, gone at once with a Stop.
+    for (const unsigned block : {64u, 256u}) {
+        std::vector<Lost> lost;
+        for (std::size_t i = 8192; i + 4096 < frames; i += 1000) { lost.push_back({i, i + 8}); lost.push_back({i + 20, i + 600}); }
+        U filled = 0;
+        const auto y = play(x, lost, block, {block}, {64, 480}, &filled);
+        bool quiet = true, silent = true, step = false;
+        for (std::size_t k = 1; k < lost.size(); k += 2) {
+            const std::size_t from = lost[k].from;
+            float peak = 0;
+            for (std::size_t i = from - 1200; i < from; ++i) peak = std::max(peak, std::fabs(y[i]));
+            for (std::size_t i = from; i < from + 64; ++i) {
+                quiet &= std::fabs(y[i]) <= peak;
+                step |= std::fabs(y[i] - y[i - 1]) > 0.08f;
+            }
+            for (std::size_t i = from + 64; i < lost[k].to; ++i) silent &= y[i] == 0.f;
+        }
+        expect(filled == lost.size() / 2 * (8 + 64), "work: a second hole soon after is left within 64 frames, " + std::to_string(block));
+        expect(quiet && silent && !step, "work: without a step and never louder, then silent, " + std::to_string(block));
+    }
+    {
+        Concealer c;
+        for (std::size_t i = 0; i < 4000; ++i) c.original(x[i]);
+        c.brief(480, std::numeric_limits<float>::quiet_NaN());
+        bool none = true;
+        while (c.active()) none &= c.next() == 0.f;
+        c.brief(480, x[3999]);
+        c.reset();
+        expect(none && !c.active() && c.next() == 0.f, "work: no number spreads from it, nothing is left after a reset");
+        c.brief(480, 0.4f);
+        expect(!c.active(), "work: nothing played, nothing filled");
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -533,6 +620,7 @@ int main(int argc, char** argv) {
     if (s == "callbacks" || s.empty()) callbacks();
     if (s == "limits" || s.empty()) limits();
     if (s == "stereo" || s.empty()) stereo();
+    if (s == "work" || s.empty()) work();
     std::printf("SUMMARY failures=%d\n", failures);
     return failures ? 1 : 0;
 }

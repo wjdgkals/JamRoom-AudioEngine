@@ -266,6 +266,7 @@ public:
         // With a tail, once the stream has played: frames without an original
         // that stayed silent; those filled in a gap (of `concealed`).
         std::size_t silent{}, gapFilled{};
+        std::size_t searches{};  // BL-033: fills that looked for a cycle, the costly part of all this
         bool stereo{};  // BL-015: `right` was written; else both sides are `out`
         // BL-010 (report only, with a tail): where a stream that has played
         // stopped (first time in this read) and why, and where it last came back.
@@ -297,6 +298,11 @@ public:
         // right side of a stereo stream; both get the same calls from its first block on.
         bool stereo{};
         Concealer fillRight{};
+        // BL-033: frames since the last search. How often a stream has holes is up
+        // to its sender, what the device's thread spends on them is not. Counted
+        // in frames, not callbacks: the sound does not depend on their size.
+        // forget() leaves it: another stream is no way around it.
+        unsigned searched{Concealer::apart};
         void forget() noexcept { fill.reset(); fillRight.reset(); }
     };
 
@@ -464,7 +470,7 @@ public:
     // It is faded in, with concealment on out of the sound before it.
     static void jump(Tail& t, Shape shape) noexcept {
         if (shape.conceal && t.has && !t.missing) {
-            beginFill(t, shape, t.stereo);
+            (void)beginFill(t, shape, t.stereo);
             t.missing = true;
         }
         t.gap = true;
@@ -477,10 +483,19 @@ public:
 private:
     // `y`: the right side of a stereo participant, else null (BL-015). Both
     // sides are treated at the same frames, for the same time.
-    static void beginFill(Tail& t, Shape shape, bool two) noexcept {
+    // False: too soon for another search.
+    static bool beginFill(Tail& t, Shape shape, bool two) noexcept {
+        if (t.searched < Concealer::apart) {
+            t.fill.brief(shape.conceal, t.last);
+            if (two) t.fillRight.brief(shape.conceal, t.lastRight);
+            return false;
+        }
+        t.searched = 0;
         if (two) Concealer::begin(t.fill, t.fillRight, shape.conceal, t.last, t.lastRight);
         else t.fill.begin(shape.conceal, t.last);
+        return true;
     }
+    static void passed(Tail& t, std::size_t n) noexcept { t.searched += unsigned(std::min<std::size_t>(n, Concealer::apart - std::min(t.searched, Concealer::apart))); }
     static void shapePlayed(Tail& t, float* x, float* y, std::size_t take, Shape shape, Read& r) noexcept {
         if (t.gap) {
             t.gap = false;
@@ -497,6 +512,7 @@ private:
     // BL-014, concealment on.
     static void keepOriginal(Tail& t, float* x, float* y, std::size_t n, Shape shape, Read& r) noexcept {
         if (!n) return;
+        passed(t, n);
         if (t.missing) {
             t.missing = false;
             t.cross = t.fill.active();  // else a plain ramp from silence
@@ -522,7 +538,8 @@ private:
     // Returns how many frames were filled.
     static std::size_t fillMissing(Tail& t, float* x, float* y, std::size_t n, Shape shape, Read& r, std::size_t at) noexcept {  // at: in this read
         if (!n) return 0;
-        if (!t.missing && t.has) beginFill(t, shape, y != nullptr);  // y, too: a mono stream just begun after a stereo one
+        if (!t.missing && t.has) r.searches += beginFill(t, shape, y != nullptr);  // y, too: a mono stream just begun after a stereo one
+        passed(t, n);
         t.missing = true;
         std::size_t sounding = 0;
         for (std::size_t i = 0; i < n; ++i) {

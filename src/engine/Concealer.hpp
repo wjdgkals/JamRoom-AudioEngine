@@ -6,7 +6,8 @@
 // stream that stopped. The last cycle of the sender's own sound goes on and
 // fades out; the caller cross-fades from it into the first original frames that
 // follow. Device thread: fixed memory, no allocation, bounded work (one search
-// and one filter, about 70 000 additions at most, for each hole that begins; twice that in stereo).
+// and one filter, about 70 000 additions at most, for a hole that begins; twice that in stereo;
+// the caller has at most one made in `apart` frames, BL-033).
 //
 // Below and above about 2 kHz (at 48 kHz), each is repeated only as far as it did repeat:
 // a string goes on whole, of a drum its tone goes on and its noise does not.
@@ -37,6 +38,7 @@ public:
     static constexpr unsigned match = 256;                 // original frames compared,
     static constexpr unsigned reach = 512;                 // out of at most so many
     static constexpr unsigned join = 64;                   // a step into or within the repeated cycle is spread over this many
+    static constexpr unsigned apart = 64;                  // BL-033: from one search to the next, at least
     static constexpr unsigned quick = 16;                  // the shortest cross-fade into the originals
 
     void reset() noexcept { known_ = credit_ = 0; stop(); }
@@ -92,6 +94,19 @@ public:
         // A side without sound says nothing about how long the seam must be.
         if (left.peak_ > 0 && right.peak_ > 0) left.fade_ = right.fade_ = std::max(left.fade_, right.fade_);
         else (left.peak_ > 0 ? right : left).fade_ = (left.peak_ > 0 ? left : right).fade_;
+    }
+    // BL-033: the same without a search: what was heard last only dies away. For
+    // a hole so soon after another that looking again would cost the device's
+    // thread more than it is worth; the last search still says how to come back.
+    void brief(unsigned frames, float last) noexcept {
+        if (!std::isfinite(last)) last = 0;
+        lag_ = minLag;
+        std::fill_n(cycle_.begin(), lag_, 0.f);
+        start_ = {last};
+        wrap_ = {};
+        peak_ = std::fabs(last);
+        length_ = std::min({frames, credit_, join});
+        pos_ = gone_ = 0;
     }
     bool active() const noexcept { return pos_ < length_; }
     // How long the cross-fade into the originals should be. It takes from them,
