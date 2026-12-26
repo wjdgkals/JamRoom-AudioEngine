@@ -3,7 +3,8 @@
 // wrong. Two sessions in this process in real time, virtual devices, UDP on
 // 127.0.0.1, nothing played.
 //
-//   pair_session_test held|reopen|silent|stall|self|leave DIR
+//   pair_session_test held|reopen|silent|stall|self|leave|latency|echo DIR
+#include "Measure.hpp"
 #include "PairSession.hpp"
 #ifdef _WIN32
 #include "WinTimer.hpp"
@@ -22,15 +23,30 @@ static void expect(bool ok, const std::string& what) {
 }
 
 // The virtual device; its next open can be made to fail, as an unplugged one.
-struct Device final : DeviceBackend {
+// cable >= 0: its input is its own output, one callback and so many frames later.
+struct Device final : DeviceBackend, DeviceSink {
+    int cable{-1};
+    std::deque<float> wire;
     pair::eng::SimDevice d{{256}};
     std::atomic<bool> gone{false};
     DeviceSink* sink{};
     std::vector<std::string> outputs() override { return gone ? std::vector<std::string>{} : d.outputs(); }
     bool open(const DeviceRequest& r, Negotiated& a) override { return d.open(r, a); }
-    bool start(DeviceSink& s) override { sink = &s; return d.start(s); }
+    bool start(DeviceSink& s) override { sink = &s; return d.start(cable < 0 ? s : *this); }
     void stop() override { d.stop(); }
     void close() override { d.close(); }
+    void started(double rate, int buffer) noexcept override { wire.assign(std::size_t(cable + buffer), 0.f); sink->started(rate, buffer); }
+    void fault(DeviceFault f) noexcept override { sink->fault(f); }
+    void capture(const float* const*, int channels, int frames) noexcept override {
+        float x[4096]{};
+        for (int i = 0; i < frames; ++i) { x[i] = -0.3f * wire.front(); wire.pop_front(); }  // quieter and turned over
+        const float* in[]{x, x};
+        sink->capture(in, channels, frames);
+    }
+    void render(float* const* outs, int channels, int frames) noexcept override {
+        sink->render(outs, channels, frames);
+        wire.insert(wire.end(), outs[0], outs[0] + frames);
+    }
 };
 
 struct Side {
@@ -38,13 +54,17 @@ struct Side {
     std::string text;       // its log
     pair::Verdict v;
     std::string stallMs{"0"};
+    pair::Options::Map more;       // further options
+    bool otherClock{};             // this computer's clock is 3.7 s ahead of the other's and 60 ppm faster
     std::atomic<bool> mayRecover{true};
     std::function<char(double, const P2Engine&)> act;  // seconds, engine: an operator's key or 0
     void run(int port, int peerPort, double seconds, const std::string& path, U seed, bool toItself = false) {
         std::remove(path.c_str());
         pair::Options o;
-        if (!o.parse({{"peer", toItself ? "10.0.0.1" : "127.0.0.1"}, {"port", std::to_string(port)}, {"peer_port", std::to_string(peerPort)},
-                      {"seconds", std::to_string(seconds)}, {"status_s", "2"}, {"stall_ms", stallMs}, {"log", path}})) { expect(false, o.error); return; }
+        pair::Options::Map kv{{"peer", toItself ? "10.0.0.1" : "127.0.0.1"}, {"port", std::to_string(port)}, {"peer_port", std::to_string(peerPort)},
+                      {"seconds", std::to_string(seconds)}, {"status_s", "2"}, {"stall_ms", stallMs}, {"log", path}};
+        kv.insert(more.begin(), more.end());
+        if (!o.parse(kv)) { expect(false, o.error); return; }
         if (toItself) inet_pton(AF_INET, "127.0.0.1", &o.peer.sin_addr);  // as one's own address in a network: every interface is open
         {
             pair::Log log;
@@ -58,6 +78,20 @@ struct Side {
 #ifdef _WIN32
             h.sleeper = {nullptr, wintimer::winSleep};
 #endif
+            static const U begin = steadyUs(nullptr);
+            if (otherClock) {
+                static constexpr double fast = 1 + 60e-6;
+                static constexpr U ahead = 3700000;
+                h.clock = {nullptr, [](void*) noexcept -> U { return begin + ahead + U(double(steadyUs(nullptr) - begin) * fast); }};
+                h.sleeper = {nullptr, [](void*, U until, Wake wake) {
+                                 const U at = begin + U(double(until - std::min(until, begin + ahead)) / fast);
+#ifdef _WIN32
+                                 wintimer::winSleep(nullptr, at, wake);
+#else
+                                 steadySleep(nullptr, at, wake);
+#endif
+                             }};
+            }
             const U t0 = steadyUs(nullptr);
             U next = 0;
             h.script = [&](const P2Engine& e) -> char {
@@ -157,6 +191,32 @@ int main(int argc, char** argv) {
         expect(a.value("quality", "listened_s") > 3 && a.value("quality", "locked_ms") == 0 && a.value("quality", "lasting_silences") == 0 && a.value("quality_output", "cpu_pct") > 0,
                "BL-025: nor in the quality of what was heard");
         for (const auto* x : {&a, &b}) expect(x->value("network", "lost") >= 0 && x->value("network", "lost") <= 2, "no question counts as lost on a whole line");
+    } else if (s == "latency") {
+        // Against the records of both devices, which share this computer's clock.
+        trace::Trace ta, tb;
+        for (auto [x, t] : {std::pair{&a, &ta}, {&b, &tb}}) { t->reserve(26, 256); x->dev.d.setTrace(t); }
+        b.otherClock = true;
+        both(25, 25);
+        const auto truth = [](const trace::Trace& from, const trace::Trace& to, U seed) {
+            const U n = to.output.count();
+            const auto m = measure::analyse(to.output, to.log[trace::handoff], from.log[trace::capture], seed, float(std::pow(10.0, -30 / 20.0)), n / 4, n - n / 8);
+            std::printf("     device records: p50 %.2f ms, %.2f to %.2f\n", m.p50, m.minMs, m.maxMs);
+            return m.p50;
+        };
+        const double ab = truth(ta, tb, 1001), ba = truth(tb, ta, 2002);
+        std::printf("     a->b %.2f ms, reported %.2f; b->a %.2f ms, reported %.2f\n", ab, b.value("latency", "p50"), ba, a.value("latency", "p50"));
+        expect(std::fabs(b.value("latency", "p50") - ab) < 0.6 && std::fabs(a.value("latency", "p50") - ba) < 0.6, "each side reports the latency there was, whatever its clock shows");
+        expect(std::fabs(a.value("latency", "mean_of_both_ms") - (ab + ba) / 2) < 0.6 && std::fabs(b.value("latency", "mean_of_both_ms") - (ab + ba) / 2) < 0.6, "and the mean of both directions");
+        for (const auto* x : {&a, &b}) expect(x->value("latency", "found") >= 2 && x->value("latency", "found") >= x->value("latency", "of") - 1, "almost every piece is found");
+        expect(a.has("latency_drivers peer_input_ms=unknown own_output_ms=unknown heard_with_drivers_ms=unknown"), "what no driver says is unknown, not 0");
+    } else if (s == "echo") {
+        a.more = {{"echo", "1"}};
+        b.dev.cable = 480;
+        both(25, 25);
+        const double device = a.value("latency_echo", "peer_device_ms"), is = (256 + 480) / 48.0;
+        std::printf("     the peer's device and cable %.2f ms, reported %.2f\n", is, device);
+        expect(a.value("latency_echo", "found") >= 2 && std::fabs(device - is) < 0.6, "a sound that comes back through the peer's cable gives the time of its device");
+        expect(!b.has("latency_echo"), "only the side that asks");
     } else return 2;
     if (failures) std::printf("---- a\n%s---- b\n%s", a.text.c_str(), b.text.c_str());
     std::printf("SUMMARY failures=%d\n", failures.load());

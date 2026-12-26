@@ -35,7 +35,7 @@ Stage 4.5.5j. 이 안내의 단계는 **아직 실제 DAW에서 실행된 적이
 
 ```bat
 git clone https://github.com/wjdgkals/JamRoom-AudioEngine.git && cd JamRoom-AudioEngine
-git checkout research/stage455j-daw
+git checkout research/autonomous-audio
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_WINDOWS_DEVICE=ON -DJAE_BRIDGE_PLUGIN=ON
 cmake --build build --config Release --target jamroom_bridge_VST3 p2bridge
 ```

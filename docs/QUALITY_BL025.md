@@ -24,7 +24,7 @@
 | 클릭·잡음 | `ticks_cut`, `ticks_start` | 소리가 갑자기 무음이 되거나 무음에서 갑자기 시작한 횟수(3절) |
 | 지속 무음 | `lasting_silences` | Recover를 다시 눌러야 했던 횟수. 1 이상이면 엄격 검증(A)은 실패다 |
 | 자동 복구 시간 | `back_ms_p50`, `back_ms_max` | 끊긴 뒤 저절로 돌아오기까지 |
-| 지연과 성장 | `latency_ms_*`, `growth_ms` | 가상 장치에서만 잰다. 두 컴퓨터에서는 `not_measured` |
+| 지연과 성장 | `latency_ms_*`, `growth_ms` | 벤치는 가상 장치에서 잰다. 두 컴퓨터에서는 상대의 입력 콜백에서 내 출력 콜백까지의 중앙값 `latency_ms`(`docs/PAIR_TEST_GUIDE_KO.md` 7a절), 재지 못했으면 `not_measured` |
 | CPU | `cpu_pct`, `cpu_of` | 무엇의 CPU인지 함께 적는다. 벤치 값에는 가상 장치와 모든 참가자가 들어 있다 |
 | (추가) | `longest_clean_s` | 빠진 소리가 하나도 없던 가장 긴 시간 |
 

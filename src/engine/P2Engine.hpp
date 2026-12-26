@@ -1594,6 +1594,7 @@ public:
     InputPath& input() noexcept { return input_; }
     const P2Stats& stats() const noexcept { return stats_; }
     const P2Config& config() const noexcept { return cfg_; }
+    U synthFrames() const noexcept { return synthFrame_; }  // driver thread (BL-017): of the synthetic input so far
     double rate() const noexcept { return rate_; }
     const Port& txPort() const noexcept { return tx_; }
     const Port& rxPort() const noexcept { return rx_; }

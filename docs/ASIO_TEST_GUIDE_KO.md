@@ -30,7 +30,7 @@ Get-FileHash -Algorithm SHA256 C:\Downloads\asiosdk.zip
 
 ```bat
 git clone https://github.com/wjdgkals/JamRoom-AudioEngine.git && cd JamRoom-AudioEngine
-git checkout research/stage455i-asio
+git checkout research/autonomous-audio
 git clone https://github.com/sonosaurus/sonobus.git sonobus
 git -C sonobus checkout 35f1062dab196b9838a4bb529c4bf6592b7f5987
 rem SDK ZIP을 C:\asio\asiosdk.zip 에 두고 C:\asio 에 압축을 푼다 (C:\asio\ASIOSDK\common\iasiodrv.h 가 있어야 한다)

@@ -8,6 +8,7 @@
 // Recover); nothing reopens it by itself. UDP goes to the one address given
 // with peer=, unencrypted and without authentication: known peers only.
 // The log carries no addresses, device names, user names or paths.
+#include "PathLatency.hpp"
 #include "PeerProbe.hpp"
 #include "PlayingQuality.hpp"
 #include "device/SimDevice.hpp"  // faultName, openErrorName
@@ -86,6 +87,7 @@ struct Options {
     int port{47800}, peerPort{47800};  // three in a row: the engine sends from the first, receives on the second, the probe has the third
     double seconds{600}, statusS{10}, levelDb{-30};
     std::string input{"ident"}, log;
+    bool echo{};              // BL-017: the peer sends our sound back through a cable; time it
     bool loopback{};          // the peer is on this computer: loopback only
     std::string error;
 
@@ -93,7 +95,7 @@ struct Options {
     static const Map& keys() {
         static const Map k{{"peer", ""}, {"port", "47800"}, {"peer_port", ""}, {"seconds", "600"}, {"status_s", "10"}, {"level_db", "-30"},
                            {"input", "ident"}, {"log", ""}, {"block", "256"}, {"lead", "2"}, {"aoo_ms", ""}, {"occ", ""}, {"adapt", ""},
-                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"skip", ""}, {"stereo", "0"}, {"sinc", "0"}, {"legacy", "0"}};
+                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"skip", ""}, {"stereo", "0"}, {"sinc", "0"}, {"echo", "0"}, {"legacy", "0"}};
         return k;
     }
     static bool number(const std::string& s, double lo, double hi, double& v) {
@@ -142,11 +144,14 @@ struct Options {
         cfg.sendChannels = v == 1 ? 2 : 1;  // BL-015
         if (!num("sinc", 0, 1, v)) return false;
         cfg.sincResampler = v == 1;  // BL-016
+        if (!num("echo", 0, 1, v)) return false;
+        echo = v == 1;
         if (!get("conceal").empty()) { if (!num("conceal", 0, 1, v)) return false; cfg.recovery.conceal = v == 1; }
         if (!get("adapt").empty() && !cfg.adaptive.set(get("adapt"))) { error = "adapt=0|1|low|stability"; return false; }
         input = get("input");
         if (input != "ident" && input != "tone" && input != "silence" && input != "device") { error = "input=ident|tone|silence|device"; return false; }
         cfg.input = input == "device" ? InputSource::device : input == "tone" ? InputSource::tone : input == "silence" ? InputSource::silence : InputSource::ident;
+        cfg.seed = std::random_device{}() | 1u;  // not the peer's noise: a sound must be found in one place only
         cfg.amp = float(std::pow(10.0, levelDb / 20.0));
         cfg.net = {!loopback, std::uint16_t(port), std::uint16_t(port + 1)};
         log = get("log");
@@ -167,6 +172,7 @@ struct Host {
     std::function<char()> command;        // the operator's next key, 0: none
     std::function<char(const P2Engine&)> script;  // p2pair's virtual device only: keys without an operator
     std::function<bool()> deviceIsFree;   // false: another program owns the device (checked before every open)
+    std::function<std::pair<int, int>()> latency;  // what the driver of the open device says: input, output frames; -1: unknown
     std::function<void(Log&)> opened;     // after every successful open (driver latency)
 };
 
@@ -234,20 +240,27 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     if (!link.open(!o.loopback, std::uint16_t(o.port + 2))) return fail("port in use (port= gives the first of three)");
     playing::MeteredDevice metered(device);  // BL-025: destroyed after the engine that uses it
     metered.meter().watch(false);
-    P2Engine e(metered, o.cfg, host.clock, host.sleeper);
+    latency::Tap tap(metered, host.clock);  // BL-017
+    P2Engine e(tap, o.cfg, host.clock, host.sleeper);
+    if (o.cfg.input != InputSource::device) tap.synthetic(&e);
+    latency::Meter meter(tap, link, host.clock, o.echo);
+    meter.listen();
     if (!e.portsOpen()) return fail("port in use (port= gives the first of three)");
     if (host.threadInit) e.setThreadInit(host.threadInit);
     if (e.addRemote(o.at(1), o.at(0), 1) != 0) return fail("peer address");
     const auto free = [&] { return !host.deviceIsFree || host.deviceIsFree(); };
     if (!free()) return fail("daw_bridge_active (a JamRoom Bridge plugin is active in a DAW; the DAW owns the audio device)");
-    log.line("PAIR config rate=%u buffer=%d inputs=%d input=%s level_db=%.1f block=%u lead=%u aoo_ms=%d seconds=%.0f same_computer=%d stall_ms=%u %s\n", request.rate, request.buffer,
-             request.inputs, o.input.c_str(), o.levelDb, o.cfg.block, o.cfg.lead, o.cfg.aooBufferMs, o.seconds, int(o.loopback), o.cfg.deviceStallMs, optionsText(o.cfg).c_str());
+    log.line("PAIR config rate=%u buffer=%d inputs=%d input=%s level_db=%.1f block=%u lead=%u aoo_ms=%d seconds=%.0f same_computer=%d echo=%d stall_ms=%u %s\n", request.rate, request.buffer,
+             request.inputs, o.input.c_str(), o.levelDb, o.cfg.block, o.cfg.lead, o.cfg.aooBufferMs, o.seconds, int(o.loopback), int(o.echo), o.cfg.deviceStallMs, optionsText(o.cfg).c_str());
     auto err = e.open(request);
     if (err != OpenError::none) {
         log.line("PAIR error=device open %s\n", eng::openErrorName(err));
         return v;
     }
+    std::pair<int, int> driver{-1, -1};  // BL-017: input, output frames; no input: none to tell
     const auto opened = [&] {
+        if (host.latency) driver = host.latency();
+        if (o.cfg.input != InputSource::device) driver.first = -1;
         const auto& g = e.session().negotiated();
         log.line("PAIR device_open rate=%.0f buffer=%d outputs=%d inputs=%d\n", g.rate, g.buffer, g.outputs, g.inputs);
         if (host.opened) host.opened(log);
@@ -255,6 +268,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     opened();
     e.start();
     link.start(o.at(2), std::uint16_t(o.cfg.block));
+    meter.start();
     log.line("PAIR ready: r=Recover (opens the output), s=emergency Stop, t=restart device, i=status, q=quit\n");
 
     const double toMs = 1000.0 / (e.rate() > 0 ? e.rate() : 48000.0);
@@ -446,6 +460,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         const std::int64_t ppm = deviceOpen ? st.clockMilliPpm.load(std::memory_order_relaxed) : INT64_MIN;
         const bool ppmKnown = ppm != INT64_MIN && steadyUs(nullptr) - deviceSince > 25000000;
         link.tell(ppmKnown ? ppm : INT64_MIN, open, sending);
+        meter.state(sending && !left, open && !left, driver.first);
         if (t >= nextStatus) {
             nextStatus = t + o.statusS;
             const auto s = link.state();
@@ -464,14 +479,16 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
             if (s.recent.n) std::snprintf(rtt, sizeof rtt, "%.1f/%.1f/%.1f", s.recent.ms(0.5), s.recent.ms(0.99), s.recent.maxUs / 1000);
             const auto f = s.clock.fit();
             const auto flags = s.about.flags;
+            const auto lat = meter.report();
             log.line("PAIR status t=%.0f over_s=%.1f state=%s%s output=%s sending=%s stream=%s peer=%s peer_output=%s peer_sending=%s rtt_ms=%s queue_ms=%s reserve_ms=%.1f lost=%llu zeroed_ms=%.1f "
-                     "late=%llu asked=%llu resent=%llu breaks=%llu tx_late=%llu rx_late=%llu device_ppm=%s peer_device_ppm=%s peer_clock_ppm=%s correction_ppm=%.1f callbacks_total=%llu\n",
+                     "late=%llu asked=%llu resent=%llu breaks=%llu tx_late=%llu rx_late=%llu device_ppm=%s peer_device_ppm=%s peer_clock_ppm=%s correction_ppm=%.1f heard_after_ms=%s callbacks_total=%llu\n",
                      t, over, deviceOpen ? "open" : state == DeviceState::faulted ? "faulted:" : "closed", state == DeviceState::faulted ? eng::faultName(e.session().fault()) : "",
                      open ? "open" : "locked", sending ? "yes" : "no", deviceOpen ? streamStateName(e.peerStream(0)) : "unknown", left ? "ended" : there ? "there" : answered ? "away" : "no_answer",
                      !there ? "unknown" : flags & probe::About::outputOpen ? "open" : "locked", !there ? "unknown" : flags & probe::About::sending ? "yes" : "no", rtt,
                      queued >= 0 ? Middle::number(queued).c_str() : "none", double(p.extraNow.load()) * o.cfg.block * toMs, ull(d.lost), double(d.zeroed) * toMs, ull(d.late), ull(d.asked),
                      ull(d.resent), ull(d.breaks), ull(d.txLate), ull(d.rxLate), ppmKnown ? Middle::number(double(ppm) / 1000).c_str() : "unknown",
-                     peerKnown ? Middle::number(double(s.about.milliPpm) / 1000).c_str() : "unknown", f.valid ? Middle::number(f.ppm).c_str() : "unknown", corr, ull(st.callbacks.load()));
+                     peerKnown ? Middle::number(double(s.about.milliPpm) / 1000).c_str() : "unknown", f.valid ? Middle::number(f.ppm).c_str() : "unknown", corr,
+                     lat.heard.ms.empty() ? "unknown" : Middle::number(lat.heard.ms.back()).c_str(), ull(st.callbacks.load()));
             if (!answered && t < 4 * o.statusS)
                 log.line("PAIR hint no answer from the peer: is its program running, is its address right, does its firewall let UDP ports %d-%d in?\n", o.peerPort, o.peerPort + 2);
             if (!answered && (link.strangers() || st.rxUnknown.load() || st.txUnknown.load()))
@@ -486,6 +503,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     takeOutages(t);
     metered.meter().watch(false);
     const double cpuPct = t > 0 ? 100 * (playing::cpuSeconds() - cpu0) / t : playing::unknown;
+    meter.stop();
     if (!link.self()) link.goodbye();  // the engine goes on until the peer knows
     (void)e.emergencyStop();
     e.close();
@@ -520,7 +538,25 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
              double(st.stallFrames.load()) * toMs);
     const double rate = 1000 / toMs;
     log.line("PAIR summary channels sent=%u heard=%u (0: unknown)\n", o.cfg.sendChannels, channels);
-    log.line("PAIR summary quality %s latency_ms=not_measured\n", playing::soundText(heard, breaks, rate).c_str());
+    const auto lat = meter.report();
+    const double mine = lat.heard.middle();
+    {
+        // One way needs the difference of the two clocks, which an asymmetric
+        // line falsifies: by as much too little here as too much at the peer.
+        const bool both = !lat.heard.ms.empty() && lat.peerHearsMs >= 0;
+        const double mean = both ? (mine + lat.peerHearsMs) / 2 : playing::unknown;
+        const auto frames = [&](int n) { return n < 0 ? playing::unknown : double(n) * toMs; };
+        log.line("PAIR summary latency heard_ms %s found=%zu of=%u unsure_ms=%.2f peer_hears_ms=%s mean_of_both_ms=%s (callback to callback; mean_of_both: exact whatever the line, the others +-unsure)\n",
+                 lat.heard.text().c_str(), lat.heard.ms.size(), lat.heardTried, lat.unsureMs, playing::number(lat.peerHearsMs >= 0 ? lat.peerHearsMs : playing::unknown, 2).c_str(),
+                 playing::number(mean, 2).c_str());
+        const double in = frames(lat.peerInput), out = frames(driver.second);
+        log.line("PAIR summary latency_drivers peer_input_ms=%s own_output_ms=%s heard_with_drivers_ms=%s (what the drivers say, not measured)\n", playing::number(in, 2).c_str(),
+                 playing::number(out, 2).c_str(), playing::number(lat.heard.ms.empty() ? playing::unknown : mine + in + out, 2).c_str());
+        if (o.echo)
+            log.line("PAIR summary latency_echo there_and_back_ms %s found=%zu of=%u peer_device_ms=%s (measured through the peer's cable; peer_device: its output, cable and input)\n",
+                     lat.echo.text().c_str(), lat.echo.ms.size(), lat.echoTried, playing::number(both && !lat.echo.ms.empty() ? lat.echo.middle() - 2 * mean : playing::unknown, 2).c_str());
+    }
+    log.line("PAIR summary quality %s latency_ms=%s\n", playing::soundText(heard, breaks, rate).c_str(), lat.heard.ms.empty() ? "not_measured" : playing::number(mine, 2).c_str());
     log.line("PAIR summary quality_output %s cpu_pct=%.1f cpu_of=this_program (from the first r on, while neither side had ended it)\n", playing::ticksText(metered.meter(), rate).c_str(), cpuPct);
     v.ran = !link.self();
     v.contact = s.contact;

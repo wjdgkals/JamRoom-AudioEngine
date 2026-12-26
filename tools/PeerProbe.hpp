@@ -11,6 +11,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -34,9 +36,14 @@ public:
     };
     void add(double t1, double t2, double t3, double t4) {
         const double rtt = (t4 - t1) - (t3 - t2), offset = ((t2 - t1) + (t3 - t4)) / 2;
+        last_[seen_++ % last_.size()] = {t4, t4, offset, rtt};
         // Its clock jumped (the computer was restarted): start again. A long
         // delay one way moves the offset, too, by up to half its round trip.
-        if (!w_.empty() && std::fabs(offset - w_.back().offset) > 1e6 + (rtt + w_.back().rtt) / 2) w_.clear();
+        if (!w_.empty() && std::fabs(offset - w_.back().offset) > 1e6 + (rtt + w_.back().rtt) / 2) {
+            w_.clear();
+            last_[0] = last_[(seen_ - 1) % last_.size()];
+            seen_ = 1;
+        }
         if (w_.empty() || t4 - w_.back().from >= windowUs) {
             if (w_.size() >= most) w_.erase(w_.begin());
             w_.push_back({t4, t4, offset, rtt});
@@ -66,6 +73,25 @@ public:
         return f;
     }
 
+    // peer - ours at `now` (our clock) and by how much it can be wrong: half the
+    // round trip of the answer it is from (an asymmetric path), and what the
+    // clocks may have moved since. The answer of the last ones for which that
+    // is least. False: nothing known.
+    bool offset(double now, double& us, double& wrong) const {
+        const auto f = fit();
+        const double ppm = f.valid ? f.ppm : 0, unsure = f.valid ? 5e-6 : 100e-6;
+        bool any = false;
+        for (std::size_t i = 0; i < std::min(seen_, last_.size()); ++i) {
+            const auto& w = last_[i];
+            const double e = w.rtt / 2 + unsure * std::fabs(now - w.at);
+            if (any && e >= wrong) continue;
+            any = true;
+            wrong = e;
+            us = w.offset + ppm * 1e-6 * (now - w.at);
+        }
+        return any;
+    }
+
 private:
     static constexpr std::size_t most = 720;   // one hour
     static constexpr std::size_t fewest = 24;  // two minutes: with a few ms of jitter within ~2 ppm. After one it can be 8 ppm off
@@ -77,6 +103,8 @@ private:
         return *m;
     }
     std::vector<Window> w_;
+    std::array<Window, 128> last_{};  // about 13 s of answers
+    std::size_t seen_{};
 };
 
 // Round trips in 0.1 ms steps up to 1 s.
@@ -238,6 +266,14 @@ public:
     // Before start(): the port, bound as the engine's.
     bool open(bool anyInterface, std::uint16_t port) { return port_.open(anyInterface, port); }
     const sockaddr_in& address() const noexcept { return port_.address(); }
+    // Before start(): datagrams of another kind from the peer, on the link's
+    // thread. Returns whether it was one.
+    void other(std::function<bool(const char*, int)> f) { other_ = std::move(f); }
+    // Any thread: sent after the next questions, one each, so that they do not queue up before one.
+    void post(std::vector<char> datagram) {
+        std::lock_guard<std::mutex> g(m_);
+        if (posted_.size() < 16) posted_.push_back(std::move(datagram));
+    }
     void start(const sockaddr_in& peer, std::uint16_t block) {
         to_ = {&port_, peer};
         block_ = block;
@@ -283,14 +319,21 @@ private:
             if (time() >= next) {
                 next = time() + 100000;
                 Message q;
-                { std::lock_guard<std::mutex> g(m_); q = s_.ask(time()); }
+                std::vector<char> more;
+                {
+                    std::lock_guard<std::mutex> g(m_);
+                    q = s_.ask(time());
+                    if (!posted_.empty()) { more = std::move(posted_.front()); posted_.pop_front(); }
+                }
                 send(q);
+                if (!more.empty()) (void)Port::reply(&to_, more.data(), int32_t(more.size()));
             }
             const U now = time();
             port_.wait(next > now ? int((next - now + 999) / 1000) : 0);
             port_.drain([&](char* x, int n, const sockaddr_in& from) {
                 if (!Port::same(from, to_.to)) { strangers_.fetch_add(1, std::memory_order_relaxed); return; }
                 const U at = time();
+                if (other_ && other_(x, n)) return;
                 Message a;
                 bool answer;
                 {
@@ -316,7 +359,9 @@ private:
     std::atomic<U> last_{0};
     std::atomic<std::int32_t> ppm_{INT32_MIN};
     std::atomic<U> strangers_{};
+    std::function<bool(const char*, int)> other_;
     mutable std::mutex m_;
+    std::deque<std::vector<char>> posted_;
     Peer s_;
 };
 

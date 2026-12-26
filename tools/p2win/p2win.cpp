@@ -212,6 +212,7 @@ int runPair(int argc, char** argv) {
     host.threadInit = joinMmcss;
     host.command = [] { return key.exchange(0); };
     host.deviceIsFree = [] { return !jamroom::bridge::bridgePluginActive(); };
+    host.latency = [&] { return std::pair{dev.inputLatency(), dev.outputLatency()}; };
     host.opened = [&](pair::Log& l) {
         const int il = dev.inputLatency(), ol = dev.outputLatency();
         l.line("PAIR driver type=%s input_latency_frames=%d (%.2f ms) output_latency_frames=%d (%.2f ms) bit_depth=%d\n", kv["type"].c_str(), il, il / 48.0, ol, ol / 48.0, dev.bitDepth());

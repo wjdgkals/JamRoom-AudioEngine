@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
     if (quiet == 1) log.quiet();
     std::this_thread::sleep_for(std::chrono::milliseconds(long(startS * 1000)));
     pair::eng::SimDevice dev({unsigned(buffer)});
-    dev.setInput(o.input == "silence" ? 0 : o.input == "tone" ? 1 : 3, 375, o.cfg.amp, 1001);
+    dev.setInput(o.input == "silence" ? 0 : o.input == "tone" ? 1 : 3, 375, o.cfg.amp, o.cfg.seed);
     dev.setPpm(ppm);
     o.cfg.input = InputSource::device;  // the virtual device's own signal
     pair::Host host;
