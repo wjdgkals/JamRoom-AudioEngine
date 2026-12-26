@@ -28,7 +28,7 @@ id: BL-032 상대가 보낸 나머지 메시지의 검사(Level 3, 기본 경로
 why: 순서상 BL-006이 먼저였으나, 패킷 하나로 합주가 끝날 수 있는 결함이 더 중요해 앞당겼다. BL-006도 이번에 함께 끝냄
 done: 결함 6건 수정, 시험 cut·garbled·greedy·jump, docs/HOSTILE_BL032.md, D-083. 독립 리뷰 1명 반영
 checkpoint: 로컬 결정적 553/553, 실시간 17/17, 관련 시험 6개의 ASan/UBSan·TSan 보고 0. 37faf20의 bridge는 Linux·Windows 모두 성공(벤치 각 4/4 P, 언더런 0). Windows msvc는 시험의 변수 이름 충돌로 컴파일 실패해 고침(시험만 바뀜)
-next_command: gh api "repos/wjdgkals/JamRoom-AudioEngine/actions/runs/52024532475/jobs?per_page=100"; 52024534444/jobs (새 시험: engine_remote_cut, _garbled, _greedy, _jump)
+next_command: gh api "repos/wjdgkals/JamRoom-AudioEngine/actions/runs/52024532475/jobs?per_page=100"; 52026885977/jobs (새 시험: engine_remote_cut, _garbled, _greedy, _jump)
 then: ① 성공이면 BL-032 완료 처리 ② BL-007 ③ BL-039
 baseline: b640865 유지
 open: SYNCROOM 매뉴얼 원문은 네트워크 정책에 막혀 미확인. APR-009 보류. BL-038의 조건 4가지 미해결. 기본값의 접힘 잡음은 BL-104 승인 전까지 남음
@@ -39,12 +39,13 @@ open: SYNCROOM 매뉴얼 원문은 네트워크 정책에 막혀 미확인. APR-
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
 | Linux | 52024532475 | `37faf20` | sanitizers(5분할), bridge, bench 30 s 256·128 direct·bridge | BL-032 나머지와 BL-018 도구 확인 | 2026-12-26 23:24 |
-| Windows | 52024534444 | `37faf20` | bridge, 같은 bench | BL-032 나머지 확인 | 2026-12-26 23:24 |
+| Windows | 52026885977 | `bddeba1`(엔진 `37faf20`) | 기본(msvc만) | BL-032 나머지와 새 시험을 MSVC에서 확인 | 2026-12-26 23:50 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-26 | Windows | 52024534444 | `37faf20` | bridge, bench 30 s 256·128 direct·bridge | bridge 성공(벤치 4/4 P, 언더런 0). **msvc F, 컴파일 실패**(시험의 변수 이름 `far`가 Windows 매크로와 충돌. `bddeba1`에서 수정, 52026885977이 다시 확인) |
 | 2026-12-26 | Linux | 52012846658 | `d3c505c`(코드 `ac0a27c`) | sanitizers(5분할), bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(build-test, bridge, ASan/UBSan 5/5, TSan 5/5). BL-017 DAW 시험 로그 |
 | 2026-12-26 | Windows | 52019160280 | `6f8b201`(코드 `15a7d6b`) | 기본(msvc만) | **전체 성공**. BL-018 외부 녹음 분석 도구 |
 | 2026-12-26 | Windows | 52011787990 | `f6e02db`(코드 `ac0a27c`) | bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(결정적 547, JUCE 3, 실시간 17. 벤치 4/4 P, 언더런 0). BL-017 DAW 시험 로그 |
@@ -169,6 +170,7 @@ open: SYNCROOM 매뉴얼 원문은 네트워크 정책에 막혀 미확인. APR-
 
 | 실행 ID | 시작 → 끝 커밋 | 잠금 | 항목 | 결과 요약 |
 |---|---|---|---|---|
+| run-20261226-2257 | `dd31df7` → `bddeba1` + 문서 | 정상 획득·해제 | BL-032 나머지, BL-006 | 앞 작업의 CI 2개 전체 성공 반영(BL-017·018). 상대가 보낸 비정상 메시지로 프로세스가 죽거나, 모든 수신이 멈추거나, 송신이 165배로 늘던 결함 등 6건을 기본 경로에서 수정. 독립 리뷰 1명이 가장 심각한 1건을 찾고, 첫 재전송 한도가 옛 설정의 정상 요청을 막는 것도 찾아 128개로 고침. 시험 4개 추가. 문서의 시험 개수·상태 정리. CI 2개 진행 중 |
 | run-20261226-2157 | `e189d71` → `15a7d6b` + 문서 | 정상 획득·해제 | BL-018 | 앞 작업의 Windows CI 전체 성공 반영. SYNCROOM과 JamRoom을 같은 외부 녹음으로 비교하는 절차와 분석 도구. 가상 장치에서 엔진 자체의 왕복 측정과 0.02 ms 안에서 일치. 시험 1개 추가, 1개 확장. 단일 에이전트(Level 2, 독립 리뷰 없음). 실제 장치·SYNCROOM으로는 하지 않음 |
 | run-20261226-2057 | `53fd4ab` → `ac0a27c` + 문서 | 정상 획득·해제 | BL-017 | 앞 작업의 Windows CI 전체 성공 반영. 실제 DAW 시험의 결과를 로그 한 파일로 모음: 단계별 집계, DAW가 플러그인을 부른 크기와 간격, Ctrl+C로 끝내도 남는 요약. 화면이 멈춰도 본체가 멈추지 않게 함. 실제 DAW에서는 실행하지 않음 |
 | run-20261226-1957 | `d024bac` → `97c4072` + 문서 | 정상 획득·해제 | BL-017 | BL-033의 Windows CI 전체 성공 반영. 앞 Linux CI의 TSan이 120분 제한에 걸려(523/544, 경합 0) 5분할로 바꿈. 두 컴퓨터 사이의 전체 지연을 실제 출력에서 재는 도구와 케이블 측정 방법(가상 시간에서 0.001 ms까지 맞음, 실제 장치 미검증). 도중에 시험이 실패한 상태로 한 번 커밋했다가(`533c454`) 바로 고침(`60f72b4`). 단일 에이전트(Level 2, 독립 리뷰 없음). 시험 3개 추가. CI 2개 진행 중 |
