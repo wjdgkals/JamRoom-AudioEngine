@@ -37,12 +37,13 @@ baseline: b640865 유지
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
 | Linux | 51986250357 | `8f071a0`(코드 `b68034d`) | sanitizers, bridge, bench 30 s 256·128 direct·bridge, `sinc=1` 끔·켬 | BL-037과 BL-036 확인 | 2026-12-26 18:00 |
-| Windows | 51984768870 | `09142c9`(코드 `b68034d`) | bridge, bench 30 s 256·128 direct·bridge | BL-037 확인(bridge는 성공, msvc 진행 중) | 2026-12-26 17:44 |
+| Windows | 51996723627 | `60b74d0`(코드 `f9f75a4`) | bridge, bench 30 s 256·128 direct·bridge | BL-033 확인 | 2026-12-26 19:24 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-26 | Windows | 51984768870 | `09142c9`(코드 `b68034d`) | bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(msvc, bridge. 벤치 전부 P). BL-037 |
 | 2026-12-26 | Windows | 51978037356 | `82fc55a`(코드 `68a655d`) | bridge, bench 30 s 256·128 direct·bridge, `sinc=1` 끔·켬 | msvc 성공(결정적 533, JUCE 3, 실시간 14). bridge **F**: 벤치 7/8 P, 128 브릿지 `sinc=1`이 15.9초에 양쪽 모두 `no_ready_sources`로 잠겨 끝까지 무음(약 12 s). 두 수신 작업자가 최대 8.3·8.4 ms 늦게 깨어 여유(리드 3 = 8 ms)를 넘음. 늦거나 잃은 데이터 0, 브릿지 언더런 0. 실행기 정지로 추정하고 BL-002로 분류, `sinc`의 영향이라는 근거는 없음(1회라 배제도 못 함) |
 | 2026-12-26 | Linux | 51971742992(최종) | `ea2088f`(코드 `17e6719`) | sanitizers, bridge, bench | 실행 전체는 **F**(128 브릿지 벤치 1건, BL-002). build-test, ASan/UBSan 3/3, TSan 3/3 성공 |
 | 2026-12-26 | Windows | 51971744923 | `ea2088f`(코드 `17e6719`) | bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(msvc, bridge. 벤치 4/4 P, 언더런 0, 원본 100 %) |
