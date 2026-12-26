@@ -12,38 +12,42 @@
 | 활성 브랜치 | `research/autonomous-audio` |
 | 출발 커밋 | `76248c2`(`research/stage455j1-bridge`, 4.5.5j.1 승인) |
 | 검증된 기준선 | `b640865`(run-20261226-0857에서 승격. BL-015 스테레오, BL-032, BL-016, 모두 기본값은 전과 같음): Linux 51918635055 전체 성공(결정적·실시간, 새니타이저 2종 각 3묶음, multi, 벤치 30 s 8/8). Windows 51908517847 전체 성공(4명 600 s, 6명 3/3, 벤치 8/8). **예외:** 120 s 벤치는 `8bc3099`에서만 돌렸고, 앞선 커밋의 BL-002·BL-028 실패는 미해결 그대로다. 개발 기준선이며 최종 제품 설정도, 128·64 장시간 안정 기준선도 아니다. 이전: `1b20a70`, `3ec9297`, `8bc3099`, `4cb0ec4`, `71552d0`, `80d471f` |
-| 후보 커밋 | `d75c983`(BL-034 + BL-035). BL-034의 코드 `2a0e437`은 Windows 51920098480 전부 성공. 두 항목의 Linux·Windows 확인은 51928383963·51928385984 |
+| 후보 커밋 | `de0d5be`(APR-008: 모드 5 기본값과 독립 리뷰 뒤의 수정, BL-034·035 포함). 로컬 전체 회귀와 CI 2개 진행 중. `d75c983`(BL-034·035)은 Linux 51928383963이 128 브릿지(BL-002) 말고 전부 성공, Windows 51928385984 전부 성공 |
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | Development Strategy V3(D-029) + **2026-12-25 우선순위 조정(D-040, D-041)**: Phase C·D 연계, 예방과 복구의 분리, BL-010 앞당김. 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md` 3.2–3.3절, 순서 `ROADMAP.md` 3절 |
 | 진행 단계 | **Phase C·D 연계 개발 중.** Phase A의 BL-028은 분류 완료. Phase B 구현 완료. 완료: BL-010 R1, BL-013 C1, BL-029(APR-005로 기본 적용). 128·64 브릿지 언더런은 미해결이고 최적화는 실제 장치 측정 뒤로 보류(BL-002) |
-| 현재 작업 | BL-035(96 kHz 등 레이트가 크게 다른 상대가 들리지 않음) 구현·리뷰 완료. **CI 확인** |
-| 다음 작업 | CI 반영 → `d75c983` 승격 판단(BL-034·035 완료) → 다음 자율 항목: BL-036(접힘 잡음), BL-037(블록 길이가 다른 상대의 계산), BL-033 |
+| 현재 작업 | APR-008 적용(BL-004): 모드 5를 기본값으로. 리뷰 수정 완료, **CI 확인** |
+| 다음 작업 | CI와 모드 3·5 비교 반영 → `de0d5be` 승격 판단 → BL-038(모드 5의 목표), BL-036, BL-037 |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032·D-037·D-046, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 **모드 5**(APR-008, D-074. 되돌리기 `occ=3`), `txLateBlocks`=리드, `steadyRefill` 켬, `aooResendLimit=-2`. `supplyHoldMs` 0, `trimStart`·`slackPerPeer` 꺼짐 |
 | 미해결 문제 | 두 컴퓨터의 시계 차이로 인한 끊김(BL-004)은 기본값에서 해결(가상, 실제 두 컴퓨터 확인 전), **실제 데이터 부족 한 번이 Recover까지의 무음이 되는 문제**(2명 128에서 불규칙 지각 최대 16 ms면 8/8 잠김. BL-013, BL-010), 공유 실행기에서 콜백이 마감을 넘기면 잠김(BL-028, 분류 완료·회귀 근거 없음, 선점 원인은 실제 장치에서 확인), 128·64 브릿지 언더런(BL-002, 보류·미해결), 128 장시간 지연 변화(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
 
 ## 현재 작업
 
 ```
-id: BL-035(Level 3, 구현 1 + 독립 리뷰 1명) 레이트가 크게 다른 상대가 들리지 않던 기본 경로의 결함. 코드 = d75c983
-done: 원인 확정, 수정 3가지(고리 버퍼, 쌓인 양의 단위, 밀림 판정), 시험 rate-far·rate-blocks·engine_resampler_edge, docs/RATES_BL035.md
-checkpoint: d75c983에서 로컬 결정적 510/510, 실시간 14/14, ASan/UBSan 새 시험 보고 0, TSan은 rate-blocks·edge 보고 0, rate-far는 로컬에서 9분 제한에 걸려 끝나지 않음(그때까지 보고 0, CI가 확인). 그 뒤 시험 rate-far만 크기별 셋으로 나눔(판정은 같음)
-next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51928383963/jobs 와 51928385984/jobs
-then: ① 128 브릿지(BL-002) 말고 모두 성공이면 d75c983 승격, BL-034·BL-035 완료 처리 ② BL-036(접힘 잡음) 선정. 먼저 24 kHz 위 신호가 얼마나 접히는지 결정적으로 잰다
+id: APR-008 적용(BL-004, Level 4, 구현 1 + 독립 리뷰 1명). 코드 = de0d5be
+done: 기본값 모드 5, drift-*·headroom-policy·life-stall-policy-* 시험, 리뷰 결함 2건 수정, 정지 정책 비교(LIFECYCLE_BL022 10절), 승인 기록
+checkpoint: 리뷰 전 코드는 로컬 결정적 521/521, 실시간 14/14, 새니타이저 2종 보고 0. de0d5be는 관련 시험만 확인했고 전체 회귀 진행 중
+next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51940951895/jobs 와 51939881172/jobs
+then: ① 비교 판정(결과를 보기 전에 정한 기준): 51939881172의 ABSUM에서 모드 5의 실패가 모드 3보다 30회 중 5회 이상 많으면 회귀로 보고 occ=3으로 되돌린다 ② Linux 51940951895가 128 브릿지(BL-002) 말고 성공하면 de0d5be 승격, BL-034·035 완료 ③ de0d5be의 Windows CI(bridge, multi)가 아직 없다
 baseline: b640865
-open: APR-007·APR-008·APR-009 승인 대기
+open: APR-009 보류(실제 ASIO 비교 뒤 다시 요청)
 ```
 
 ## 진행 중 CI
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 51939251114 | `76152b8`(코드 `57fd46c`) | sanitizers, bridge, multi, bench `30\|256 128\|direct bridge direct:occ=3 bridge:occ=3` | APR-008 전환과 리뷰 수정 | 2026-12-26 11:15 |
-| Windows | 51934035317 | `b68e064`(리뷰 수정 전의 모드 5) | bridge, multi, bench 같음 | bridge 성공(8/8 P). **multi F**(아래 이력). msvc 진행 중 | 2026-12-26 10:24 |
+| Linux | 51940951895 | `717d836`(코드 `de0d5be`) | sanitizers, bridge, multi, bench `30\|256 128\|direct bridge direct:occ=3 bridge:occ=3` | APR-008 | 2026-12-26 |
+| Windows | 51939881172 | `c1f1054`(코드 `57fd46c`, 버린 첫 수정 포함) | defaults_ab `occ` | 같은 실행기에서 모드 3과 5를 번갈아 각 30회 | 2026-12-26 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-26 | Linux | 51939251114 | `76152b8`(코드 `57fd46c`) | sanitizers, bridge, multi, bench | **취소**(버린 첫 수정. 51940951895로 다시 시작) |
+| 2026-12-26 | Windows | 51934035317 | `b68e064`(모드 5, 리뷰 수정 전) | bridge, multi, bench 30 s 256·128 direct·bridge, `occ=3` 비교 | msvc, bridge 성공(벤치 8/8 P). multi **F**: 4명 20 s 1/10(상대 데이터 17 ms 공백, 58.7 ms 끊김 뒤 재개), `gap100_n4`(한 명 `deadline`), `churn_n4_r2`, 6명 2/3과 6명 장애·진단. 4명 120·600 s는 앞의 실패로 실행되지 않음. 4명 CPU 85–94 %의 느린 실행기. 모드 5의 영향인지는 51939881172로 비교 |
+| 2026-12-26 | Linux | 51928383963 | `1977d75`(코드 `d75c983`) | sanitizers, bridge, bench 30 s 256·128 direct·bridge | bridge **F**(128 브릿지 언더런 2, `wake`, BL-002). build-test, ASan/UBSan 3/3, TSan 3/3 성공. BL-034·035 |
+| 2026-12-26 | Windows | 51928385984 | 같음 | bridge, 같은 bench | **전체 성공**(벤치 4/4 P) |
 | 2026-12-26 | Windows | 51920098480 | `a903243`(코드 `2a0e437`) | bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(결정적 506, JUCE 3, 실시간 14. 벤치 4/4 P). BL-034 |
 | 2026-12-26 | Linux | 51918635055 | `7596811`(코드 `b640865`) | sanitizers, bridge, multi, bench 30 s 256·128 direct·bridge, `sinc=1` 끔·켬 | **전체 성공**(build-test, bridge 8/8 P, multi, ASan/UBSan 3/3, TSan 3/3). BL-015·032·016 확인 |
 | 2026-12-26 | Windows | 51919235173 | `16aaa93` | bridge, bench 30 s 256·128 direct·bridge | **취소**(BL-034의 첫 수정을 버리고 51920098480으로 다시 시작). bridge는 끝나 성공(4/4 P) |
