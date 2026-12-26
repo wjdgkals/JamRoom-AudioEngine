@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261226-0857 2026-12-26T09:55:16Z BL-035 done locally; CI 51928383963 and 51928385984 running
+state=held
+holder=run-20261226-0955
+started=2026-12-26T09:55:28Z
+heartbeat=2026-12-26T09:55:28Z
+note=-
