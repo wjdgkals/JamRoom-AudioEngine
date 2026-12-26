@@ -37,9 +37,10 @@ write_lock() {  # state holder started heartbeat note
 
 push_or_lose() {  # message
   gitc add "$LOCK"
-  gitc commit -q --allow-empty -m "$1" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+  # The lock alone: work that is staged stays staged.
+  gitc commit -q --allow-empty -m "$1" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" --only -- "$LOCK"
   if ! git -C "$ROOT" push -q "$RM" "HEAD:$BR" 2>/dev/null; then
-    git -C "$ROOT" reset -q --hard HEAD~1
+    git -C "$ROOT" reset -q --keep HEAD~1  # drops the lock commit, not unfinished work
     git -C "$ROOT" fetch -q "$RM" "$BR" && git -C "$ROOT" merge -q --ff-only "$RM/$BR" || true
     return 1
   fi
