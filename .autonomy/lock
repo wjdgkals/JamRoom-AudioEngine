@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261226-0955 2026-12-26T15:33:06Z APR-008 verified on 6789b07, 17e6719 needs CI
+state=held
+holder=run-20261226-1557
+started=2026-12-26T15:57:48Z
+heartbeat=2026-12-26T15:57:48Z
+note=-
