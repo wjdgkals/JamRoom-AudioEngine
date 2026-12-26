@@ -1,5 +1,5 @@
-state=held
-holder=run-20261226-0357
-started=2026-12-26T03:57:41Z
-heartbeat=2026-12-26T04:26:17Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261226-0357 2026-12-26T04:26:26Z BL-025 playing quality output; Linux and Windows CI in progress
