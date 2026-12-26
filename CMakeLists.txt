@@ -260,7 +260,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               life-short-256 life-short-128 life-short-64 life-short-slip-256 life-short-slip-128 life-short-slip-64
               life-short-same-256 life-short-same-128 life-short-same-64 life-short-long-256 life-short-long-128 life-short-long-64
               life-short-mix-256 life-short-mix-128 life-short-mix-64 life-short-workers-256 life-short-workers-128 life-short-workers-64
-              life-short-catch-256 life-short-catch-128 life-short-catch-64 life-short-log-256 life-short-log-128 life-short-log-64
+              life-short-catch-256 life-short-catch-128 life-short-catch-64 life-short-log-256 life-short-log-128 life-short-log-64 life-short-stop-256 life-short-stop-128 life-short-stop-64
               life-short-rough-256 life-short-rough-128 life-short-rough-64)
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)

@@ -617,6 +617,7 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
         }
         vnow += 50;
     }
+    if (handover.missing) std::printf("INFO %llu times a datagram did not come within 50 ms (or went to nobody here)%s\n", (unsigned long long)handover.missing, handover.missing > 20 ? "; not waited for any more" : "");
     if (handover.late) std::printf("INFO %llu datagrams were handed over late by the system and waited for\n", (unsigned long long)handover.late);
     if (std::getenv("MDEV_HASH")) {  // to compare builds: every sample every participant was given
         U h = 1469598103934665603ull, n = 0;
@@ -7094,11 +7095,13 @@ int main(int argc, char** argv) {
         U jitterUs{};
         double loss{};
         bool recover{};               // Recover 1 s after it
+        bool stop{};                  // Stop a third into it and Recover two thirds into it
         bool cut{};                   // no data for 300 ms at 15 s
         unsigned queued{};            // so many callbacks come at once first, the rest is lost
         unsigned burst{}, lead{2};    // ManualDevice::burst
         U gapUs{};                    // ManualDevice::gapUs
         unsigned times{1};            // so many stalls, 0.4 s apart
+        double later{};               // one more of lastMs so many seconds after the last
         double lastMs{};              // the last of them (0: as the others)
     };
     struct ShortRun {
@@ -7147,8 +7150,18 @@ int main(int argc, char** argv) {
         q.dev->gapUs = c.gapUs;
         const double lastMs = c.lastMs > 0 ? c.lastMs : c.ms;
         for (const double t : at) q.dev->stalls.push_back({t, t == at.back() ? lastMs : c.ms});
+        if (c.later > 0) {
+            at.push_back(at.back() + c.later);
+            q.dev->stalls.push_back({at.back(), lastMs});
+        }
         const double back = (at.empty() ? 12 : at.back()) + lastMs / 1000;
         if (c.recover) s->event = [&, done = false](double t, Sim& m) mutable { if (!done && t >= back + 1) { done = true; m.p[0].own.recover(); } };
+        if (c.stop)
+            s->event = [&, step = 0](double t, Sim& m) mutable {
+                if (step == 0 && t >= 12 + c.ms / 3000) { step = 1; m.p[0].eng->emergencyStop(); }
+                if (step == 1 && t >= 12 + c.ms / 1500) { step = 2; m.p[0].own.recover(); }
+                if (step == 2 && t >= 13) { step = 3; if (!m.p[0].eng->session().outputOpen()) m.p[0].own.recover(); }
+            };
         std::vector<std::size_t> everyone;
         for (std::size_t i = 0; i < c.n; ++i) everyone.push_back(i);
         run(*s, everyone);
@@ -7177,12 +7190,13 @@ int main(int argc, char** argv) {
         // The 250 ms after it, 128 frames at a time: silent, or how old.
         const auto& out = q.dev->left;
         const U from = sec(back) - q.dev->behindFrames;
-        for (U f = from; f + 128 <= std::min<U>(from + sec(0.25), out.size()) && c.n == 2; f += 128) {
+        for (U f = from; f + 128 <= std::min<U>(from + sec(0.25), out.size()); f += 128) {
             double e = 0, top = 0;
             for (U i = 0; i < 128; ++i) e += double(out[f + i]) * out[f + i];
             if (e < 1e-7) { r.silent += 128; continue; }
+            if (c.n > 2) continue;  // how old: only with one other
             long best = -1;
-            for (long lag = 0; lag < long(c.ms * 48) + 3000; ++lag) {
+            for (long lag = 0; lag < long(std::max(c.ms, c.lastMs) * 48) + 3000; ++lag) {
                 const long long k = (long long)f - (long long)s->p[1].dev->inOffset - lag;
                 double d = 0, p = 0;
                 for (U i = 0; i < 128; ++i) { const double v = s->p[1].ref[U(k) + i]; d += v * out[f + i]; p += v * v; }
@@ -7316,6 +7330,24 @@ int main(int argc, char** argv) {
                 const auto after = shortRun(c);
                 expect(!often.open && often.ends == 1 && often.old == 0 && !after.open && after.ends == 1 && after.old == 0, "life-short-rough " + b + h + ": a long one locks with callbacks in bursts, and soon after a late one");
             }
+        };
+        // Stopped while the device stands still: nothing from before is played.
+        tests["life-short-stop-" + b] = [shortRun, block, b] {
+            for (const double ms : {60., 300.}) {
+                Short c{block, ms};
+                c.stop = true;
+                const auto on = shortRun(c);
+                expect(on.old == 0 && on.open && on.heard, "life-short-stop " + b + ", " + std::to_string(int(ms)) + " ms: nothing old after the Stop, heard after a Recover");
+            }
+            // A stall that was left alone keeps no later one from being skipped.
+            Short c{block, 9};
+            c.again = 0.1;
+            c.lastMs = 60;
+            c.hold = 500;
+            c.times = 1;
+            c.later = 3;
+            const auto r = shortRun(c);
+            expect(r.skips == 1 && r.open, "life-short-stop " + b + ": 3 s after a stall that was left alone the next one is skipped");
         };
         // An interruption after a skip is logged as long as without one.
         tests["life-short-log-" + b] = [shortRun, block, b] {

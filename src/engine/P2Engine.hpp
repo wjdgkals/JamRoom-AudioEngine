@@ -3333,7 +3333,7 @@ private:
             leastAt_ = now;
             if (longOne) how = Skip::cut;
         }
-        double gone = 0;  // the part of `late` that is lost for good
+        double gone = 0;  // the part of `late` that stays: never to be caught up
         if (stalled_) {
             if (late < mark_ - callback / 16 - 2 * swing_) {
                 mark_ = late;
@@ -3363,7 +3363,10 @@ private:
                 skip_ += (by - back) / g * g;
             }
         } else {
-            swing_ = std::max(std::fabs(late), swing_ * (1 - double(n) * us / 1e6));  // forgotten over a second
+            // A stall that was left alone: the device's line is another one from then on.
+            if (std::fabs(late) < step || std::fabs(late - lateBefore_) >= callback / 2) leastAt_ = now;
+            else if (now - leastAt_ >= calm) gone = late;
+            swing_ = std::max(std::min(std::fabs(late - gone), step), swing_ * (1 - double(n) * us / 1e6));  // forgotten over a second
         }
         if (how == Skip::none && skip_ != was) how = Skip::jump;
         lateBefore_ = late - gone;
@@ -3391,6 +3394,10 @@ private:
         const U pos = cfg_.recovery.skipStall ? playAtNow(first, n, skip) : first;
         bool anyReady = false, supplyOut = false;
         const bool open = session_.outputOpen();
+        // What is still queued from before a stall is not for an output that was
+        // stopped or locked meanwhile: silent until the stall is over.
+        stoppedInStall_ = stalled_ && (stoppedInStall_ || !open);
+        if (stoppedInStall_) skip = Skip::cut;
         auto shape = shape_;
         if (shape.conceal) {
             // APR-006: where nobody plays, concealment is heard only within a
@@ -3542,7 +3549,7 @@ private:
         trailing_ = heldFill_ = 0;
         skip_ = told_ = callbackBefore_ = 0;
         lateBefore_ = 0;
-        stalled_ = false;
+        stalled_ = stoppedInStall_ = false;
         swing_ = 0;
         skipAt_.store(0, std::memory_order_relaxed);
         input_.reset();
@@ -3589,7 +3596,7 @@ private:
     U told_{};  // skip_ as the RX worker knows it
     double due_{}, lateBefore_{}, swing_{};  // swing_: how late or early callbacks are without a stall
     double least_{}, mark_{}, leastAt_{};  // mark_: at leastAt_
-    bool stalled_{};  // see playAtNow
+    bool stalled_{}, stoppedInStall_{};  // see playAtNow, fill
     std::atomic<U> skipAt_{0};  // skipped_.count() of the last change of skip_
     // owner / workers (workers own their part while running)
     std::thread txThread_, rxThread_;
