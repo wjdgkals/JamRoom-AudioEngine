@@ -1,5 +1,5 @@
-state=held
-holder=run-20261226-2257
-started=2026-12-26T22:57:40Z
-heartbeat=2026-12-26T23:45:58Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261226-2257 2026-12-26T23:46:03Z BL-032 rest done; CI Linux 52024532475, Windows 52026885977 in progress
