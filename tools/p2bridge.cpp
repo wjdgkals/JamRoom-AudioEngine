@@ -473,7 +473,7 @@ int main(int argc, char** argv) {
         else if (k == "wake" && (v == "poll" || v == "event" || v == "hybrid"))
             wake = v == "poll" ? br::WakeMode::poll : v == "event" ? br::WakeMode::event : br::WakeMode::hybrid;
         else if (k == "guard_us") guardUs = U(std::atoll(v.c_str()));
-        else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());  // 0 off, 1 guard (before APR-003), 3 measured dose (default)
+        else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());  // 0 off, 1 guard (before APR-003), 3 measured dose (before APR-008), 5 goal and refill (default)
         else if (k == "hold_ms") cfg.recovery.supplyHoldMs = unsigned(std::atoi(v.c_str()));  // APR-002 research, 0: off
         else if (k == "skip") cfg.recovery.skipStall = v == "1";  // BL-022 research: after a stall of the own device go on with the sound of now
         else if (k == "stereo") cfg.sendChannels = v == "1" ? 2 : 1;  // BL-015: everyone sends two channels (the same signal on both)

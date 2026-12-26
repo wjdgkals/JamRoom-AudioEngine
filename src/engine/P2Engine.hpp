@@ -892,7 +892,7 @@ struct P2Config {
     struct Occupancy {
         // 0 off; 1 guard (default before APR-003); 2 proportional control on the tick-read
         // queue (research only: rejected, it follows the arrival phase).
-        // 3 (default, APR-003): guard with a measured dose (BL-001). AOO follows a tag
+        // 3 (default from APR-003 to APR-008): guard with a measured dose (BL-001). AOO follows a tag
         // rate change over ~20 s and the correction itself takes 12.5 s to
         // slew back, so mode 1, which stops at the reference, goes on
         // draining ~300 frames past it: harmless with 512 frames queued (256),
@@ -907,7 +907,7 @@ struct P2Config {
         // came. It drains until the queue is back at the goal, the mean it
         // held when it first settled, and may act again at once. The goal
         // outlasts an outage: a stream comes back to the delay it had.
-        // 5 (BL-004, off by default; docs/HEADROOM_BL004.md): 4, and what is
+        // 5 (default, APR-008; BL-004, docs/HEADROOM_BL004.md): 4, and what is
         // missing is refilled. The clocks of two machines differ: the queue of
         // one of them runs down until the stream breaks, without any fault.
         // The queue at the ticks cannot show that in time (a block of arrival
@@ -916,7 +916,7 @@ struct P2Config {
         // lowFrames) under what it was at first: the playback is slowed down,
         // by at most lowMaxPpm, until it is back. Never more
         // headroom than at first: a path that has become slower for good is made up for.
-        int mode{3};
+        int mode{5};
         double doseWaitSec{60};
         // Mode 3: a backlog that arrives as a step (a stalled device, 35 ms)
         // crosses the threshold while the filtered mean still rises, so the

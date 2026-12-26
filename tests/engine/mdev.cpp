@@ -3705,7 +3705,7 @@ int main(int argc, char** argv) {
         const P2Config d{};
         P2Config o{};
         o.previousDefaults();
-        expect(d.leadSlack && d.occupancy.mode == 3 && d.txLateBlocks >= d.lead && d.steadyRefill, "defaults: leadSlack, occupancy mode 3, txLateBlocks up to the lead, steadyRefill (APR-004)");
+        expect(d.leadSlack && d.occupancy.mode == 5 && d.txLateBlocks >= d.lead && d.steadyRefill, "defaults: leadSlack, occupancy mode 5 (APR-008), txLateBlocks up to the lead, steadyRefill (APR-004)");
         expect(d.aooResendLimit == -2 && o.aooResendLimit == -1, "defaults: lost blocks waited for until they must play (APR-005), the rule before it with previousDefaults()");
         expect(!o.leadSlack && o.occupancy.mode == 1 && o.txLateBlocks == 0 && !o.steadyRefill, "defaults: previousDefaults() turns them back");
         expect(d.block == 256 && d.lead == 2 && d.aooBufferMs == 10 && d.recovery.supplyHoldMs == 0 && !d.recovery.conceal && !d.trimStart && !d.slackPerPeer,
@@ -6343,7 +6343,7 @@ int main(int argc, char** argv) {
     // BL-004: the two machines' own clocks differ (nothing else is wrong): the
     // queue of one of them runs down by that much, 128 frames in 133 s at 20 ppm.
     struct HostRun { std::vector<std::pair<double, long>> lag; std::unique_ptr<Sim> s; U gaps{}, ends{}, bad{}; double first{-1}; long before{}, least{}, most{}, end{}, frames{}; double corr{}; };
-    const auto hostRun = [](unsigned block, int occ, double hostPpm, double seconds, double hold, double jitterMs = 0, double devPpm = 0, std::function<void(Sim&)> more = {}, Event also = {}, bool adapt = false) {
+    const auto hostRun = [](unsigned block, int occ, double hostPpm, double seconds, double hold, double jitterMs = 0, double devPpm = 0, std::function<void(Sim&)> more = {}, Event also = {}, bool adapt = false, std::function<void(Sim&)> before = {}) {
         HostRun r;
         r.s = build(2);
         auto& s = *r.s;
@@ -6357,6 +6357,7 @@ int main(int argc, char** argv) {
         if (hold > 0) s.p[0].rec.supplyHoldMs = unsigned(hold);
         s.wakeTimes = true;  // the worker looks only when it asked to, as the real one
         s.p[1].hostPpm = hostPpm;  // before make: the engine's clock
+        if (before) before(s);
         make(s, 1);
         s.p[0].dev->ppm = devPpm;
         for (auto& q : s.p) q.dev->jitterUs = U(jitterMs * 1000);
@@ -6481,8 +6482,49 @@ int main(int argc, char** argv) {
                 hostLine("headroom-idle, mode 5: ", b);
                 expect(b.corr == 0 && b.bad == 0 && b.gaps == 0 && b.least >= b.before - 48 && b.most <= b.before + 48, "headroom-idle: nothing refilled or drained");
             }
-        expect(P2Config{}.occupancy.mode == 3, "headroom-idle: off by default");
     };
+    // APR-008: the two machines' clocks 60 ppm apart (100 at 256 frames), with each
+    // option the default has to work with, against the default before it. The path
+    // loses 5 % for 4 s; `reopen`: listener 0's device is closed for 1 s.
+    for (const char* option : {"plain", "adapt", "conceal", "stereo", "sinc", "all", "reopen"})
+        tests[std::string("drift-") + option] = [hostRun, hostLine, o = std::string(option)] {
+            for (const unsigned block : {256u, 128u, 64u}) {
+                const bool all = o == "all", reopen = o == "reopen" || all;
+                HostRun r[2];
+                for (const int occ : {3, 5}) {
+                    int step = 0;
+                    r[occ == 5] = hostRun(block, occ, block == 256 ? -100 : -60, 230, all || o == "conceal" ? 500 : 0, 0, 0, [&](Sim& s) {
+                        auto& e = s.p[0];
+                        e.fault = std::make_unique<FaultPlan>();
+                        e.fault->eng = e.eng.get();
+                        e.fault->lossByTime = true;
+                        e.fault->rules = {{0, 60, 64, 1, 0.05}};
+                        e.eng->setRxFault({e.fault.get(), &FaultPlan::verdict, &FaultPlan::isBehind, &FaultPlan::release});
+                    }, [&](double t, Sim& m) {
+                        if (!reopen) return;
+                        if (step == 0 && t >= 100) { step = 1; m.p[0].eng->close(); }
+                        if (step == 1 && t >= 101) { step = 2; if (!m.open(0)) expect(false, "drift: opened again"); }
+                        if (step == 2 && t >= 103) { step = 3; m.p[0].own.recover(); }
+                    }, all || o == "adapt", [&](Sim& s) {
+                        s.p[0].rec.conceal = all || o == "conceal";
+                        s.p[0].sinc = all || o == "sinc";
+                        if (all || o == "stereo") s.p[1].channels = 2;
+                    });
+                }
+                const std::string n = "drift-" + o + " " + std::to_string(block);
+                hostLine(n + ", mode 3: ", r[0]);
+                hostLine(n + ", mode 5: ", r[1]);
+                const auto& b = r[1];
+                long lo = std::numeric_limits<long>::max(), hi = 0;
+                U lost = 0;
+                // The goal of a stream that began anew is taken after 14 s.
+                for (const auto& [t, x] : b.lag) if (t > (reopen ? 118 : 66)) { lo = std::min(lo, x); hi = std::max(hi, x); lost += x < 0; }
+                std::printf("INFO %s, mode 5: %ld to %ld frames in the end\n", n.c_str(), lo, hi);
+                expect(b.ends == 0 && lost == 0, n + ": never locked, heard to the end");
+                expect(b.gaps <= r[0].gaps, n + ": no more interruptions than before");
+                expect(hi - lo <= std::max(64l, long(block) / 2) + 76, n + ": the delay stays");
+            }
+        };
     // The refill at its fastest: the bounds of `quality`.
     // Research: Q = clock difference (ppm), no control at work. Not in CTest.
     tests["quality-look"] = [] {
@@ -6515,7 +6557,6 @@ int main(int argc, char** argv) {
             if (occ == 3) was = s->p[0].dev->left;
             else expect(was == s->p[0].dev->left, "goal-same: the same output as mode 3");
         }
-        expect(P2Config{}.occupancy.mode == 3, "goal-same: off by default");
     };
     // With the adaptive reserve: handed back in one dose, exactly, and an outage
     // in the middle of it does not make it lose the goal.
@@ -7439,6 +7480,70 @@ int main(int argc, char** argv) {
             expect(on.faulted && !on.open && on.after == 0 && on.heard, n + "on, a fault: silent until restart and Recover, then heard whole");
             const auto brief = hangRun(block, 60, 500), briefOff = hangRun(block, 60, 0), none = hangRun(block, 0, 500), noneOff = hangRun(block, 0, 0);
             expect(!brief.faulted && brief.hash == briefOff.hash && none.hash == noneOff.hash, n + "on, a short hang or none: the output is the same sample for sample");
+        };
+    // What each of the two does about a device that stops calling, and both together
+    // (docs/LIFECYCLE_BL022.md 10). Recover 1 s after it; `fault`: the
+    // device has to be opened again first.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["life-stall-policy-" + std::to_string(block)] = [block] {
+            struct Seen { bool fault{}, open{}, recovered{}, reopened{}; U old{}, silent{}, ends{}; };
+            const auto go = [block](double ms, bool skip, unsigned limit) {
+                auto s = build(2);
+                s->block = block;
+                s->aooMs = block == 256 ? 10 : 5;
+                s->seconds = 24;
+                s->stallMs = limit;
+                s->p[0].rec.skipStall = skip;
+                s->sizes = {{block}, {block}};
+                make(*s, 1);
+                mesh(*s, 2);
+                s->p[0].dev->stallMode = 2;
+                s->p[0].dev->stalls.push_back({12, ms});
+                const double back = 12 + ms / 1000;
+                Seen r{};
+                int step = 0;
+                s->event = [&](double t, Sim& m) {
+                    auto& e = *m.p[0].eng;
+                    if (step == 0 && t >= back + 1) {
+                        step = 1;
+                        r.fault = e.session().state() == DeviceState::faulted;
+                        r.open = e.session().outputOpen();
+                        const auto& out = m.p[0].dev->left;
+                        const U from = sec(back) - m.p[0].dev->base;
+                        for (U f = from; f < from + sec(0.5) && f < out.size(); ++f) r.old += out[f] != 0.f;
+                        r.silent = sec(0.5) - r.old;
+                        if (!r.open) m.p[0].own.recover();
+                    }
+                    if (step == 1 && t >= back + 2.5) {
+                        step = 2;
+                        r.recovered = e.session().outputOpen();  // still, or by Recover alone
+                        if (r.fault) { if (e.restart() != OpenError::none) expect(false, "life-stall-policy: opened again"); }
+                    }
+                    if (step == 2 && t >= back + 4) { step = 3; if (r.fault) m.p[0].own.recover(); }
+                };
+                run(*s, {0, 1});
+                r.reopened = clean(analyse(*s, 0, {1}, sec(back + 5), sec(back + 6)).src[0]);
+                r.ends = s->p[0].eng->session().outputEndCount(OutputEnd::noReadySources);
+                std::printf("INFO life-stall-policy %u, %4.0f ms, skip %d, limit %3u: fault %d, still open %d, %llu ms of sound and %llu ms silent in the 500 ms after it, open after Recover alone %d, heard in the end %d\n",
+                            block, ms, int(skip), limit, int(r.fault), int(r.open), (unsigned long long)(r.old / 48), (unsigned long long)(r.silent / 48), int(r.recovered), int(r.reopened));
+                return r;
+            };
+            const std::string n = "life-stall-policy " + std::to_string(block) + ": ";
+            for (const double ms : {60., 300., 2000.}) {
+                const auto skip = go(ms, true, 0), limit = go(ms, false, 500), both = go(ms, true, 500);
+                (void)go(ms, false, 0);  // neither: for the table
+                if (ms < 500) {
+                    expect(skip.open && !skip.silent && skip.recovered, n + "a short stall, skipStall: goes on, nothing silent");
+                    expect(!limit.fault && both.open && !both.silent && !both.fault, n + "a short stall, both: as skipStall alone");
+                } else {
+                    expect(!skip.open && !skip.fault && !skip.old && skip.recovered && skip.reopened, n + "a long one, skipStall: locked, nothing old, Recover alone is enough");
+                    expect(limit.fault && !limit.old && !limit.recovered && limit.reopened, n + "a long one, deviceStallMs: a fault, to be opened again and recovered");
+                    expect(both.fault && !both.old && !both.recovered && both.reopened, n + "a long one, both: as deviceStallMs alone, Recover alone is not enough");
+                    // As a later step, for a driver that does not come back: does not get in its way.
+                    const auto later = go(ms, true, 5000);
+                    expect(!later.fault && !later.open && !later.old && later.recovered && later.reopened, n + "a long one, both, the fault only after 5 s: as skipStall alone");
+                }
+            }
         };
     // Participant 0's device does not call for `ms` at 12 s and goes on
     // (Recovery::skipStall): on a clock that went on (mode 2), that did not (1),
