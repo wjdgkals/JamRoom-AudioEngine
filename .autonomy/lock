@@ -1,5 +1,5 @@
-state=held
-holder=run-20261226-2157
-started=2026-12-26T21:57:38Z
-heartbeat=2026-12-26T22:27:33Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261226-2157 2026-12-26T22:37:10Z BL-018 external recording comparison done; CI 52019160280, 52012846658 running
