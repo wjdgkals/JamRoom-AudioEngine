@@ -7304,6 +7304,17 @@ int main(int argc, char** argv) {
                 c.lastMs = 600;
                 const auto r = shortRun(c);
                 expect(!r.open && r.ends == 1 && r.old == 0, "life-short-rough " + b + h + ": the long one locks");
+                // Also where short ones are left alone.
+                c = {block, 600, 2, true, hold};
+                c.burst = 4;
+                c.lead = 8;
+                const auto often = shortRun(c);
+                c = {block, 9, 0, true, hold};
+                c.times = 2;
+                c.lastMs = 600;
+                c.mode = 2;
+                const auto after = shortRun(c);
+                expect(!often.open && often.ends == 1 && often.old == 0 && !after.open && after.ends == 1 && after.old == 0, "life-short-rough " + b + h + ": a long one locks with callbacks in bursts, and soon after a late one");
             }
         };
         // An interruption after a skip is logged as long as without one.

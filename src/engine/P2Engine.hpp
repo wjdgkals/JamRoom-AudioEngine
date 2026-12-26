@@ -3326,11 +3326,12 @@ private:
             }
             return false;
         };
-        if (late - lateBefore_ >= step && swing_ < step / 4) {
+        const bool longOne = late - lateBefore_ > double(maxStallUs);  // on any device
+        if (longOne || (late - lateBefore_ >= step && swing_ < step / 4)) {
             stalled_ = true;
             least_ = mark_ = late;
             leastAt_ = now;
-            if (late - lateBefore_ > double(maxStallUs)) how = Skip::cut;
+            if (longOne) how = Skip::cut;
         }
         double gone = 0;  // the part of `late` that is lost for good
         if (stalled_) {
@@ -3362,7 +3363,7 @@ private:
                 skip_ += (by - back) / g * g;
             }
         } else {
-            swing_ = std::max(std::fabs(late), swing_ * (1 - double(n) * us / 5e6));  // forgotten over 5 s
+            swing_ = std::max(std::fabs(late), swing_ * (1 - double(n) * us / 1e6));  // forgotten over a second
         }
         if (how == Skip::none && skip_ != was) how = Skip::jump;
         lateBefore_ = late - gone;
