@@ -16,7 +16,7 @@
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | Development Strategy V3(D-029) + **2026-12-25 우선순위 조정(D-040, D-041)**: Phase C·D 연계, 예방과 복구의 분리, BL-010 앞당김. 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md` 3.2–3.3절, 순서 `ROADMAP.md` 3절 |
 | 진행 단계 | **Phase C·D 연계 개발 중.** Phase A의 BL-028은 분류 완료. Phase B 구현 완료. 완료: BL-010 R1, BL-013 C1, BL-029(APR-005로 기본 적용). 128·64 브릿지 언더런은 미해결이고 최적화는 실제 장치 측정 뒤로 보류(BL-002) |
-| 현재 작업 | BL-015 스테레오와 BL-032 구현 완료(`abd2d76`). **CI 확인** |
+| 현재 작업 | BL-016 고품질 리샘플러(기본 꺼짐) 검증. BL-015·BL-032는 CI 확인 중 |
 | 다음 작업 | Linux CI 시작·확인 → 기준선 판단 → BL-016 고품질 리샘플러 |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032·D-037·D-046, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 모드 3, `txLateBlocks`=리드, `steadyRefill` 켬, `aooResendLimit=-2`. `supplyHoldMs` 0, `trimStart`·`slackPerPeer` 꺼짐 |
 | 미해결 문제 | **두 컴퓨터의 시계 차이로 기본값이 몇 분 뒤 장애 없이 끊기고 잠김**(BL-004, 해결책은 기본 꺼짐, APR-008), **실제 데이터 부족 한 번이 Recover까지의 무음이 되는 문제**(2명 128에서 불규칙 지각 최대 16 ms면 8/8 잠김. BL-013, BL-010), 공유 실행기에서 콜백이 마감을 넘기면 잠김(BL-028, 분류 완료·회귀 근거 없음, 선점 원인은 실제 장치에서 확인), 128·64 브릿지 언더런(BL-002, 보류·미해결), **반복 장치 정지 뒤 기본 점유 보정이 큐를 비워 새 장애 없이 끊김**(BL-011, 해결책은 기본 꺼짐, APR-007), 지연이 줄어드는 클록 편차의 끊김(부족 쪽 보정 없음), 128 장시간 지연 변화(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
@@ -24,14 +24,13 @@
 ## 현재 작업
 
 ```
-id: BL-015(Level 3, 구현 1 + 독립 리뷰 1) 네트워크 스테레오, BL-032 상대 값 검사. 코드 = abd2d76
-done: S1–S3, 도구 stereo=1, 시험(stereo-* 19개, core_stereo, engine_conceal_stereo, engine_remote_hostile), docs/STEREO_BL015.md. 기본은 모노
-checkpoint: 로컬 결정적 482/482, 실시간 14/14, ASan/UBSan 보고 0(최종 코드), TSan 보고 0(d7857e9). Windows bridge F 4건(아래, BL-002 분류), msvc 진행 중
-next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51903132892/jobs 와 51896466585/jobs
-then: ① 51896466585가 끝났으면 68b40a2(엔진 23af92f)의 승격 판단 ② Linux CI 시작(sanitizers, bridge, multi, bench 30|256 128|direct bridge direct:stereo=1 bridge:stereo=1. 51896466585가 도는 동안 시작하면 취소된다) ③ 통과하면 BL-015 S1–S4, BL-032 완료
-baseline: 1b20a70 유지
-open: Windows 256 브릿지(기준선 구성)가 이번에 언더런 1로 F. 원인 분류는 모의 DAW 호출 지각이고 바로 앞 실행은 P였으나, 승격 판단 때 함께 본다. APR-007·APR-008·APR-009 승인 대기
-next_task: BL-016 리샘플러(또는 BL-033)
+id: BL-016(Level 3, 구현 1 + 독립 리뷰 1) 고품질 리샘플러(sincResampler, 도구 sinc=1, 기본 꺼짐)
+done: src/engine/SincTable.hpp·JamroomResampler.hpp, AOO sink 패치, 잃은 블록 범위, 도구, 시험(engine_resampler_*, sinc-*, engine_sinc_*), docs/RESAMPLER_BL016.md
+checkpoint: 단위 시험과 sinc-* 통과. 전체 결정적 회귀(끔·켬), 새니타이저, 독립 리뷰 진행 중(이 커밋은 검증 전)
+next_command: ctest --test-dir build -LE "realtime|long" -j4, 이어서 MDEV_SINC=1로 engine_(multi|recovery|clock)_
+then: ① 리뷰 반영 ② Linux 51906060190·Windows 51903132892(msvc) 결과 반영 ③ Windows CI(bridge, multi, bench에 direct:sinc=1 bridge:sinc=1) ④ 그 multi 결과로 기준선 승격 판단
+baseline: 1b20a70 유지(68b40a2는 양 OS CI가 성공했으나 같은 엔진의 Windows 4명 600 s가 F였다. 다음 Windows multi를 보고 판단)
+next_task: BL-033 또는 BL-023 준비
 ```
 
 ## 진행 중 CI

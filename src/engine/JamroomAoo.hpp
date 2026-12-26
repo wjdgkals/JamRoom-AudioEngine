@@ -14,6 +14,10 @@ void jamroom_aoo_attempt(bool on, bool again) noexcept;
 // all that was held up can come at once. The same value before every call.
 void jamroom_aoo_room(int blocks) noexcept;
 
+// BL-016: the sources set up on this thread use the better resampler
+// (JamroomResampler.hpp). The same value before every call.
+void jamroom_aoo_sinc(bool on) noexcept;
+
 // BL-013 C4: until switched off, an attempt does not give up a missing block that
 // others wait behind, either (jamroom_aoo_deadline). Returns the sequence of the
 // block the calls since the last one of this stopped at (-1: none).

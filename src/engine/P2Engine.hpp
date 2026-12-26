@@ -33,6 +33,7 @@
 #include <aoo/aoo_pcm.h>
 #include "Concealer.hpp"
 #include "JamroomAoo.hpp"
+#include "SincTable.hpp"
 #include "device/DeviceSession.hpp"
 #include "device/InputPath.hpp"
 
@@ -717,6 +718,10 @@ struct P2Config {
     // its stream, and heard as it is, whatever this engine sends. A device
     // with one input is sent as the same sound on both sides.
     unsigned sendChannels{1};
+    // BL-016 (docs/RESAMPLER_BL016.md, default off): what is heard is resampled with
+    // 16 samples around each instead of a straight line between two. 7 frames
+    // (0.15 ms) more delay; the queue and every decision about it are the same.
+    bool sincResampler{false};
     static constexpr U rightSeed = 500009;  // synthetic ident input: seed of the right side - seed
     // Research comparison only: tag spacing at the nominal rate (no fitted
     // rate). Default: the fitted device rate.
@@ -1030,7 +1035,7 @@ inline std::string optionsText(const P2Config& c) {
            " trim=" + std::to_string(int(c.trimStart)) + " refill=" + std::to_string(int(c.steadyRefill)) +
            " slack_peer=" + std::to_string(int(c.slackPerPeer)) + " resend=" + std::to_string(c.aooResendLimit) +
            " conceal=" + std::to_string(int(c.recovery.conceal)) + " adapt=" + c.adaptive.text() + " skip=" + std::to_string(int(c.recovery.skipStall)) +
-           " stereo=" + std::to_string(int(c.sendChannels == 2));
+           " stereo=" + std::to_string(int(c.sendChannels == 2)) + " sinc=" + std::to_string(int(c.sincResampler));
 }
 
 // Lock-free counters: one writer each, read by the owner.
@@ -1695,6 +1700,7 @@ public:
     U rxStep() {
         if (!open_) return 1;  // closed: no AOO objects
         jamroom_aoo_room(adaptive_ ? int(FrameQueue::normal) : 0);
+        jamroom_aoo_sinc(cfg_.sincResampler);
         if (const int p = policy_.load(std::memory_order_relaxed); p != policyIn_) {
             policyIn_ = p;
             budget_ = P2Config::Adaptive::budget(P2Config::Adaptive::Policy(p));
@@ -2243,7 +2249,8 @@ private:
         // Counted by whole blocks: one is `zeroed` once half a block is due.
         // Two can be taken in one tick: the second is heard in the next.
         const bool zeroed = playing && sl.zeros * 2 >= int(cfg_.block);
-        const Holes holes = playable ? takeHoles(sl) : Holes{};  // !playable: the sink kept its output
+        Holes felt{};
+        const Holes holes = playable ? takeHoles(sl, &felt) : Holes{};  // !playable: the sink kept its output
         sl.zeros = playing ? sl.zeros - (zeroed ? int(cfg_.block) : 0) : holesDue(sl);
         sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
         sl.stats.playing.fetch_add(playing, std::memory_order_relaxed);
@@ -2259,7 +2266,7 @@ private:
             }
             heard = playing && part == Part::sound;
         }
-        const auto w = sl.queue.write(sl.k + cfg_.lead + sl.extra, pcm, heard, sl.rxSeen, &ahead, why, zeroed && heard, heard ? holes : Holes{}, sl.streams,
+        const auto w = sl.queue.write(sl.k + cfg_.lead + sl.extra, pcm, heard, sl.rxSeen, &ahead, why, zeroed && heard, heard ? felt : Holes{}, sl.streams,
                                       heard && sl.stereo ? right : nullptr);
         if (w == FrameQueue::Write::ok) {
             sl.stats.aheadSum.fetch_add(ahead, std::memory_order_relaxed);
@@ -2409,15 +2416,24 @@ private:
         else if (sl.holesN < sl.holes.size()) sl.holes[sl.holesN++] = {from, to};  // else: stays zeros
     }
     // The holes in the block the sink has just given out; what is left of them
-    // is due in the next one, whether this one plays or not.
-    Holes takeHoles(Slot& sl) noexcept {
+    // is due in the next one, whether this one plays or not. BL-016: the better
+    // resampler looks at 14 frames before the two that AOO's own blends, so a hole
+    // is heard so much longer (`felt`; one frame more, as its ratio moves). What
+    // counts as lost stays the same.
+    Holes takeHoles(Slot& sl, Holes* felt = nullptr) noexcept {
         Holes in{};
-        const int size = int(cfg_.block);
+        const int size = int(cfg_.block), tail = cfg_.sincResampler ? jamroom::SincTable::taps - 1 : 0;
         unsigned left = 0;
+        int until = 0;
         for (unsigned i = 0; i < sl.holesN; ++i) {
             const auto [from, to] = sl.holes[i];
             in.add(std::clamp(from, 0, size), std::clamp(to, 0, size));
-            if (to > size) sl.holes[left++] = {from - size, to - size};
+            if (felt) {
+                const int end = std::clamp(to + tail, 0, size);
+                felt->add(std::clamp(from, until, size), end);
+                until = std::max(until, end);
+            }
+            if (to + tail > size) sl.holes[left++] = {from - size, to - size};
         }
         sl.holesN = left;
         return in;
@@ -3235,6 +3251,7 @@ private:
     // Removed slots are freed; the workers re-apply every slot at their
     // first step (seen epochs reset).
     bool setupAoo() {
+        if (cfg_.sincResampler) (void)jamroom::SincTable::get();  // built here, not on the RX worker
         src_ = aoo_source_new(cfg_.aooId);
         if (!src_) return false;
         aoo_format_pcm f{};

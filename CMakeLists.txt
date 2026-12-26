@@ -201,6 +201,13 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     foreach(s quality drums callbacks limits stereo)
         add_test(NAME engine_conceal_${s} COMMAND conceal_test ${s})
     endforeach()
+    # BL-016: the sink's resampler alone (docs/RESAMPLER_BL016.md).
+    add_executable(resampler_test tests/engine/resampler_test.cpp)
+    target_link_libraries(resampler_test PRIVATE jae_engine)
+    target_compile_options(resampler_test PRIVATE ${jae_warnings})
+    foreach(s same response copy channels cost)
+        add_test(NAME engine_resampler_${s} COMMAND resampler_test ${s})
+    endforeach()
     # BL-017: two engines that know each other by address (docs/PAIR_TEST_GUIDE_KO.md).
     add_executable(remote_test tests/engine/remote_test.cpp)
     target_link_libraries(remote_test PRIVATE jae_engine)
@@ -267,9 +274,16 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               life-short-rough-256 life-short-rough-128 life-short-rough-64
               stereo-mixed-256 stereo-mixed-128 stereo-mixed-64 stereo-mixed-variable-256 stereo-mixed-variable-128 stereo-mixed-variable-64  # BL-015
               stereo-same-256 stereo-same-128 stereo-same-64 stereo-loss-256 stereo-loss-128 stereo-loss-64
-              stereo-daw-256 stereo-daw-128 stereo-daw-64 stereo-balance stereo-change stereo-stop stereo-load)
+              stereo-daw-256 stereo-daw-128 stereo-daw-64 stereo-balance stereo-change stereo-stop stereo-load
+              sinc-same-256 sinc-same-128 sinc-same-64 sinc-quality)  # BL-016
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
+    endforeach()
+    # BL-016: some of them again with the better resampler for everyone.
+    foreach(s conceal-loss-128-slow conceal-resync-mix-64 conceal-sizes-256-64 conceal-sizes-64-256 fill-account answer-128 heard-256
+              stereo-same-128 stereo-loss-256 goal-128 headroom-128 mixed-everything-128 life-short-128)
+        add_test(NAME engine_sinc_${s} COMMAND mdev ${s})
+        set_tests_properties(engine_sinc_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine ENVIRONMENT MDEV_SINC=1)
     endforeach()
     # Stage 4.5.5f: device clock deviation, stalls and re-anchor (docs/CLOCK_455F.md).
     foreach(s clock-fixed clock-variable-same clock-variable clock-ppm25 clock-ppm50 clock-ppm100 clock-ppm200 clock-slow clock-host clock-jitter clock-stall

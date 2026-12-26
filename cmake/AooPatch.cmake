@@ -101,6 +101,10 @@
 # 1 to 8 channels, blocks of 1 to 4096 frames, 8 to 192 kHz; packets whose
 # block has the size of that format, with a rate within a factor of 2 of it.
 #
+# BL-016, sink.hpp and sink.cpp: the resampler of a source is
+# src/engine/JamroomResampler.hpp, which is AOO's own unless the thread that sets
+# the source up asked for the better one (jamroom_aoo_sinc, off by default).
+#
 # The fetched tree stays as verified by its manifest; the patched copy of
 # source.cpp is written to the build tree and compiled instead. The
 # configure fails if the original text is not found exactly once.
@@ -251,8 +255,10 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     jae_aoo_replace("        LOG_WARNING(\"bad ID for \" << AOO_MSG_FORMAT << \" message\");\n        return 0;\n    }\n"
                     "        LOG_WARNING(\"bad ID for \" << AOO_MSG_FORMAT << \" message\");\n        return 0;\n    }\n    if (!jamroomFormatOk(f, (const char *)settings, size)) return 0; // JamRoom BL-032\n")
     jae_aoo_replace("    if (next_ < 0){\n        next_ = d.sequence;" "    if (!jamroomPacketOk(*decoder_, d)) return 0; // JamRoom BL-032\n\n    if (next_ < 0){\n        next_ = d.sequence;")
+    jae_aoo_replace("decoder_->samplerate(), s.samplerate(), decoder_->nchannels());" "decoder_->samplerate(), s.samplerate(), decoder_->nchannels(), jamroomSinc); // JamRoom BL-016")
     jae_aoo_replace("blockqueue_.resize(nbuffers + 8);" "blockqueue_.resize(nbuffers + 8 + jamroomRoom); // JamRoom BL-013:")
     # The switches: before the function that uses them, outside any namespace.
+    string(PREPEND text "static thread_local bool jamroomSinc = false; // JamRoom BL-016\nvoid jamroom_aoo_sinc(bool on) noexcept { jamroomSinc = on; }\n")
     string(PREPEND text "#include \"JamroomAoo.hpp\"\nstatic constexpr int32_t jamroomMark = 1 << 20; // JamRoom APR-005\nstatic thread_local int jamroomHoles = 0; // BL-014\nstatic thread_local JamroomHole jamroomHole[jamroomHolesMax];\nstatic int32_t jamroomTake(int32_t channel, int32_t at, double frames) noexcept { if (channel < jamroomMark) return channel; if (jamroomHoles < jamroomHolesMax) jamroomHole[jamroomHoles++] = { at, (int32_t)(frames + 0.5) }; return channel - jamroomMark; }\nint jamroom_aoo_holes(const JamroomHole** first) noexcept { const int n = jamroomHoles; *first = jamroomHole; jamroomHoles = 0; return n; }\nstatic thread_local const JamroomResend* jamroomHooks = nullptr;\nvoid jamroom_aoo_resend(const JamroomResend* h) noexcept { jamroomHooks = h; }\nstatic bool jamroomMayAsk(int32_t seq) noexcept { return !jamroomHooks || jamroomHooks->may(jamroomHooks->data, seq); }\nstatic void jamroomAsked(int32_t seq) noexcept { if (jamroomHooks) jamroomHooks->asked(jamroomHooks->data, seq); }\n")
     string(PREPEND text "#include <cstdint>\nstatic thread_local bool jamroomAttempt = false, jamroomAgain = false; // JamRoom BL-013\nvoid jamroom_aoo_attempt(bool on, bool again) noexcept { jamroomAttempt = on; jamroomAgain = again; }\nstatic thread_local bool jamroomHold = false;\nstatic thread_local int32_t jamroomHeld = -1;\nint32_t jamroom_aoo_hold(bool on) noexcept { const int32_t seq = jamroomHeld; jamroomHeld = -1; jamroomHold = on; return seq; }\nstatic thread_local int jamroomRoom = 0;\nvoid jamroom_aoo_room(int blocks) noexcept { jamroomRoom = blocks; }\n")
     jae_aoo_replace("#include \"aoo/aoo_utils.hpp\"\n" "#include \"aoo/aoo_utils.hpp\"\n#include \"JamroomAooCheck.hpp\" // JamRoom BL-032\n")
@@ -264,5 +270,11 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     file(MAKE_DIRECTORY "${dir}")
     file(WRITE "${dir}/sink.cpp.new" "${text}")
     configure_file("${dir}/sink.cpp.new" "${dir}/sink.cpp" COPYONLY)
+    # Its header, found first beside it; nothing else in AOO includes it.
+    file(READ "${aoo_dir}/lib/src/sink.hpp" text)
+    jae_aoo_replace("    dynamic_resampler resampler_;" "    jamroom::Resampler resampler_; // JamRoom BL-016")
+    jae_aoo_replace("#include \"common.hpp\"\n" "#include \"common.hpp\"\n#include \"JamroomResampler.hpp\" // JamRoom BL-016\n")
+    file(WRITE "${dir}/sink.hpp.new" "${text}")
+    configure_file("${dir}/sink.hpp.new" "${dir}/sink.hpp" COPYONLY)
     set(${out_var} "${dir}/sink.cpp" PARENT_SCOPE)
 endfunction()

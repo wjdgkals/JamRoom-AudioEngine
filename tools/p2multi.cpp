@@ -295,6 +295,7 @@ int main(int argc, char** argv) {
         else if (k == "fault_width") faultWidth = std::atoi(v.c_str());
         else if (k == "loss") loss = std::atof(v.c_str());
         else if (k == "churn") churn = v == "1";
+        else if (k == "sinc") cfg.sincResampler = v == "1";  // BL-016 research
         else if (k == "conceal") cfg.recovery.conceal = v == "1";
         else if (k == "resync") cfg.recovery.resyncBlocks = unsigned(std::atoi(v.c_str()));
         else if (k == "reset") cfg.recovery.resetOnResume = v == "1";

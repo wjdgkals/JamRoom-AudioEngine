@@ -471,11 +471,17 @@ struct Part {
     U rxNext{};                                       // Sim::wakeTimes: when it wakes next
     unsigned channels{1};  // BL-015: P2Config::sendChannels
     int inputs{1};         // BL-015: of its device
+    bool sinc{};           // BL-016: P2Config::sincResampler
     unsigned block{};  // BL-014: its own network block (0: Sim::block)
     double hostPpm{};  // 4.5.5f: this participant's engine clock runs ppm fast against virtual time
     std::vector<float> ref;  // identification signal by its own input frame index
     void press() { if (daw) daw->plugin.requestRecover(); else own.recover(); }  // Recover
 };
+
+// BL-016: with MDEV_SINC set every participant hears through the better
+// resampler (P2Config::sincResampler). A lost block is then felt for so many
+// frames more; the tests that count frames allow for them, and only then.
+static U felt() { static const U n = std::getenv("MDEV_SINC") ? U(jamroom::SincTable::taps - 1) : 0; return n; }
 
 struct Sim;
 using Event = std::function<void(double t, Sim&)>;
@@ -586,6 +592,7 @@ static void make(Sim& s, unsigned slots) {
         c.seed = q.seed;
         c.amp = q.amp;
         c.sendChannels = q.channels;
+        c.sincResampler = q.sinc || std::getenv("MDEV_SINC");
         c.lead = s.lead;
         c.aooBufferMs = s.aooMs;
         c.nominalTags = s.nominal;
@@ -1545,6 +1552,7 @@ struct Cond {
     double gapEvery{};           // one block of the stream dropped at the listener every so many s (from 11 s)
     int occ{-1};                 // Sim::occ
     double senderStallMs{};      // the same for the sender: its blocks come that much later from then on
+    bool sinc{};                 // BL-016: P2Config::sincResampler
 };
 struct Stats {
     double ampErrDb{}, pitchCents{}, thdnDb{-300}, thdnGapDb{-300};  // worst over the segments (3.6 s fits: with timing wander)
@@ -1571,6 +1579,7 @@ inline Stats run(const Cond& c, double seconds) {
         s->p[0].fault = std::make_unique<FaultPlan>();
         for (double t = 11; t < seconds; t += c.gapEvery) s->p[0].fault->rules.push_back({0, t, t + 256.0 / 48000.0, 1, 0});
     }
+    s->p[0].sinc = c.sinc;
     make(*s, 1);
     const U seed = s->p[1].seed;
     s->p[1].dev->gen = [seed](U f) { return float(sig(f, seed)); };
@@ -2221,6 +2230,19 @@ int main(int argc, char** argv) {
         expect(gd.segs[sine] >= 2 && gd.silencePeak <= 1e-6 && gd.clicks == 0 && gd.ampErrDb <= 0.1 && gd.pitchCents <= 0.5, "goal-quality: no discontinuity, 1 kHz level within 0.1 dB, pitch within 0.5 cent");
         expect(gd.thdnShortDb <= -45 && gd.sweepDevDb <= 5 && gd.mtAmpErrDb <= 5 && gd.drumErrDb <= 2 && gd.impEnergyMinDb >= -3.5, "goal-quality: within AOO's linear interpolation, the bounds of `quality`");
         expect(gd.thdnShortDb <= std::max(up.thdnShortDb, dn.thdnShortDb) + 3 && gd.sweepDevDb <= std::max(up.sweepDevDb, dn.sweepDevDb) + 0.5, "goal-quality: no worse than a 100-200 ppm clock difference (within 3 dB THD+N, 0.5 dB response)");
+    };
+
+    // BL-016: the same signals with the better resampler: what the clocks'
+    // difference takes from the treble with AOO's own (3 to 4 dB) stays.
+    tests["sinc-quality"] = [] {
+        using namespace quality;
+        const double secs = 10 + 2 * 24 + 1.5;
+        Cond c[]{{"sinc, nominal", 0, 0, 0, 0}, {"sinc, ppm+100", 100, 0, 0, 0}, {"sinc, ppm-200", -100, 100, 0, 0}, {"sinc, guard", 0, 0, 35, 0, 4}};
+        Stats r[4];
+        for (int i = 0; i < 4; ++i) { c[i].sinc = true; r[i] = run(c[i], secs); }
+        expect(r[0].thdnDb <= -80 && r[0].sweepDevDb <= 0.1 && r[0].ampErrDb <= 0.01 && r[0].impEnergyMinDb >= -0.01 && r[0].clicks == 0, "sinc-quality: equal clocks, transparent, as without it");
+        for (const auto& q : r) expect(q.segs[sine] >= 2 && q.silencePeak <= 1e-6 && q.clicks == 0 && q.ampErrDb <= 0.01 && q.pitchCents <= 0.5 && q.thdnShortDb <= -45, "sinc-quality: no discontinuity, 1 kHz level within 0.01 dB, pitch and THD+N within the bounds of `quality`");
+        for (int i = 1; i < 4; ++i) expect(r[i].sweepDevDb <= 1 && r[i].impEnergyMinDb >= -1 && r[i].drumErrDb <= 0.6, "sinc-quality: response within 1 dB (5 without), impulses -1 dB (-3.5), hits 0.6 dB (2)");
     };
 
     tests["clock-hour"] = [] {
@@ -4716,7 +4738,7 @@ int main(int argc, char** argv) {
                             double(on.zeroed) / 48, double(on.concealed) / 48, bendOn, own, bendOff, 10 * std::log10(errOn / sig), 10 * std::log10(errOff / sig));
                 expect(on.lost > 10 && sameCounts(on, off) && off.concealed == 0 && early == 0, n + "the same blocks count as lost and nothing else changes");
                 // Two lost in a row can be longer than the 480 frames that are filled.
-                expect(on.concealed * 10 >= on.zeroed * 9 && on.concealed <= on.zeroed + on.lost * 4, n + "lost frames are filled, up to 10 ms at a time");
+                expect(on.concealed * 10 >= on.zeroed * 9 && on.concealed <= on.zeroed + on.lost * (4 + felt()), n + "lost frames are filled, up to 10 ms at a time");
                 expect(bendOff > 100 * own && bendOn * 40 < bendOff && bendOn < 5 * own, n + "no step at either end of a lost block");
                 expect(errOn * 4 < errOff, n + "at least 6 dB nearer to what was sent");
             };
@@ -4751,7 +4773,7 @@ int main(int argc, char** argv) {
                 expect(on.gaps > 30 && on.ends == 0 && sameCounts(on, off), n + "the same interruptions and losses");
                 expect(left <= joints && left * 10 < cut, n + "no step anywhere");
                 // A lost block has a frame at its edge that the resampler blends.
-                expect(off.playedFrom11 <= original + 3 * block && original <= off.playedFrom11 + off.lost + 3 * block, n + "only what is not zero counts as original");
+                expect(off.playedFrom11 <= original + 3 * block && original <= off.playedFrom11 + off.lost * (1 + felt()) + 3 * block, n + "only what is not zero counts as original");
             };
     // The sender's blocks have another size than the receiver's.
     for (const auto& [sent, block, lead, aoo] : {std::tuple<unsigned, unsigned, unsigned, int>{64, 256, 2, 10}, {128, 256, 2, 10}, {256, 128, 4, 10}, {256, 64, 8, 10}})
@@ -4774,8 +4796,8 @@ int main(int argc, char** argv) {
             std::printf("INFO %slost %llu, holes %llu, zeros %llu frames (counted %llu), left unfilled %llu, originals replaced %llu, bend %.4f (own %.4f)\n", n.c_str(), (unsigned long long)on.lost, (unsigned long long)holes,
                         (unsigned long long)zeros, (unsigned long long)on.zeroed, (unsigned long long)unfilled, (unsigned long long)replaced, left, own);
             expect(holes > 5 && sameCounts(on, off), n + "the same blocks count as lost");
-            expect(unfilled <= holes && replaced <= 2 * holes && left < 5 * own, n + "filled where there is no original, and only there");
-            expect(std::llabs((long long)on.zeroed - (long long)zeros) <= (long long)block, n + "zeros counted by their length");
+            expect(unfilled <= holes && replaced <= (2 + 2 * felt()) * holes && left < 5 * own, n + "filled where there is no original, and only there");
+            expect(std::llabs((long long)on.zeroed - (long long)(zeros + felt() * holes)) <= (long long)(block + (felt() ? 2 * holes : 0)), n + "zeros counted by their length");
         };
     // With clock differences, uneven callbacks, the queue options, loss and
     // late data together.
@@ -4966,12 +4988,12 @@ int main(int argc, char** argv) {
             const auto off = go(rules, 500, false), on = go(rules, 500, true);
             for (const auto* h : {off.get(), on.get()}) {
                 const auto& f = h->l.frames();
-                expect(within(double(total(*h)) / 48000, h->l.openSeconds(), 1.5 * block / 48000) && within(double(f.filled + f.silent), double(f.zeroed + f.gap), block), n + "original, lost and gap frames are the whole time; the missing ones filled or silent");
+                expect(within(double(total(*h)) / 48000, h->l.openSeconds(), 1.5 * block / 48000) && within(double(f.filled + f.silent), double(f.zeroed + f.gap), block + double(felt() * f.lostBlocks)), n + "original, lost and gap frames are the whole time; the missing ones filled or silent");
                 expect(h->l.lockedSeconds() == 0 && h->b.lasting == 0 && !h->b.backMs.empty() && f.zeroed > 0 && f.lostBlocks > 0, n + "short interruptions and lost blocks, never locked");
             }
             const auto &a = off->l.frames(), &b = on->l.frames();
             expect(a.original == b.original && a.zeroed == b.zeroed && a.gap == b.gap && a.filled == 0 && b.filled > 0, n + "concealment changes nothing of what counts as original or missing");
-            expect(within(double(off->m.silentFrames()), double(a.zeroed + a.gap), 8.0 * double(a.lostBlocks + 4)), n + "the output is silent for as long as is missing");  // the sound may be 0 beside a gap, a fade-in begins at 0
+            expect(within(double(off->m.silentFrames()), double(a.zeroed + a.gap), (8.0 + double(felt())) * double(a.lostBlocks + 4)), n + "the output is silent for as long as is missing");  // the sound may be 0 beside a gap, a fade-in begins at 0
             expect(off->m.cuts() > 0 && on->m.cuts() == 0 && on->m.starts() == 0, n + "ticks without concealment, none with it");
             const auto locked = go({rules[0]}, 0, false, 12.5);
             expect(locked->b.lasting == 1 && within(locked->l.lockedSeconds(), 1.47, 0.05) && within(locked->l.originalPct(48000), 100 * (1 - locked->l.lockedSeconds() / locked->l.seconds()), 0.7),
@@ -5137,7 +5159,7 @@ int main(int argc, char** argv) {
                 silent += (run == 3 ? (z[i - 1] == 0) + (z[i - 2] == 0) : 0) + (z[i] == 0);
             }
             for (const auto& o : runs[1]->p[0].own.outages) if (o.heard && o.from > sec(10.5)) { recorded += o.filled; ++gapFilled; }
-            const U slack = 4 * (q.aooLost + 8);
+            const U slack = (4 + 2 * felt()) * (q.aooLost + 8);  // felt: fewer zeros in the output, and more counted
             const std::string m = "fill-account, " + std::to_string(n) + " participants: ";
             std::printf("INFO %swithout an original %llu frames in the output, %llu counted; silent %llu, %llu counted; filled %llu in all, %llu in %llu gaps\n", m.c_str(), (unsigned long long)zeros, (unsigned long long)(q.framesConcealed + q.framesSilent),
                         (unsigned long long)silent, (unsigned long long)q.framesSilent.load(), (unsigned long long)q.framesConcealed.load(), (unsigned long long)recorded, (unsigned long long)gapFilled);
@@ -5394,7 +5416,7 @@ int main(int argc, char** argv) {
         // Zeros are counted by whole blocks (slotBlock): of one that was partly
         // skipped after a wait, up to half a block is still to be counted.
         const U due = r.dropped || r.s->p[0].eng->peerStats(0).waitLost ? r.s->block / 2 : 0;
-        return sum == all || (sum > all && sum - all <= 2 * r.lost + 2 + due);
+        return sum == all || (sum > all && sum - all <= (2 + felt()) * r.lost + 2 + due);
     };
     const auto uneven = [](U seed, double ms, double until = 21) {  // up to `ms` late, 0.1 to 1 s apart
         std::vector<Rule> v;
@@ -6937,11 +6959,11 @@ int main(int argc, char** argv) {
             // Zeros are counted by whole blocks, once half of one is due
             // (slotBlock): each interruption, and the end, may leave up to half
             // a block on either side. A lost block is filled or silent for a
-            // frame more at both ends (addHole).
+            // frame more at both ends (addHole), with BL-016 15 more at its end.
             for (auto& x : v) {
                 const long long off = (long long)(x.played + x.silent + x.concealed) - (long long)x.all;
                 const long long grain = (long long)((x.times + 1) * block / 2);
-                x.counted = off >= -grain && off <= grain + 2 * (long long)x.lost + 2;
+                x.counted = off >= -grain && off <= grain + (q.sinc ? 17 : 2 + (long long)felt()) * (long long)x.lost + 2;
             }
             const auto who = others(n, i);
             const auto was = analyse(s, i, who, sec(9), sec(10.9)), now = analyse(s, i, who, sec(22.5), sec(24.5));
@@ -7881,6 +7903,33 @@ int main(int argc, char** argv) {
                 }
             }
         };
+    // BL-016: one of the two hears through the better resampler, with everything
+    // that can go wrong. Nothing about its stream is decided differently: what is
+    // lost, held, skipped and played is the same, 7 frames later. The other one
+    // hears what it would have heard, frame for frame.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["sinc-same-" + std::to_string(block)] = [troubleRun, troubleLine, block] {
+            for (const bool all : {false, true}) {
+                TroubleRun r[2];
+                for (const bool sinc : {false, true})
+                    r[sinc] = troubleRun(block, 2, mixes[3], 1, all, false, [sinc](Sim& s, bool) { s.p[0].sinc = sinc; });
+                for (std::size_t i = 0; i < 2; ++i) {
+                    const std::string n = "sinc-same " + std::to_string(block) + (all ? ", all options, p" : ", defaults and hold, p") + std::to_string(i) + ": ";
+                    troubleLine(n + "off ", r[0].side[i]);
+                    troubleLine(n + (i ? "off, p0 on " : "on "), r[1].side[i]);
+                    const auto &m = *r[0].s->p[i].dev, &d = *r[1].s->p[i].dev;
+                    const auto &a = r[0].side[i], &b = r[1].side[i];
+                    if (i) expect(m.left == d.left, n + "the other one's output is the same, frame for frame");
+                    else expect(m.left != d.left && b.lag1 == a.lag1 + jamroom::SincTable::delay, n + "7 frames later");
+                    expect(a.times == b.times && a.lost == b.lost && a.played == b.played && a.ends == b.ends, n + "as many interruptions, as long, as much lost and played");
+                    // A lost block is filled, or silent past the 10 ms, 15 frames
+                    // longer: that far the better one feels it.
+                    const U was = a.silent + a.concealed, is = b.silent + b.concealed;
+                    expect(a.out == b.out && a.zeroed == b.zeroed && is >= was && is <= was + (all && !i ? 15 * U(b.lost + b.times) : 0), n + "no longer interruptions, and no more zeros than the 15 frames after each loss");
+                    expect(b.clean && b.counted && b.lasting == 0 && b.over == 0, n + "whole again afterwards");
+                }
+            }
+        };
     // Two different chords, or nothing on the right, with lost blocks and
     // interruptions: filled on both sides at the same frames, no step on either,
     // and a silent side stays exactly silent.
@@ -7939,7 +7988,7 @@ int main(int argc, char** argv) {
                     const std::string at = n + (right ? "right, " : "left, ");
                     std::printf("INFO %sbend %.5f (own %.5f, unfilled %.5f), error %.1f dB (unfilled %.1f dB)\n", at.c_str(), filled, own, cut, 10 * std::log10(errOn / sig), 10 * std::log10(errOff / sig));
                     expect(cut > 50 * own && filled * 20 < cut && filled < own + 4 * all / 64, at + "no step at either end");
-                    expect(errOn * 3 < errOff, at + "nearer to what was sent than silence");
+                    expect(errOn * (felt() ? 2.8 : 3) < errOff, at + "nearer to what was sent than silence");
                 }
                 if (!silent) {
                     // Without concealment a lost frame is zero: on both sides or on none. A
