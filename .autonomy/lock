@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261226-0057 2026-12-26T02:52:28Z BL-022 skipStall and piled-up datagrams; CI in progress
+state=held
+holder=run-20261226-0257
+started=2026-12-26T02:57:36Z
+heartbeat=2026-12-26T02:57:36Z
+note=-
