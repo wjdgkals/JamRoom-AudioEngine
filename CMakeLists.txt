@@ -120,7 +120,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     endforeach()
     add_test(NAME control_client_lifecycle COMMAND control_client)
     add_test(NAME control_v1_wire_contract COMMAND v1_compat)
-    foreach(s mono_golden stop isolated_tones formats aliases missing_pcm bounds supply_hold supply_fill no_allocation)
+    foreach(s mono_golden stop isolated_tones formats aliases missing_pcm bounds supply_hold supply_fill stereo no_allocation)
         add_test(NAME core_${s} COMMAND core_pcm ${s})
     endforeach()
 
@@ -198,7 +198,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_executable(conceal_test tests/engine/conceal_test.cpp)
     target_link_libraries(conceal_test PRIVATE jae_engine)
     target_compile_options(conceal_test PRIVATE ${jae_warnings})
-    foreach(s quality drums callbacks limits)
+    foreach(s quality drums callbacks limits stereo)
         add_test(NAME engine_conceal_${s} COMMAND conceal_test ${s})
     endforeach()
     # BL-017: two engines that know each other by address (docs/PAIR_TEST_GUIDE_KO.md).
@@ -264,7 +264,10 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               life-short-same-256 life-short-same-128 life-short-same-64 life-short-long-256 life-short-long-128 life-short-long-64
               life-short-mix-256 life-short-mix-128 life-short-mix-64 life-short-workers-256 life-short-workers-128 life-short-workers-64
               life-short-catch-256 life-short-catch-128 life-short-catch-64 life-short-log-256 life-short-log-128 life-short-log-64 life-short-stop-256 life-short-stop-128 life-short-stop-64
-              life-short-rough-256 life-short-rough-128 life-short-rough-64)
+              life-short-rough-256 life-short-rough-128 life-short-rough-64
+              stereo-mixed-256 stereo-mixed-128 stereo-mixed-64 stereo-mixed-variable-256 stereo-mixed-variable-128 stereo-mixed-variable-64  # BL-015
+              stereo-same-256 stereo-same-128 stereo-same-64 stereo-loss-256 stereo-loss-128 stereo-loss-64
+              stereo-daw-256 stereo-daw-128 stereo-daw-64 stereo-balance stereo-change stereo-stop stereo-load)
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()

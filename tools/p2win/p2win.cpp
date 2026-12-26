@@ -32,7 +32,7 @@
 //
 // Keys: type=wasapi-shared|wasapi-exclusive|asio  device=<exact name>
 //   input_device=<exact name> (default: device)  rate=48000  buffer=256
-//   inputs=0|1  first_out=0  first_in=0  input=ident|tone|silence|device
+//   inputs=0|1 (`pair` with stereo=1: 2 for a stereo pair)  first_out=0  first_in=0  input=ident|tone|silence|device
 //   level_db=-30 (synthetic level and B's signal; clamped to -60..-12)
 //   lead=2  block=256  aoo_ms=10  seconds=120  log=<file>  status_s=2
 //   buffers=64,128,256 (4.5.5i: `b` reopens the device at the next size in
@@ -185,12 +185,13 @@ int runPair(int argc, char** argv) {
     pair::Options o;
     if (!o.parse(kv)) { std::fprintf(stderr, "bad argument: %s\n", o.error.c_str()); return 1; }
     double buffer = o.cfg.block, inputs = 0, firstOut = 0, firstIn = 0;
-    if ((!kv["buffer"].empty() && !pair::Options::number(kv["buffer"], 16, 4096, buffer)) || !pair::Options::number(kv["inputs"], 0, 1, inputs) ||
+    if ((!kv["buffer"].empty() && !pair::Options::number(kv["buffer"], 16, 4096, buffer)) || !pair::Options::number(kv["inputs"], 0, 2, inputs) ||
         !pair::Options::number(kv["first_out"], 0, 64, firstOut) || !pair::Options::number(kv["first_in"], 0, 64, firstIn)) {
         std::fprintf(stderr, "bad argument: buffer=, inputs=, first_out= or first_in=\n");
         return 1;
     }
-    if (o.cfg.input == InputSource::device && inputs != 1) { std::fprintf(stderr, "input=device needs inputs=1\n"); return 1; }
+    if (o.cfg.input == InputSource::device && inputs < 1) { std::fprintf(stderr, "input=device needs inputs=1 (or 2, with stereo=1)\n"); return 1; }
+    if (inputs == 2 && o.cfg.sendChannels != 2) { std::fprintf(stderr, "inputs=2 needs stereo=1: else only the first one is sent\n"); return 1; }
     if (kv["rate"] != "48000") { std::fprintf(stderr, "pair runs at rate=48000 only\n"); return 1; }
     pair::Log log;
     if (!log.open(o.log)) { std::fprintf(stderr, "log file exists already or cannot be written\n"); return 1; }

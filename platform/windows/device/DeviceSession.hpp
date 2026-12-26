@@ -462,7 +462,7 @@ private:
         lastAxisUs_ = axisAt;
         if (timeline_) timeline_->publish(position_, axisAt);
         position_ += n;
-        for (std::size_t s = 0; s < sources_; ++s) { packet_.ready[s] = false; packet_.fill[s] = 0; }
+        for (std::size_t s = 0; s < sources_; ++s) { packet_.ready[s] = packet_.stereo[s] = false; packet_.fill[s] = 0; }
         packet_.supplyOut = false;
         packet_.outBefore = packet_.out = packet_.lost = 0;
         packet_.deadlineUs = start + n * 1000000ULL / static_cast<std::uint64_t>(negotiated_.rate);

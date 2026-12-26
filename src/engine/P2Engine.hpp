@@ -265,6 +265,7 @@ public:
         // With a tail, once the stream has played: frames without an original
         // that stayed silent; those filled in a gap (of `concealed`).
         std::size_t silent{}, gapFilled{};
+        bool stereo{};  // BL-015: `right` was written; else both sides are `out`
         // BL-010 (report only, with a tail): where a stream that has played
         // stopped (first time in this read) and why, and where it last came back.
         static constexpr U none = ~U(0);
@@ -288,9 +289,14 @@ public:
         // block while the stream goes on), and the sound that takes its place.
         bool missing{true};
         bool cross{};  // the fade-in going on comes from `fill`
-        float last{};  // what the device was given last
+        float last{}, lastRight{};  // what the device was given last
         unsigned stream{};  // the sender's stream that `fill` knows
         Concealer fill{};
+        // BL-015: the last block played was stereo, so its fill is, too. The
+        // right side of a stereo stream; both get the same calls from its first block on.
+        bool stereo{};
+        Concealer fillRight{};
+        void forget() noexcept { fill.reset(); fillRight.reset(); }
     };
 
     // Owner, callbacks and writer quiescent.
@@ -309,7 +315,8 @@ public:
     // Writer: PCM for output frames [b*B, (b+1)*B).
     // `ahead`: frames between the device's read position and this block's
     // start (queue occupancy at write time; 0 if late).
-    Write write(U b, const float* pcm, bool playing, U inc = 0, U* ahead = nullptr, Shortage why = Shortage::data, bool zeroed = false, const Holes& holes = Holes{}, unsigned stream = 0) noexcept {
+    Write write(U b, const float* pcm, bool playing, U inc = 0, U* ahead = nullptr, Shortage why = Shortage::data, bool zeroed = false, const Holes& holes = Holes{}, unsigned stream = 0,
+                const float* right = nullptr) noexcept {  // right (BL-015): of a stereo block, `pcm` is its left side
         const U pos = b * block_;
         const U consumed = consumed_.load(std::memory_order_acquire);
         if (ahead) *ahead = pos > consumed ? pos - consumed : 0;
@@ -320,6 +327,8 @@ public:
         if ((w & 3) == reading || (w & 3) == writing) return Write::busy;
         if (!s.word.compare_exchange_strong(w, word(b, inc, writing), std::memory_order_acq_rel)) return Write::busy;
         std::memcpy(s.pcm.data(), pcm, block_ * sizeof(float));
+        s.stereo = right != nullptr;
+        if (right) std::memcpy(s.right.data(), right, block_ * sizeof(float));
         s.playing = playing;
         s.why = why;
         s.zeroed = zeroed;
@@ -335,6 +344,8 @@ public:
     // lost block, are filled from what was heard just before (Concealer),
     // fading to zero over at most shape.conceal frames, and the first
     // originals after them are cross-faded in.
+    // `right` (BL-015): written, and Read::stereo set, once any of it is stereo;
+    // mono blocks beside that are the same on both sides.
     Read read(U pos, std::size_t n, float* out, U inc = 0) noexcept { return read(pos, n, out, inc, nullptr, Shape{0, 0}); }
     // Before read(): marks which of its frames this participant plays and
     // which of them are originals, not lost ones.
@@ -360,8 +371,9 @@ public:
             on(off + take, plays | original);
         }
     }
-    Read read(U pos, std::size_t n, float* out, U inc, Tail* tail, Shape shape) noexcept {
+    Read read(U pos, std::size_t n, float* out, U inc, Tail* tail, Shape shape, float* right = nullptr) noexcept {
         Read r{};
+        r.stereo = right && tail && tail->stereo;  // its fill goes on
         std::size_t done = 0;
         while (done < n) {
             const U f = pos + done;
@@ -382,14 +394,25 @@ public:
                 stream = s.stream;
                 zeros = play && s.zeroed;
                 r.zeroed += zeros ? take : 0;
-                if (play) std::memcpy(out + done, s.pcm.data() + off, take * sizeof(float));
-                else std::fill(out + done, out + done + take, 0.f);
+                if (play) {
+                    std::memcpy(out + done, s.pcm.data() + off, take * sizeof(float));
+                    if (right && s.stereo && !r.stereo) {
+                        std::copy(out, out + done, right);
+                        r.stereo = true;
+                    }
+                    if (r.stereo) std::memcpy(right + done, (s.stereo ? s.right : s.pcm).data() + off, take * sizeof(float));
+                    if (tail) tail->stereo = right && s.stereo;
+                } else {
+                    std::fill(out + done, out + done + take, 0.f);
+                    if (r.stereo) std::fill(right + done, right + done + take, 0.f);
+                }
                 s.word.store(word(b, inc, ready), std::memory_order_release);
                 r.present += take;
                 (play ? r.played : r.held) += take;
                 r.ready |= play;
             } else {
                 std::fill(out + done, out + done + take, 0.f);
+                if (r.stereo) std::fill(right + done, right + done + take, 0.f);
                 r.missing += take;
             }
             if (tail) {
@@ -398,24 +421,26 @@ public:
                     else if (r.gapAt == Read::none) { r.gapAt = f; r.why = why; }
                 }
                 if (shape.conceal) {
-                    if (play && tail->gap) tail->fill.returned();
-                    if (play && stream != std::exchange(tail->stream, play ? stream : tail->stream)) tail->fill.reset();
+                    if (play && tail->gap) { tail->fill.returned(); tail->fillRight.returned(); }
+                    if (play && stream != std::exchange(tail->stream, play ? stream : tail->stream)) tail->forget();
                     tail->gap = !play;
                     tail->has |= play;
                     std::size_t at = off;  // the block's frames up to here are done
                     float* const x = out + done - off;
+                    float* const y = r.stereo ? right + done - off : nullptr;
+                    const auto side = [&](std::size_t from) { return y ? y + from : nullptr; };
                     if (!play) holes.n = 0;
                     for (unsigned i = 0; i < holes.n; ++i) {
                         const std::size_t from = std::clamp<std::size_t>(holes.at[i].from, at, off + take), to = std::clamp<std::size_t>(holes.at[i].to, from, off + take);
-                        keepOriginal(*tail, x + at, from - at, shape, r);
-                        fillMissing(*tail, x + from, to - from, shape, r, done + from - off);
+                        keepOriginal(*tail, x + at, side(at), from - at, shape, r);
+                        fillMissing(*tail, x + from, side(from), to - from, shape, r, done + from - off);
                         at = to;
                     }
-                    if (play) keepOriginal(*tail, x + at, off + take - at, shape, r);
-                    else r.gapFilled += fillMissing(*tail, out + done, take, shape, r, done);
+                    if (play) keepOriginal(*tail, x + at, side(at), off + take - at, shape, r);
+                    else r.gapFilled += fillMissing(*tail, out + done, side(off), take, shape, r, done);
                 } else {
                     r.silent += tail->has && (!play || zeros) ? take : 0;
-                    if (play) shapePlayed(*tail, out + done, take, shape, r);
+                    if (play) shapePlayed(*tail, out + done, r.stereo ? right + done : nullptr, take, shape, r);
                     else tail->gap = true;
                 }
             }
@@ -438,7 +463,7 @@ public:
     // It is faded in, with concealment on out of the sound before it.
     static void jump(Tail& t, Shape shape) noexcept {
         if (shape.conceal && t.has && !t.missing) {
-            t.fill.begin(shape.conceal, t.last);
+            beginFill(t, shape, t.stereo);
             t.missing = true;
         }
         t.gap = true;
@@ -449,18 +474,27 @@ public:
     U consumed() const noexcept { return consumed_.load(std::memory_order_acquire); }
 
 private:
-    static void shapePlayed(Tail& t, float* x, std::size_t take, Shape shape, Read& r) noexcept {
+    // `y`: the right side of a stereo participant, else null (BL-015). Both
+    // sides are treated at the same frames, for the same time.
+    static void beginFill(Tail& t, Shape shape, bool two) noexcept {
+        if (two) Concealer::begin(t.fill, t.fillRight, shape.conceal, t.last, t.lastRight);
+        else t.fill.begin(shape.conceal, t.last);
+    }
+    static void shapePlayed(Tail& t, float* x, float* y, std::size_t take, Shape shape, Read& r) noexcept {
         if (t.gap) {
             t.gap = false;
             t.rampLeft = shape.ramp;
             r.ramps += shape.ramp > 0;
         }
-        for (std::size_t i = 0; i < take && t.rampLeft; ++i, --t.rampLeft)
-            x[i] *= float(shape.ramp - t.rampLeft + 1) / float(shape.ramp);
+        for (std::size_t i = 0; i < take && t.rampLeft; ++i, --t.rampLeft) {
+            const float w = float(shape.ramp - t.rampLeft + 1) / float(shape.ramp);
+            x[i] *= w;
+            if (y) y[i] *= w;
+        }
         t.has = true;
     }
     // BL-014, concealment on.
-    static void keepOriginal(Tail& t, float* x, std::size_t n, Shape shape, Read& r) noexcept {
+    static void keepOriginal(Tail& t, float* x, float* y, std::size_t n, Shape shape, Read& r) noexcept {
         if (!n) return;
         if (t.missing) {
             t.missing = false;
@@ -475,26 +509,36 @@ private:
             if (t.cross) w = Concealer::bend(w);
             t.fill.original(x[i], w);  // before the cross-fade changes it
             x[i] = x[i] * w + t.fill.next() * (1.f - w);
+            if (!y) continue;
+            t.fillRight.original(y[i], w);
+            y[i] = y[i] * w + t.fillRight.next() * (1.f - w);
         }
+        for (std::size_t j = i; y && j < n; ++j) t.fillRight.original(y[j]);
         for (; i < n; ++i) t.fill.original(x[i]);
         t.last = x[n - 1];
+        if (y) t.lastRight = y[n - 1];
     }
     // Returns how many frames were filled.
-    static std::size_t fillMissing(Tail& t, float* x, std::size_t n, Shape shape, Read& r, std::size_t at) noexcept {  // at: in this read
+    static std::size_t fillMissing(Tail& t, float* x, float* y, std::size_t n, Shape shape, Read& r, std::size_t at) noexcept {  // at: in this read
         if (!n) return 0;
-        if (!t.missing && t.has) t.fill.begin(shape.conceal, t.last);
+        if (!t.missing && t.has) beginFill(t, shape, y != nullptr);  // y, too: a mono stream just begun after a stereo one
         t.missing = true;
         std::size_t sounding = 0;
         for (std::size_t i = 0; i < n; ++i) {
-            if (shape.marks && shape.marks[at + i] & mute) t.fill.stop();
+            if (shape.marks && shape.marks[at + i] & mute) { t.fill.stop(); t.fillRight.stop(); }
             if (t.fill.active()) {
                 ++sounding;
                 if (shape.marks) shape.marks[at + i] |= filled;
             }
             x[i] = t.fill.next();
+            if (y) y[i] = t.fillRight.next();
         }
         t.fill.missing(n, sounding);
         t.last = x[n - 1];
+        if (y) {
+            t.fillRight.missing(n, sounding);
+            t.lastRight = y[n - 1];
+        }
         r.concealed += sounding;
         r.silent += t.has ? n - sounding : 0;
         return sounding;
@@ -502,7 +546,8 @@ private:
     static U word(U b, U inc, U state) noexcept { return ((inc & 0xFFFF) << 48) | ((b & blockMask) << 2) | state; }
     struct Slot {
         std::atomic<U> word{};
-        std::array<float, maxFrames> pcm{};
+        std::array<float, maxFrames> pcm{}, right{};  // BL-015: right: only if stereo
+        bool stereo{};
         bool playing{};  // written before the release store of `ready`
         Shortage why{};  // !playing: what the stream lacked
         bool zeroed{};   // a lost block
@@ -666,6 +711,13 @@ struct P2Config {
     U seed{1001};             // ident seed (synthetic input)
     float amp{0.1f};          // synthetic level (linear; 0.1 = -20 dBFS peak)
     double hz{375};           // tone frequency
+    // BL-015 (docs/STEREO_BL015.md): channels this participant sends, 1 (the
+    // default) or 2. Two go in one AOO stream, interleaved in the same blocks:
+    // one sequence, one loss, one time for both. What a peer sends is told by
+    // its stream, and heard as it is, whatever this engine sends. A device
+    // with one input is sent as the same sound on both sides.
+    unsigned sendChannels{1};
+    static constexpr U rightSeed = 500009;  // synthetic ident input: seed of the right side - seed
     // Research comparison only: tag spacing at the nominal rate (no fitted
     // rate). Default: the fitted device rate.
     bool nominalTags{false};
@@ -977,7 +1029,8 @@ inline std::string optionsText(const P2Config& c) {
            std::to_string(std::min(c.txLateBlocks, c.lead)) + " hold_ms=" + std::to_string(c.recovery.supplyHoldMs) +
            " trim=" + std::to_string(int(c.trimStart)) + " refill=" + std::to_string(int(c.steadyRefill)) +
            " slack_peer=" + std::to_string(int(c.slackPerPeer)) + " resend=" + std::to_string(c.aooResendLimit) +
-           " conceal=" + std::to_string(int(c.recovery.conceal)) + " adapt=" + c.adaptive.text() + " skip=" + std::to_string(int(c.recovery.skipStall));
+           " conceal=" + std::to_string(int(c.recovery.conceal)) + " adapt=" + c.adaptive.text() + " skip=" + std::to_string(int(c.recovery.skipStall)) +
+           " stereo=" + std::to_string(int(c.sendChannels == 2));
 }
 
 // Lock-free counters: one writer each, read by the owner.
@@ -1265,6 +1318,7 @@ public:
           slots_(std::make_unique<std::array<Slot, maxPeers>>()) {
         cfg_.block = std::clamp<unsigned>(cfg_.block, 16, unsigned(maxFrames));
         cfg_.lead = std::max(1u, cfg_.lead);
+        cfg_.sendChannels = std::clamp(cfg_.sendChannels, 1u, 2u);
         cfg_.peers = std::clamp<unsigned>(cfg_.peers, 1, unsigned(maxPeers));
         cfg_.recovery.rampFrames = std::min(cfg_.recovery.rampFrames, cfg_.block);
         cfg_.recovery.concealFrames = std::clamp(cfg_.recovery.concealFrames, 1u, Concealer::longest);
@@ -1368,6 +1422,13 @@ public:
     U peerId(unsigned slot) const noexcept { return slot < maxPeers ? (*slots_)[slot].peerId : 0; }
     const PeerStats& peerStats(unsigned slot) const noexcept { return (*slots_)[slot % maxPeers].stats; }
     unsigned peerSlots() const noexcept { return cfg_.peers; }
+    // BL-015: channels of the participant's stream (1 or 2), 0: not known yet.
+    unsigned peerChannels(unsigned slot) const noexcept {
+        if (slot >= maxPeers || peerState(slot) != PeerState::active) return 0;
+        const auto& sl = (*slots_)[slot];
+        const U v = sl.channelsSeen.load(std::memory_order_acquire);
+        return (v >> 2) == (sl.ctl.load(std::memory_order_acquire) >> 2) ? unsigned(v & 3) : 0;
+    }
     // Stage 4.5.5e: the slot's stream state for its current participant
     // (vacant: absent; removing: retired; a state the RX worker published for
     // an earlier participant of the slot: absent).
@@ -1421,13 +1482,17 @@ public:
         return session_.submit(c);
     }
 
+    // BL-015, owner: P2Config::sendChannels from the next open() or restart()
+    // on. The peers follow by themselves: to them it is a new stream.
+    void setSendChannels(unsigned channels) noexcept { cfg_.sendChannels = std::clamp(channels, 1u, 2u); }
     // Owner. Opens the device (output locked) and sets up fresh AOO objects.
     // Workers are not started: start() (threads) or the step API (tests).
     OpenError open(const DeviceRequest& request) {
         if (running_) return OpenError::busy;
         freeAoo();
-        if (request.inputs > 0 && cfg_.input == InputSource::device) {
-            input_.configure(1);
+        const bool fromDevice = cfg_.input == InputSource::device;
+        input_.configure(cfg_.sendChannels == 2 && (!fromDevice || request.inputs == 2) ? 2 : 1);
+        if (request.inputs > 0 && fromDevice) {
             session_.setCapture(CaptureFeed{this, &P2Engine::captureThunk, nullptr, nullptr});
         } else {
             session_.setCapture(CaptureFeed{});
@@ -1589,8 +1654,9 @@ public:
                 // handled after it is stale and sent as zeros (never late PCM,
                 // except within the bound of the option txLateBlocks).
                 const double deadline = txClock_.timeUs(double(endFrame + big - cfg_.block));
-                float buf[maxFrames];
-                float* in[]{buf};
+                float buf[2][maxFrames];
+                float* in[]{buf[0], buf[1]};
+                const bool two = input_.channels() == 2;
                 U token{};
                 input_.pull(in, cfg_.block, &token);
                 const U now = clock_.now(clock_.data);
@@ -1603,12 +1669,12 @@ public:
                     if (by > stats_.txLateMaxUs.load(std::memory_order_relaxed)) stats_.txLateMaxUs.store(by, std::memory_order_relaxed);
                     stats_.txLateSent.fetch_add(on, std::memory_order_relaxed);
                 }
-                if (!on) std::fill(buf, buf + cfg_.block, 0.f);
+                for (int c = 0; !on && c < 1 + two; ++c) std::fill(in[c], in[c] + cfg_.block, 0.f);
                 stats_.txLate.fetch_add(late, std::memory_order_relaxed);
                 stats_.txZero.fetch_add(!on, std::memory_order_relaxed);
                 const double tagUs = txAxis_.tag(txClock_.timeUs(double(s * cfg_.block)), double(cfg_.block), tagRate(txClock_));
                 const U tagNs = U(std::llround(tagUs * 1000.0));
-                const float* send[]{buf};
+                const float* send[]{buf[0], buf[two]};  // the source reads as many as it sends
                 // Encoded once; aoo_source_send sends the packet to every sink.
                 if (!aoo_source_process(src_, send, int32_t(cfg_.block), oscAt(tagNs)))
                     stats_.txEnqueueFail.fetch_add(1, std::memory_order_relaxed);
@@ -1805,6 +1871,8 @@ private:
         std::array<std::pair<int, int>, 8> holes{};  // BL-014: where they are, in frames from the start of the sink's next output
         unsigned holesN{};
         unsigned streams{};  // APR-006: how many the sender has started
+        bool stereo{};       // BL-015: its stream has two channels
+        std::atomic<U> channelsSeen{0};  // published: epoch << 2 | channels
         int32_t needSeq{};
         double needUs{}, marginMin{};
         U needSteps{}, marginTicks{};
@@ -2099,8 +2167,8 @@ private:
         sl.tagUs = tagUs;
         if (!sl.rxOn) return false;
         const U tag = oscAt(U(std::llround(tagUs * 1000.0)));
-        float pcm[maxFrames];
-        float* out[]{pcm};
+        float pcm[maxFrames], right[maxFrames];  // right: zeros of a mono stream
+        float* out[]{pcm, right};
         // APR-002 or BL-012 B3b, option on, a stream that has been out: the
         // settling resampling ratio must not end it again (cmake/AooPatch.cmake).
         // BL-027, option on: nor may it interrupt one that plays steadily.
@@ -2131,7 +2199,9 @@ private:
             sl.occRef = sl.occGoal = -1;
             forgetHeadroom(sl);
         }
+        const unsigned streams = sl.streams;
         aoo_sink_handle_events(sl.sink, &P2Engine::sinkEvents, &sl);
+        if (sl.streams != streams) readFormat(sl);  // before a block of it is handed on
         float fill = -1.f;
         if (sl.srcId >= 0) {  // 4.5.5f: buffer occupancy (RX worker only; not the device callback)
             if (aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_buffer_fill_ratio, &fill, sizeof(fill))) {
@@ -2189,7 +2259,8 @@ private:
             }
             heard = playing && part == Part::sound;
         }
-        const auto w = sl.queue.write(sl.k + cfg_.lead + sl.extra, pcm, heard, sl.rxSeen, &ahead, why, zeroed && heard, heard ? holes : Holes{}, sl.streams);
+        const auto w = sl.queue.write(sl.k + cfg_.lead + sl.extra, pcm, heard, sl.rxSeen, &ahead, why, zeroed && heard, heard ? holes : Holes{}, sl.streams,
+                                      heard && sl.stereo ? right : nullptr);
         if (w == FrameQueue::Write::ok) {
             sl.stats.aheadSum.fetch_add(ahead, std::memory_order_relaxed);
             sl.stats.aheadN.fetch_add(1, std::memory_order_relaxed);
@@ -2357,6 +2428,13 @@ private:
         for (unsigned i = 0; i < sl.holesN; ++i) n += std::max(0, sl.holes[i].second - 1 - std::max(0, sl.holes[i].first + 1));
         return n;
     }
+    // BL-015: the channels of the stream that has begun. More than two: the first two.
+    void readFormat(Slot& sl) noexcept {
+        aoo_format_storage f{};
+        if (sl.srcId < 0 || !aoo_sink_get_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_format, &f, sizeof(f))) return;
+        sl.stereo = f.header.nchannels >= 2;
+        sl.channelsSeen.store((sl.rxSeen << 2) | (sl.stereo ? 2u : 1u), std::memory_order_release);
+    }
     void countCost(U since) noexcept {
         const U cost = clock_.now(clock_.data) - since;
         stats_.rxTickSumUs.fetch_add(cost, std::memory_order_relaxed);
@@ -2418,6 +2496,7 @@ private:
             sl.resetDone = false;
             sl.okRun = 0;
             sl.srcId = -1;
+            sl.stereo = false;
             sl.newest = sl.missTo = sl.held = -1;
             sl.holding = false;
             sl.lagWas = 0;
@@ -3145,7 +3224,7 @@ private:
         sl.sink = aoo_sink_new(cfg_.aooId);
         if (!sl.sink) return false;
         int dyn = 1;
-        return aoo_sink_setup(sl.sink, int32_t(rate_), int32_t(cfg_.block), 1) &&
+        return aoo_sink_setup(sl.sink, int32_t(rate_), int32_t(cfg_.block), 2) &&
                aoo_sink_set_buffersize(sl.sink, cfg_.aooBufferMs) &&
                aoo_sink_set_option(sl.sink, aoo_opt_dynamic_resampling, &dyn, sizeof(dyn)) &&
                aoo_sink_set_option(sl.sink, aoo_opt_resend_limit, &resendLimit_, sizeof(resendLimit_)) &&
@@ -3161,12 +3240,16 @@ private:
         aoo_format_pcm f{};
         f.header.codec = AOO_CODEC_PCM;
         f.header.samplerate = int32_t(rate_);
-        f.header.nchannels = 1;
+        const int32_t channels = int32_t(cfg_.sendChannels);
+        // BL-015: a block of up to 256 frames stays one datagram. In two, either
+        // one lost is the block lost, and the receiver counts datagrams as blocks.
+        const int32_t datagram = channels == 2 ? 1200 : 600;
+        f.header.nchannels = channels;
         f.header.blocksize = int32_t(cfg_.block);
         f.bitdepth = AOO_PCM_INT16;
         int dyn = 1;
-        if (!(aoo_source_setup(src_, int32_t(rate_), int32_t(cfg_.block), 1) && aoo_source_set_format(src_, &f.header) &&
-              aoo_source_set_option(src_, aoo_opt_dynamic_resampling, &dyn, sizeof(dyn)) && aoo_source_set_packetsize(src_, 600)))
+        if (!(aoo_source_setup(src_, int32_t(rate_), int32_t(cfg_.block), channels) && aoo_source_set_format(src_, &f.header) &&
+              aoo_source_set_option(src_, aoo_opt_dynamic_resampling, &dyn, sizeof(dyn)) && aoo_source_set_packetsize(src_, datagram)))
             return false;
         for (unsigned i = 0; i < cfg_.peers; ++i) {
             auto& sl = (*slots_)[i];
@@ -3428,12 +3511,12 @@ private:
             auto& sl = (*slots_)[i];
             float* plane = packet.planes[i].data();
             const U c = sl.ctl.load(std::memory_order_acquire);
-            packet.ready[i] = false;
+            packet.ready[i] = packet.stereo[i] = false;
             packet.who[i] = 0;
             settle(sl);
-            if (!open) sl.tail.fill.reset();  // APR-006: nothing played before a Stop, lock or fault is used after it
+            if (!open) sl.tail.forget();  // APR-006: nothing played before a Stop, lock or fault is used after it
             if (PeerState(c & 3) != PeerState::active) {
-                sl.tail.fill.reset();
+                sl.tail.forget();
                 endOutage(sl, Outage::Result::left, first);
                 std::fill(plane, plane + n, 0.f);
                 sl.queue.skip(pos + n);
@@ -3449,7 +3532,7 @@ private:
             const bool sounded = sl.tail.has && !sl.tail.gap;
             FrameQueue::Read r{};
             if (skip == Skip::cut || skip == Skip::wait) {  // cut: too long for sound to go on without a Recover
-                sl.tail.fill.reset();
+                sl.tail.forget();
                 sl.tail.gap = sl.tail.missing = true;
                 std::fill(plane, plane + n, 0.f);
                 sl.queue.skip(skip == Skip::wait ? pos : pos + n);
@@ -3457,7 +3540,7 @@ private:
                 r.silent = sl.tail.has ? n : 0;
             } else {
                 if (skip == Skip::jump) FrameQueue::jump(sl.tail, shape);
-                r = sl.queue.read(pos, n, plane, c >> 2, &sl.tail, shape);
+                r = sl.queue.read(pos, n, plane, c >> 2, &sl.tail, shape, packet.right[i].data());
                 // The log is in device frames, like all else that is told of the output.
                 if (r.gapAt != FrameQueue::Read::none) r.gapAt = r.gapAt - pos + first;
                 if (r.backAt != FrameQueue::Read::none) r.backAt = r.backAt - pos + first;
@@ -3466,7 +3549,7 @@ private:
                 r.gapAt = first;
                 r.why = Shortage::notWritten;
             }
-            if (!open) sl.tail.fill.reset();  // nor what is not (fully) heard now
+            if (!open) sl.tail.forget();  // nor what is not (fully) heard now
             // The slot changed while it was read (removed and reused within
             // one callback): play nothing from it this callback.
             if (sl.ctl.load(std::memory_order_acquire) != c) {
@@ -3478,6 +3561,7 @@ private:
             // Concealment alone: the core mixes it beside a ready participant
             // or into a held output (APR-006), and else drops it.
             packet.fill[i] = packet.ready[i] ? 0 : r.concealed;
+            packet.stereo[i] = r.stereo;
             packet.who[i] = who;  // a new participant gets a fresh core source (VirtualDevice::renew)
             anyReady |= packet.ready[i];
             // APR-002: out for no longer than a hold may last. A stream that
@@ -3522,7 +3606,8 @@ private:
     // Synthetic input (no capture endpoint): generated on the device thread
     // at the device's pace, so it has the device clock like captured input.
     void synth(std::size_t n) noexcept {
-        float buf[maxFrames];
+        float buf[maxFrames], right[maxFrames];
+        const bool two = input_.channels() == 2;
         for (std::size_t i = 0; i < n; ++i) {
             const U f = synthFrame_ + i;
             float v = 0.f;
@@ -3530,10 +3615,11 @@ private:
             else if (cfg_.input == InputSource::tone)
                 v = float(cfg_.amp * std::sin(2 * 3.14159265358979323846 * cfg_.hz * double(f % 48000) / 48000.0));
             buf[i] = v;
+            if (two) right[i] = cfg_.input == InputSource::ident ? trace::ident(cfg_.seed + P2Config::rightSeed, f, cfg_.amp) : v;
         }
         synthFrame_ += n;
-        const float* ins[]{buf};
-        capture(ins, 1, n);
+        const float* ins[]{buf, right};
+        capture(ins, two ? 2 : 1, n);
     }
     static void resetThunk(void* p) noexcept { static_cast<P2Engine*>(p)->resetDevice(); }
     void resetDevice() noexcept {  // DeviceSession::open, callbacks quiescent

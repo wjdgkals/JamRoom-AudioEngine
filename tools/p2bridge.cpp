@@ -328,7 +328,7 @@ static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp
         }
         if (!aOpen) {
             if (!A.host->outputs().empty()) {
-                const auto e = A.eng->open(DeviceRequest{br::HostBackend::kName, 48000, 0, 0, 1, 0, ""});
+                const auto e = A.eng->open(DeviceRequest{br::HostBackend::kName, 48000, 0, 0, int(cfg.sendChannels), 0, ""});
                 if (e == OpenError::none) {
                     A.eng->start();
                     aOpen = true;
@@ -476,6 +476,7 @@ int main(int argc, char** argv) {
         else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());  // 0 off, 1 guard (before APR-003), 3 measured dose (default)
         else if (k == "hold_ms") cfg.recovery.supplyHoldMs = unsigned(std::atoi(v.c_str()));  // APR-002 research, 0: off
         else if (k == "skip") cfg.recovery.skipStall = v == "1";  // BL-022 research: after a stall of the own device go on with the sound of now
+        else if (k == "stereo") cfg.sendChannels = v == "1" ? 2 : 1;  // BL-015: everyone sends two channels (the same signal on both)
         else if (k == "conceal") cfg.recovery.conceal = v == "1";  // BL-014 research
         else if (k == "refill") cfg.steadyRefill = v == "1";  // BL-027 (default 1, APR-004): no false underrun while playing
         else if (k == "trim") cfg.trimStart = v == "1";  // BL-012 B3 research: drop a start surplus block while the output is locked
@@ -553,7 +554,7 @@ int main(int argc, char** argv) {
     if (!A.eng->connect(*B.eng) || !B.eng->connect(*A.eng)) { std::fprintf(stderr, "loopback setup failed\n"); return 2; }
     const U t0 = steadyUs(nullptr), t0Bridge = br::nowUs();
     for (auto* s : S) {
-        const DeviceRequest req{s == &A && bridge ? br::HostBackend::kName : "virtual", 48000, 0, 0, 1, 0, ""};
+        const DeviceRequest req{s == &A && bridge ? br::HostBackend::kName : "virtual", 48000, 0, 0, s == &A && bridge ? int(cfg.sendChannels) : 1, 0, ""};
         if (s == &A && bridge)  // the plugin needs a moment to beat (it was activated above)
             for (int k = 0; k < 100 && !br::pluginAlive(*bodyMap.get(), br::nowUs()); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         const auto e = s->eng->open(req);

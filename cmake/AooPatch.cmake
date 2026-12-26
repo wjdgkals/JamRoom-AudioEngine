@@ -92,6 +92,11 @@
 # how many frames of the sender must wait before a missing block is asked for
 # (at least one block, at most AOO's own 3; 0: always 3).
 #
+# BL-015, sink.cpp: the channel a packet says its sound starts at comes from the
+# network and was checked against the upper bound only: a negative one wrote
+# before the sink's buffer. And the fill ratio above counts whole frames, so that
+# a stereo stream is controlled exactly as a mono one.
+#
 # The fetched tree stays as verified by its manifest; the patched copy of
 # source.cpp is written to the build tree and compiled instead. The
 # configure fails if the original text is not found exactly once.
@@ -128,7 +133,7 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     set(src "${aoo_dir}/lib/src/sink.cpp")
     file(READ "${src}" text)
     set(old "ratio = (audioqueue_.read_available() * audioqueue_.blocksize()) / (float)audioqueue_.capacity();")
-    set(new "ratio = ((blockqueue_.size() + audioqueue_.read_available()) * audioqueue_.blocksize() + resampler_.read_available()) / (float)audioqueue_.capacity();")
+    set(new "ratio = ((blockqueue_.size() + audioqueue_.read_available()) * audioqueue_.blocksize() + resampler_.read_available() / std::max(1, (int)decoder_->nchannels()) * std::max(1, (int)decoder_->nchannels())) / (float)audioqueue_.capacity();")
     string(FIND "${text}" "${old}" first)
     string(FIND "${text}" "${old}" last REVERSE)
     if(first EQUAL -1 OR NOT first EQUAL last)
@@ -238,6 +243,7 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     jae_aoo_replace("    double error;\n    auto state = timer_.update(t, error);\n    \n   \n    if (state == timer::state::reset){"
                     "    double error;\n    auto state = jamroomAgain ? timer::state::ok : timer_.update(t, error); // JamRoom BL-013\n    if (jamroomAgain) {} else if (state == timer::state::reset){")
     jae_aoo_replace("if (blockqueue_.size() < AOO_BLOCKQUEUE_CHECK_THRESHOLD){" "if (blockqueue_.size() < (jamroomHooks && jamroomHooks->after ? std::max(1, std::min(AOO_BLOCKQUEUE_CHECK_THRESHOLD, jamroomHooks->after / std::max(1, (int)decoder_->blocksize()))) : AOO_BLOCKQUEUE_CHECK_THRESHOLD)){ // JamRoom BL-013 C4")
+    jae_aoo_replace("            if (chn < s.nchannels()){\n" "            if (chn >= 0 && chn < s.nchannels()){ // JamRoom BL-015\n")
     jae_aoo_replace("blockqueue_.resize(nbuffers + 8);" "blockqueue_.resize(nbuffers + 8 + jamroomRoom); // JamRoom BL-013:")
     # The switches: before the function that uses them, outside any namespace.
     string(PREPEND text "#include \"JamroomAoo.hpp\"\nstatic constexpr int32_t jamroomMark = 1 << 20; // JamRoom APR-005\nstatic thread_local int jamroomHoles = 0; // BL-014\nstatic thread_local JamroomHole jamroomHole[jamroomHolesMax];\nstatic int32_t jamroomTake(int32_t channel, int32_t at, double frames) noexcept { if (channel < jamroomMark) return channel; if (jamroomHoles < jamroomHolesMax) jamroomHole[jamroomHoles++] = { at, (int32_t)(frames + 0.5) }; return channel - jamroomMark; }\nint jamroom_aoo_holes(const JamroomHole** first) noexcept { const int n = jamroomHoles; *first = jamroomHole; jamroomHoles = 0; return n; }\nstatic thread_local const JamroomResend* jamroomHooks = nullptr;\nvoid jamroom_aoo_resend(const JamroomResend* h) noexcept { jamroomHooks = h; }\nstatic bool jamroomMayAsk(int32_t seq) noexcept { return !jamroomHooks || jamroomHooks->may(jamroomHooks->data, seq); }\nstatic void jamroomAsked(int32_t seq) noexcept { if (jamroomHooks) jamroomHooks->asked(jamroomHooks->data, seq); }\n")

@@ -5,6 +5,7 @@
 //   drums      drums, cymbals and a kit with a band, the same way
 //   callbacks  the same output for every callback size, holes at any offset
 //   limits     length, level, silence, and a new participant
+//   stereo     two sides, filled together (BL-015)
 #include "P2Engine.hpp"
 
 #include <cstdio>
@@ -409,6 +410,98 @@ void limits() {
         expect(peak == 0, "limits: what was played before an interruption is not used after it");
     }
 }
+
+// BL-015. Lost ranges of a stream with two sides, read in callbacks of `size`.
+struct Sides { std::vector<float> left, right; U filled{}; bool stereo{true}; };
+Sides playSides(const std::vector<float>& l, const std::vector<float>& r, const std::vector<Lost>& lost, unsigned block, unsigned size, FrameQueue::Shape shape) {
+    auto q = std::make_unique<FrameQueue>();
+    q->reset(block);
+    auto tail = std::make_unique<FrameQueue::Tail>();
+    std::vector<float> a = l, b = r;
+    for (const auto& x : lost) { std::fill(a.begin() + long(x.from), a.begin() + long(x.to), 0.f); std::fill(b.begin() + long(x.from), b.begin() + long(x.to), 0.f); }
+    Sides y;
+    y.left.resize(l.size());
+    y.right.resize(l.size());
+    U written = 0;
+    for (std::size_t pos = 0; pos + 1024 <= l.size(); pos += size) {
+        while (written * block < pos + size) {
+            const std::size_t at = written * block, end = at + block;
+            Holes holes{};
+            for (const auto& x : lost) if (x.from < end && x.to > at) holes.add(int(std::max(x.from, at) - at), int(std::min(x.to, end) - at));
+            q->write(written++, a.data() + at, true, 0, nullptr, Shortage::data, false, holes, 1, b.data() + at);
+        }
+        const auto res = q->read(pos, size, y.left.data() + pos, 0, tail.get(), shape, y.right.data() + pos);
+        y.filled += res.concealed;
+        y.stereo &= res.stereo;
+    }
+    return y;
+}
+void stereo() {
+    const std::size_t frames = 48000 * 4;
+    const auto one = instrument(0, frames), other = instrument(5, frames), beat = kit(5, frames);
+    const std::vector<float> none(frames, 0.f);
+    std::vector<float> minus(frames), small(frames);
+    for (std::size_t i = 0; i < frames; ++i) { minus[i] = -one[i]; small[i] = other[i] / 16; }
+    for (const unsigned block : {64u, 256u}) {
+        const std::string n = "stereo " + std::to_string(block) + ": ";
+        const auto lost = losses(frames, block, block / 3, 20, 5);
+        const auto mono = [&](const std::vector<float>& x) { return play(x, lost, block, {block}, {64, 480}); };
+        const auto error = [&](const std::vector<float>& x, const std::vector<float>& y) {
+            double e = 0, s = 1e-12;
+            for (const auto& l : lost) for (std::size_t i = l.from; i < std::min(l.to + 64, frames - 1024); ++i) { e += (double(y[i]) - double(x[i])) * (double(y[i]) - double(x[i])); s += double(x[i]) * double(x[i]); }
+            return 10 * std::log10(e / s);
+        };
+        // One sound on both sides, in phase or not, and on one side alone: as in mono.
+        const auto same = playSides(one, one, lost, block, block, {64, 480});
+        expect(same.stereo && same.filled > 0 && same.left == same.right && same.left == mono(one), n + "the same sound on both sides is filled as in mono");
+        const auto apart = playSides(one, minus, lost, block, block, {64, 480});
+        bool opposite = true;
+        for (std::size_t i = 0; i < frames; ++i) opposite &= apart.right[i] == -apart.left[i];
+        expect(opposite && apart.left == mono(one), n + "out of phase it stays out of phase");
+        for (const bool right : {false, true}) {
+            const auto x = right ? playSides(none, beat, lost, block, block, {64, 480}) : playSides(beat, none, lost, block, block, {64, 480});
+            expect((right ? x.left : x.right) == none && (right ? x.right : x.left) == mono(beat), n + (right ? "left" : "right") + " silent: exactly silent, the other as in mono");
+        }
+        // Two sounds: neither is farther from its original than silence is.
+        for (const auto* second : std::initializer_list<const std::vector<float>*>{&other, &small, &beat}) {
+            const auto x = playSides(one, *second, lost, block, block, {64, 480}), y = playSides(one, *second, lost, block, block, {64, 0});
+            const double l = error(one, x.left), r = error(*second, x.right), l0 = error(one, y.left), r0 = error(*second, y.right);
+            const std::string what = n + (second == &beat ? "guitar and drums" : second == &small ? "guitar and a quiet voice" : "guitar and voice");
+            std::printf("INFO %s: error left %.1f (silence %.1f), right %.1f (%.1f) dB\n", what.c_str(), l, l0, r, r0);
+            expect(l < l0 && r < r0 + 0.5, what + ": no farther from the originals than silence");
+        }
+        // In other callbacks the same.
+        const auto cut = playSides(one, other, lost, block, 96, {64, 480}), whole = playSides(one, other, lost, block, block, {64, 480});
+        const auto until = [&](const std::vector<float>& v) { return std::vector<float>(v.begin(), v.end() - 2048); };
+        expect(until(cut.left) == until(whole.left) && until(cut.right) == until(whole.right), n + "whatever the callbacks");
+    }
+    // A stream of one kind after one of the other, within one callback, a hole
+    // in each: the right side is that of the frame it stands beside.
+    for (const bool first : {false, true})
+        for (const unsigned conceal : {0u, 480u}) {
+            auto q = std::make_unique<FrameQueue>();
+            q->reset(64);
+            auto tail = std::make_unique<FrameQueue::Tail>();
+            const std::string n = std::string("stereo, ") + (first ? "then mono" : "after mono") + (conceal ? ", filled: " : ": ");
+            std::vector<float> l(1024), r(1024, 7.f);
+            bool good = true, told = true;
+            for (U b = 0; b < 32; ++b) {
+                const bool two = (b < 9) == first, there = b != 5 && b != 14;
+                const std::vector<float> x(64, 0.1f), y(64, -0.2f);
+                (void)q->write(b, x.data(), there, 0, nullptr, Shortage::data, false, Holes{}, b < 9 ? 1u : 2u, two && there ? y.data() : nullptr);
+                if (b % 8 != 7) continue;
+                const auto res = q->read((b - 7) * 64, 512, l.data(), 0, tail.get(), {64, conceal}, r.data());
+                told &= res.stereo == (b == 15 || (b < 9) == first);
+                for (unsigned i = 0; i < 512; ++i) {
+                    const U at = b - 7 + i / 64;
+                    const float right = res.stereo ? r[i] : l[i], want = (at < 9) == first ? -2 * l[i] : l[i];
+                    good &= std::fabs(right - want) < 1e-6f && std::fabs(l[i]) <= 0.1f + 1e-6f;
+                }
+            }
+            expect(told, n + "stereo is told of a callback that has any");
+            expect(good, n + "each frame has its own right side");
+        }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -417,6 +510,7 @@ int main(int argc, char** argv) {
     if (s == "drums" || s.empty()) drums();
     if (s == "callbacks" || s.empty()) callbacks();
     if (s == "limits" || s.empty()) limits();
+    if (s == "stereo" || s.empty()) stereo();
     std::printf("SUMMARY failures=%d\n", failures);
     return failures ? 1 : 0;
 }

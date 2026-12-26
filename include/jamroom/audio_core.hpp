@@ -45,6 +45,10 @@ struct SourceBlock {
     // source, or while the output is held (APR-006); it never counts as ready,
     // opens the output or keeps it open.
     std::size_t filled{};
+    // BL-015: a stereo source's right plane; `mono` is then its left one. The
+    // mix pan is a balance: it takes from the far side only, and nothing of
+    // one side is ever heard on the other. Null: a mono source.
+    const float* right{};
 };
 
 struct SourceBlockView { const SourceBlock* data{}; std::size_t count{}; };

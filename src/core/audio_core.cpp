@@ -60,6 +60,9 @@ bool safeOutput(StereoOutputView out, SourceBlockView sources,
         AddressRange samples;
         if (!makeRange(input.mono, input.frames, sizeof(float), samples)
             || touchesOutput(samples) || overlaps(samples, scratch) || overlaps(samples, state)) return false;
+        if (!input.right) continue; // BL-015
+        if (!makeRange(input.right, input.frames, sizeof(float), samples)
+            || touchesOutput(samples) || overlaps(samples, scratch) || overlaps(samples, state)) return false;
     }
     return true;
 }
@@ -233,7 +236,8 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         double energy = 0.0;
         const auto& mix = slot.target;
         const float gain = mix.muted ? 0.0f : mix.gain;
-        const float law = slot.centerPanLaw + std::abs(mix.pan) * (1.0f - slot.centerPanLaw);
+        const bool stereo = source->right != nullptr;
+        const float law = stereo ? 1.0f : slot.centerPanLaw + std::abs(mix.pan) * (1.0f - slot.centerPanLaw);
         const float targetLeft = gain * law * (1.0f - std::max(0.0f, mix.pan));
         const float targetRight = gain * law * (1.0f + std::min(0.0f, mix.pan));
         const float frames = static_cast<float>(stamp.frames);
@@ -244,18 +248,20 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
             std::fill_n(tapRight.begin(), stamp.frames, 0.0f);
         }
         for (std::size_t sample = 0; sample < stamp.frames; ++sample) {
-            const float input = source->mono[sample];
-            if (!std::isfinite(input)) {
-                ++meter.nonFiniteSamples;
-                continue;
-            }
-            energy += double(input) * input;
-            meter.peak = std::max(meter.peak, std::abs(input));
+            float inputLeft = source->mono[sample], inputRight = stereo ? source->right[sample] : inputLeft;
+            const bool leftOk = std::isfinite(inputLeft), rightOk = stereo ? std::isfinite(inputRight) : leftOk;
+            meter.nonFiniteSamples += std::size_t(!leftOk) + std::size_t(stereo && !rightOk);
+            if (!leftOk && !rightOk) continue;
+            if (!leftOk) inputLeft = 0.0f;
+            if (!rightOk) inputRight = 0.0f;
+            energy += double(inputLeft) * inputLeft;
+            if (stereo) energy += double(inputRight) * inputRight;
+            meter.peak = std::max({meter.peak, std::abs(inputLeft), std::abs(inputRight)});
             const float ratio = static_cast<float>(sample + 1) / frames;
             const float leftGain = std::clamp(slot.previousLeft + (targetLeft - slot.previousLeft) * ratio, 0.0f, 1.0f);
             const float rightGain = std::clamp(slot.previousRight + (targetRight - slot.previousRight) * ratio, 0.0f, 1.0f);
-            const float l = input * leftGain;
-            const float r = input * rightGain;
+            const float l = inputLeft * leftGain;
+            const float r = inputRight * rightGain;
             if (hooks.tap.read) {
                 tapLeft[sample] = l;
                 tapRight[sample] = r;
@@ -266,8 +272,9 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         }
         if (hooks.tap.read)
             hooks.tap.read(hooks.tap.data, meter.source, tapLeft.data(), tapRight.data(), stamp.frames);
-        meter.rms = static_cast<float>(std::sqrt(energy / stamp.frames));
-        if (meter.nonFiniteSamples == stamp.frames) {
+        const std::size_t samples = stamp.frames * (stereo ? 2 : 1);
+        meter.rms = static_cast<float>(std::sqrt(energy / double(samples)));
+        if (meter.nonFiniteSamples == samples) {
             slot.previousLeft = slot.previousRight = 0.0f;
             ++report.missingSources;
             continue;

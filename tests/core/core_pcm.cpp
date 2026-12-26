@@ -373,6 +373,66 @@ void supplyHold() {
     CHECK(lose(out) == BlockStatus::noReadySources && play() == BlockStatus::locked);
 }
 
+// BL-015: a source with two sides. Beside a mono one it changes nothing of that.
+void stereo() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    {
+        Rig rig;
+        const auto two = rig.core.registerMono(0.5f), one = rig.core.registerMono(1.0f);
+        const float l[4]{0.25f, 0.25f, 0.25f, 0.25f}, r[4]{-0.125f, -0.125f, -0.125f, -0.125f}, m[4]{0.0625f, 0.0625f, 0.0625f, 0.0625f}, none[4]{};
+        const auto play = [&](const float* left, const float* right, float wantLeft, float wantRight, OutputControl c = {true}) {
+            const SourceBlock s[2]{{two, left, 4, true, 0, right}, {one, m, 4, true}};
+            const auto report = rig.push({s, 2}, 4, c);
+            CHECK(report.status == BlockStatus::rendered);
+            near(rig.left[3], wantLeft);
+            near(rig.right[3], wantRight);
+            return report;
+        };
+        // No centre law: at the centre each side is what it was.
+        const auto report = play(l, r, 0.3125f, -0.0625f, rig.recover());
+        CHECK(report.meters[two.slot].peak == 0.25f);
+        near(report.meters[two.slot].rms, std::sqrt((0.0625f + 0.015625f) / 2));
+        // Nothing of one side on the other.
+        play(l, none, 0.3125f, 0.0625f);
+        play(l, none, 0.3125f, 0.0625f);
+        for (int i = 0; i < 4; ++i) CHECK(rig.right[i] == 0.0625f);
+        play(none, r, 0.0625f, -0.0625f);
+        // The pan is a balance, ramped as for a mono source.
+        CHECK(rig.core.setMix(two, {1.f, 0.5f, false}));
+        play(l, r, 0.1875f, -0.0625f);
+        CHECK(rig.left[0] > rig.left[3]);
+        CHECK(rig.core.setMix(two, {0.5f, -1.f, false}));
+        play(l, r, 0.1875f, 0.0625f);
+        CHECK(rig.core.setMix(two, {1.f, 0.f, true}));
+        play(l, r, 0.0625f, 0.0625f);
+        CHECK(rig.core.setMix(two, {}));
+        play(l, r, 0.3125f, -0.0625f);
+        // The same source as mono again.
+        play(l, nullptr, 0.0625f + 0.125f, 0.0625f + 0.125f);
+        // Each side has its own samples that are none.
+        const float bad[4]{nan, 0.25f, nan, 0.25f}, worse[4]{nan, nan, nan, nan};
+        play(l, r, 0.3125f, -0.0625f);
+        CHECK(play(bad, r, 0.3125f, -0.0625f).meters[two.slot].nonFiniteSamples == 2);
+        CHECK(rig.left[0] == 0.0625f && rig.right[0] == -0.0625f);
+        CHECK(play(l, worse, 0.3125f, 0.0625f).meters[two.slot].ready);
+        CHECK(!play(worse, worse, 0.0625f, 0.0625f).meters[two.slot].ready);
+        // The ceiling holds on each side alone.
+        const float loud[4]{9.f, 9.f, 9.f, 9.f};
+        play(l, r, 0.3125f, -0.0625f);
+        play(l, r, 0.3125f, -0.0625f);
+        play(l, loud, 0.3125f, outputCeiling);
+        play(loud, r, outputCeiling, -0.0625f);
+    }
+    // The right plane is checked like the other one: not the output, not too long.
+    for (int side = 0; side < 2; ++side) {
+        Rig rig;
+        const auto id = rig.core.registerMono(1.0f);
+        const float l[4]{0.25f, 0.25f, 0.25f, 0.25f};
+        const SourceBlock s{id, l, 4, true, 0, (side ? rig.right : rig.left).data() + 2};
+        CHECK(rig.push({&s, 1}, 4, rig.recover()).status == BlockStatus::invalidView);
+    }
+}
+
 // APR-006: the first 6 frames of an outage may carry concealment.
 void supplyFill() {
     Rig rig;
@@ -489,6 +549,7 @@ int main(int argc, char** argv) {
     else if (name == "bounds") bounds();
     else if (name == "supply_hold") supplyHold();
     else if (name == "supply_fill") supplyFill();
+    else if (name == "stereo") stereo();
     else if (name == "no_allocation") noAllocation();
     else return 2;
 }

@@ -57,6 +57,7 @@ public:
     std::vector<unsigned> sizes{256};
     U seed{};
     float amp{0.05f};
+    std::function<float(U)> genRight;  // BL-015: second input (empty: identification noise of its own)
     std::function<float(U)> gen;  // 4.5.5f quality signals by input frame (empty: identification noise)
     U origin{};
     std::vector<float> left, right;  // as handed to the "driver", device frame index - base
@@ -85,7 +86,7 @@ public:
         unsigned cap = 0;
         for (auto n : sizes) cap = std::max(cap, n);
         a = {rate, int(cap), 2, true, r.inputs == 0};
-        a.inputs = r.inputs;
+        a.inputs = inputs_ = r.inputs;
         a.exactInputs = true;
         return true;
     }
@@ -107,6 +108,7 @@ public:
     }
     void stop() override {}
     void close() override { sink_ = nullptr; }
+    void setInputs(int n) { inputs_ = n; }  // of a DAW's track (else: open)
     void fail() { if (sink_) sink_->fault(DeviceFault::error); }  // APR-002: a driver error
     double ppmAt(double us) const {
         const double t = (us - double(g_t0)) / 1e6;
@@ -154,11 +156,12 @@ public:
             std::fabs(sched_.back().us + double(originFrame_ + pos_ - sched_.back().frame) * upf - exact_) > 0.5)
             sched_.push_back({originFrame_ + pos_, exact_, upf});
         const U globalFrame = originFrame_ + pos_;
-        float in[maxFrames], l[maxFrames], r[maxFrames];
+        float in[maxFrames], in2[maxFrames], l[maxFrames], r[maxFrames];
         for (unsigned i = 0; i < n; ++i) in[i] = gen ? gen(inFrame_ + i) : trace::ident(seed, inFrame_ + i, amp);
+        for (unsigned i = 0; inputs_ == 2 && i < n; ++i) in2[i] = genRight ? genRight(inFrame_ + i) : trace::ident(seed + P2Config::rightSeed, inFrame_ + i, amp);
         inFrame_ += n;
-        const float* ins[]{in};
-        sink_->capture(ins, 1, int(n));
+        const float* ins[]{in, in2};
+        sink_->capture(ins, inputs_, int(n));
         for (unsigned i = 0; i < n; ++i) l[i] = r[i] = 7.f;
         float* outs[]{l, r};
         sink_->render(outs, 2, int(n));
@@ -206,6 +209,7 @@ private:
     struct Sched { U frame; double us, usPerFrame; };
     std::vector<Sched> sched_;  // piecewise schedule: frame -> virtual time
     DeviceSink* sink_{};
+    int inputs_{1};
     U j_{}, pos_{}, inFrame_{}, originFrame_{};
     double exact_{};
     bool started_{};
@@ -218,13 +222,17 @@ namespace br = jamroom::bridge;
 struct Daw {
     struct Track final : DeviceSink {
         br::BridgeClient* plugin{};
-        float in[maxFrames]{};
+        float in[2][maxFrames]{};
+        int channels{1};  // BL-015
         void started(double, int) noexcept override {}
         void fault(DeviceFault) noexcept override {}
-        void capture(const float* const* ins, int, int n) noexcept override { std::copy(ins[0], ins[0] + n, in); }
+        void capture(const float* const* ins, int ch, int n) noexcept override {
+            channels = std::min(ch, 2);
+            for (int c = 0; c < channels; ++c) std::copy(ins[c], ins[c] + n, in[c]);
+        }
         void render(float* const* outs, int ch, int n) noexcept override {
-            const float* ins[]{in};
-            plugin->process(ins, 1, outs, ch, n);
+            const float* ins[]{in[0], in[1]};
+            plugin->process(ins, channels, outs, ch, n);
         }
     };
     static U time(void*) noexcept { return vnow; }
@@ -233,6 +241,7 @@ struct Daw {
     std::unique_ptr<br::HostBackend> host;
     Track track;
     U lateUs{300}, seen{}, due{};
+    int inputs{1};  // BL-015: channels of the track
     unsigned opens{}, faults{};
     Daw() {
         br::HostOptions o;
@@ -246,7 +255,8 @@ struct Daw {
     // prepareToPlay and the first callback; `most`: the block announced (0: the largest).
     void prepare(ManualDevice& d, unsigned most = 0) {
         if (!most) most = *std::max_element(d.sizes.begin(), d.sizes.end());
-        plugin.activate(d.rate, int(most), 1, true);
+        plugin.activate(d.rate, int(most), inputs, true);
+        d.setInputs(inputs);
         (void)d.start(track);
     }
     void halt(ManualDevice& d) { d.close(); }                         // no more process() calls
@@ -459,6 +469,8 @@ struct Part {
     std::vector<std::pair<double, double>> txStalls;  // BL-019: TX worker not run in [from, to) seconds
     std::vector<std::pair<double, double>> rxStalls;  // BL-012 B2: the same for the RX worker
     U rxNext{};                                       // Sim::wakeTimes: when it wakes next
+    unsigned channels{1};  // BL-015: P2Config::sendChannels
+    int inputs{1};         // BL-015: of its device
     unsigned block{};  // BL-014: its own network block (0: Sim::block)
     double hostPpm{};  // 4.5.5f: this participant's engine clock runs ppm fast against virtual time
     std::vector<float> ref;  // identification signal by its own input frame index
@@ -507,7 +519,7 @@ struct Sim {
     void body(Part& q) {
         unsigned stops = 0, recovers = 0;
         if (!q.opened) {
-            if (q.daw->host->outputs().empty() || q.eng->open({br::HostBackend::kName, 48000, 0, 0, 1, 0, ""}) != OpenError::none) return;
+            if (q.daw->host->outputs().empty() || q.eng->open({br::HostBackend::kName, 48000, 0, 0, q.inputs, 0, ""}) != OpenError::none) return;
             q.opened = true;
             ++q.daw->opens;
             q.daw->host->takeRequests(stops, recovers);  // what was pressed before does nothing
@@ -524,7 +536,7 @@ struct Sim {
     bool open(std::size_t i) {
         auto& q = p[i];
         if (q.daw) { q.daw->prepare(*q.dev); return true; }
-        DeviceRequest r{"manual", unsigned(q.dev->rate), 0, 0, 1, 0, ""};
+        DeviceRequest r{"manual", unsigned(q.dev->rate), 0, 0, q.inputs, 0, ""};
         if (q.eng->open(r) != OpenError::none) return false;
         q.opened = true;
         return true;
@@ -573,6 +585,7 @@ static void make(Sim& s, unsigned slots) {
         c.input = InputSource::device;
         c.seed = q.seed;
         c.amp = q.amp;
+        c.sendChannels = q.channels;
         c.lead = s.lead;
         c.aooBufferMs = s.aooMs;
         c.nominalTags = s.nominal;
@@ -6839,7 +6852,8 @@ int main(int argc, char** argv) {
     };
     struct TroubleRun { std::unique_ptr<Sim> s; std::vector<TroubleSide> side; std::size_t hash{}; };
     // `all`: every option on (reserve, concealment, headroom); else the defaults and the hold.
-    const auto troubleRun = [asideMs](unsigned block, unsigned n, const Trouble& f, U seed, bool all, bool oneLine = false) {
+    const auto troubleRun = [asideMs](unsigned block, unsigned n, const Trouble& f, U seed, bool all, bool oneLine = false,
+                                      const std::function<void(Sim&, bool made)>& tune = {}) {
         TroubleRun r;
         r.s = build(n);
         auto& s = *r.s;
@@ -6875,7 +6889,9 @@ int main(int argc, char** argv) {
             }
         }
         s.p[1].hostPpm = f.hostPpm;
+        if (tune) tune(s, false);
         make(s, n - 1);
+        if (tune) tune(s, true);
         s.p[1].dev->ppm = f.ppm;
         for (std::size_t i = 0; i < n; ++i) s.p[i].dev->stalls = stalls[i];
         mesh(s, n);
@@ -7737,6 +7753,336 @@ int main(int argc, char** argv) {
             oftenRun({block, {block, block}, {44100, 48000}, false}, b + " to 44100 and back");
             oftenRun({block, {block}, {44100}, true, false}, b + " both to 44100");
         };
+
+    // ---------------------------------------------- BL-015: stereo (docs/STEREO_BL015.md)
+    // One side of listener `l` against the sources of one side each: {who, right side}.
+    const auto oneSide = [](const Sim& s, std::size_t l, bool right, const std::vector<std::pair<std::size_t, bool>>& who, U from, U to) {
+        const auto& x = right ? s.p[l].dev->right : s.p[l].dev->left;
+        std::vector<std::vector<float>> own;
+        std::vector<multimeasure::Ref> refs;
+        for (const auto& [q, r] : who) {
+            const auto& p = s.p[q];
+            std::vector<float> v(p.ref.size());
+            for (U f = 0; f < v.size(); ++f) v[f] = r ? trace::ident(p.seed + P2Config::rightSeed, f, p.amp) : p.ref[f];
+            own.push_back(std::move(v));
+        }
+        for (std::size_t k = 0; k < own.size(); ++k) refs.push_back({own[k].data(), U(own[k].size()), (long long)s.p[who[k].first].dev->inOffset});
+        multimeasure::Options o;
+        o.reacquire = false;
+        return multimeasure::analyse(x.data(), x.data(), x.data(), U(x.size()), refs, from, to, o);
+    };
+    // Not identified in any block (a search may still pick some lag of the noise).
+    const auto absent = [](const PerSource& p) { return p.lag < 0 || (p.failed == p.checked && p.checked > 100); };
+    // Mono, stereo, and stereo asked of a device with one input, all at once.
+    // Every side of everyone is heard where it belongs and nowhere else, both
+    // sides at the same frame, and as late as if all were mono.
+    for (const unsigned block : {256u, 128u, 64u})
+        for (const bool variable : {false, true})
+            tests[std::string("stereo-mixed-") + (variable ? "variable-" : "") + std::to_string(block)] = [oneSide, absent, block, variable] {
+                std::vector<long> lags[2];
+                const std::string n = std::string("stereo-mixed ") + (variable ? "variable " : "") + std::to_string(block) + ": ";
+                for (const bool stereo : {false, true}) {
+                    auto s = build(3);
+                    s->block = block;
+                    s->lead = block == 256 ? 2 : block == 128 ? 3 : 4;
+                    s->aooMs = block == 256 ? 10 : 5;
+                    s->sizes.assign(3, {block});
+                    if (variable) s->sizes.assign(3, {block, block / 2, block + block / 2});
+                    if (stereo) { s->p[1].channels = s->p[2].channels = 2; s->p[1].inputs = 2; }
+                    make(*s, 2);
+                    mesh(*s, 3);
+                    run(*s, {0, 1, 2});
+                    for (std::size_t l = 0; l < 3; ++l) {
+                        const auto who = others(3, l);
+                        std::vector<std::pair<std::size_t, bool>> left, right;
+                        for (auto q : who) { left.push_back({q, false}); right.push_back({q, stereo && q == 1}); }
+                        const auto a = oneSide(*s, l, false, left, sec(10), sec(17.5)), b = oneSide(*s, l, true, right, sec(10), sec(17.5));
+                        for (std::size_t k = 0; k < who.size(); ++k) {
+                            const auto &x = a.src[k], &y = b.src[k];
+                            lags[stereo].push_back(x.lag);
+                            if (!stereo) continue;
+                            const std::string at = n + "p" + std::to_string(who[k]) + " at p" + std::to_string(l) + ", ";
+                            std::printf("INFO %sdelay %ld and %ld, failed %llu and %llu of %llu, gain %.4f and %.4f\n", at.c_str(), x.lag, y.lag, (unsigned long long)x.failed, (unsigned long long)y.failed, (unsigned long long)x.checked, x.gM, y.gM);
+                            expect(clean(x) && clean(y) && std::fabs(x.gM - 1) < 0.02 && std::fabs(y.gM - 1) < 0.02, at + "both sides are the original");
+                            expect(x.lag == y.lag && x.lagMin == y.lagMin && x.lagMax == y.lagMax, at + "both at the same frame");
+                            expect(s->p[l].eng->peerChannels(unsigned(k)) == (who[k] == 0 ? 1u : 2u), at + "the stream says how many channels it has");
+                        }
+                        if (stereo && l != 1) {  // p1's other side
+                            const auto c = oneSide(*s, l, false, {{1, true}}, sec(10), sec(17.5)).src[0], d = oneSide(*s, l, true, {{1, false}}, sec(10), sec(17.5)).src[0];
+                            expect(absent(c) && absent(d), n + "nothing of a side on the other, at p" + std::to_string(l));
+                        }
+                        const auto& e = *s->p[l].eng;
+                        U bad = e.stats().txLate + e.stats().rxLate + e.stats().rxBusy + e.stats().rxOverflow + e.stats().rxUnknown + s->p[l].dev->overCeiling + s->p[l].dev->nonFinite;
+                        for (unsigned k = 0; k < 2; ++k) bad += e.peerStats(k).gaps;
+                        std::printf("INFO %s%s p%zu: tx late %llu, rx late %llu busy %llu overflow %llu unknown %llu, gaps %llu %llu lost %llu %llu\n", n.c_str(), stereo ? "stereo" : "mono", l, (unsigned long long)e.stats().txLate, (unsigned long long)e.stats().rxLate, (unsigned long long)e.stats().rxBusy,
+                                    (unsigned long long)e.stats().rxOverflow, (unsigned long long)e.stats().rxUnknown, (unsigned long long)e.peerStats(0).gaps, (unsigned long long)e.peerStats(1).gaps, (unsigned long long)e.peerStats(0).aooLost, (unsigned long long)e.peerStats(1).aooLost);
+                        expect(bad == 0, n + (stereo ? "stereo" : "mono") + ": nothing late, lost or over the ceiling at p" + std::to_string(l));
+                    }
+                }
+                expect(lags[0] == lags[1], n + "the delay is that of mono");
+            };
+    // A stereo track of a DAW: plugin, shared memory, body, engine, line, and the
+    // other way round, with one of the DAW's buffer changes on the way.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["stereo-daw-" + std::to_string(block)] = [oneSide, absent, block] {
+            const std::string n = "stereo-daw " + std::to_string(block) + ": ";
+            auto s = build(2);
+            s->block = block; s->lead = block == 256 ? 2 : block == 128 ? 3 : 4; s->aooMs = block == 256 ? 10 : 5;
+            s->seconds = 22;
+            s->sizes = {{2 * block}, {block}};
+            s->p[0].daw = std::make_unique<Daw>();
+            s->p[0].daw->inputs = 2;
+            for (auto& q : s->p) { q.channels = 2; q.inputs = 2; }
+            make(*s, 1);
+            mesh(*s, 2);
+            int step = 0;
+            s->event = [&](double t, Sim& m) {
+                if (step == 0 && t >= 10) { ++step; m.p[0].daw->release(*m.p[0].dev); m.p[0].dev->sizes = {block}; m.p[0].daw->prepare(*m.p[0].dev); }
+                if (step == 1 && t >= 11) { ++step; for (auto& p : m.p) p.press(); }  // p1's output locked, too
+            };
+            run(*s, {0, 1});
+            for (std::size_t l = 0; l < 2; ++l) {
+                const auto a = oneSide(*s, l, false, {{1 - l, false}}, sec(13), sec(21)).src[0], b = oneSide(*s, l, true, {{1 - l, true}}, sec(13), sec(21)).src[0];
+                const auto c = oneSide(*s, l, false, {{1 - l, true}}, sec(13), sec(21)).src[0], d = oneSide(*s, l, true, {{1 - l, false}}, sec(13), sec(21)).src[0];
+                const std::string at = n + (l ? "from the DAW, " : "to the DAW, ");
+                std::printf("INFO %sdelay %ld and %ld, failed %llu and %llu; sending %d, opened %u, played %llu\n", at.c_str(), a.lag, b.lag, (unsigned long long)a.failed, (unsigned long long)b.failed, int(s->p[1 - l].eng->input().enabled()), s->p[0].daw->opens, (unsigned long long)s->p[l].eng->peerStats(0).framesPlayed.load());
+                expect(clean(a) && clean(b) && a.lag == b.lag, at + "both sides are the original, at the same frame");
+                expect(absent(c) && absent(d), at + "nothing of a side on the other");
+            }
+            expect(s->p[0].daw->region->downUnderrun.load() == 0 && s->p[0].dev->overCeiling + s->p[1].dev->overCeiling == 0, n + "no underrun, nothing over the ceiling");
+        };
+    // Everything that can go wrong, with both sides the same sound: whatever is
+    // lost, filled, held, skipped or resampled, it is the same frame for frame
+    // on both sides, and what mono would have given.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["stereo-same-" + std::to_string(block)] = [troubleRun, troubleLine, block] {
+            for (const bool all : {false, true}) {
+                TroubleRun r[2];
+                for (const bool stereo : {false, true})
+                    r[stereo] = troubleRun(block, 2, mixes[3], 1, all, false, [stereo](Sim& s, bool made) {
+                        for (auto& q : s.p) {
+                            q.channels = stereo ? 2 : 1;
+                            q.inputs = int(q.channels);
+                            if (made) q.dev->genRight = [d = q.dev.get()](U f) { return trace::ident(d->seed, f, d->amp); };
+                        }
+                    });
+                for (std::size_t i = 0; i < 2; ++i) {
+                    const std::string n = "stereo-same " + std::to_string(block) + (all ? ", all options, p" : ", defaults and hold, p") + std::to_string(i) + ": ";
+                    troubleLine(n + "mono ", r[0].side[i]);
+                    troubleLine(n + "stereo ", r[1].side[i]);
+                    const auto &m = *r[0].s->p[i].dev, &d = *r[1].s->p[i].dev;
+                    std::size_t differ = 0;
+                    for (std::size_t f = 0; f < std::min(m.left.size(), d.left.size()); ++f) differ += m.left[f] != d.left[f];
+                    std::printf("INFO %s%zu frames are not those of mono; datagrams %u and %u\n", n.c_str(), differ, r[0].s->p[i].eng->rxPort().received, r[1].s->p[i].eng->rxPort().received);
+                    expect(r[1].s->p[i].eng->peerChannels(0) == 2 && d.left == d.right, n + "both sides the same, frame for frame");
+                    const auto &a = r[0].side[i], &b = r[1].side[i];
+                    expect(a.times == b.times && a.lost == b.lost && a.played == b.played && a.silent == b.silent && a.concealed == b.concealed && a.ends == b.ends && a.lag1 == b.lag1 && differ == 0, n + "what mono gives");
+                    expect(b.clean && b.counted && b.lasting == 0 && b.over == 0, n + "whole again afterwards");
+                }
+            }
+        };
+    // Two different chords, or nothing on the right, with lost blocks and
+    // interruptions: filled on both sides at the same frames, no step on either,
+    // and a silent side stays exactly silent.
+    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}})
+        tests["stereo-loss-" + std::to_string(block)] = [block = block, lead = lead, aoo = aoo] {
+            for (const bool silent : {false, true}) {
+                const auto go = [&](bool lossy, bool conceal) {
+                    auto s = build(2);
+                    s->block = block; s->lead = lead; s->aooMs = aoo; s->noRef = true;
+                    s->sizes.assign(2, {block});
+                    s->p[1].channels = 2;
+                    s->p[1].inputs = 2;
+                    s->p[0].rec.supplyHoldMs = 500;
+                    s->p[0].rec.conceal = conceal;
+                    auto f = std::make_unique<FaultPlan>();
+                    f->lossByTime = true;
+                    if (lossy) f->rules.push_back({0, 11.0, 14.0, 1, 0.05});
+                    if (lossy) f->rules.push_back({0, 14.5, 14.54, 1, 0});
+                    s->p[0].fault = std::move(f);
+                    make(*s, 1);
+                    const auto twoNotes = [](double a, double b, double level) {
+                        return [=](U at) {
+                            double v = 0;
+                            for (const double hz : {a, b}) for (int h = 1; h <= 8; ++h) v += std::sin(2 * 3.14159265358979323846 * std::fmod(hz * h * double(at) / 48000, 1.0)) / (h * h);
+                            return float(level * v);
+                        };
+                    };
+                    s->p[1].dev->gen = twoNotes(110, 164.8, 0.08);
+                    s->p[1].dev->genRight = silent ? std::function<float(U)>([](U) { return 0.f; }) : twoNotes(196, 246.9, 0.05);
+                    mesh(*s, 2);
+                    run(*s, {0, 1});
+                    return s;
+                };
+                const auto ref = go(false, false), off = go(true, false), on = go(true, true);
+                const std::string n = "stereo-loss " + std::to_string(block) + (silent ? ", right side silent: " : ": ");
+                const auto &pf = off->p[0].eng->peerStats(0), &po = on->p[0].eng->peerStats(0);
+                expect(po.aooLost > 10 && po.gaps > 0 && po.aooLost == pf.aooLost && po.gaps == pf.gaps && po.framesPlayed == pf.framesPlayed && po.framesZeroed == pf.framesZeroed && po.framesConcealed > 0, n + "the same blocks are lost, filled or not");
+                const auto bend = [](const std::vector<float>& v, U i) { return std::fabs(double(v[i + 1]) - 2 * double(v[i]) + double(v[i - 1])); };
+                for (const bool right : {false, true}) {
+                    const auto side = [&](const std::unique_ptr<Sim>& s) -> const std::vector<float>& { return right ? s->p[0].dev->right : s->p[0].dev->left; };
+                    const auto &x = side(ref), &y = side(off), &z = side(on);
+                    double own = 0, cut = 0, filled = 0, sig = 0, errOff = 0, errOn = 0, all = 0;
+                    for (U i = sec(9); i < sec(16.5); ++i) {
+                        own = std::max(own, bend(x, i)); cut = std::max(cut, bend(y, i)); filled = std::max(filled, bend(z, i));
+                        all = std::max(all, double(std::fabs(z[i])));
+                        if (i >= sec(14.4)) continue;
+                        const double a = double(y[i]) - double(x[i]), b = double(z[i]) - double(x[i]);
+                        if (a != 0 || b != 0) { sig += double(x[i]) * double(x[i]); errOff += a * a; errOn += b * b; }
+                    }
+                    if (right && silent) {
+                        double any = 0;
+                        for (const auto* s : {&ref, &off, &on}) for (const float v : (*s)->p[0].dev->right) any = std::max(any, double(std::fabs(v)));
+                        expect(any == 0 && all == 0, n + "not one frame of the left side on the right");
+                        continue;
+                    }
+                    const std::string at = n + (right ? "right, " : "left, ");
+                    std::printf("INFO %sbend %.5f (own %.5f, unfilled %.5f), error %.1f dB (unfilled %.1f dB)\n", at.c_str(), filled, own, cut, 10 * std::log10(errOn / sig), 10 * std::log10(errOff / sig));
+                    expect(cut > 50 * own && filled * 20 < cut && filled < own + 4 * all / 64, at + "no step at either end");
+                    expect(errOn * 3 < errOff, at + "nearer to what was sent than silence");
+                }
+                if (!silent) {
+                    // Without concealment a lost frame is zero: on both sides or on none. A
+                    // sample beside a hole can be zero by itself.
+                    const auto &l = off->p[0].dev->left, &r = off->p[0].dev->right;
+                    U one = 0, both = 0;
+                    for (U i = sec(11); i < sec(14.6); ++i) {
+                        const auto hole = [&](const std::vector<float>& v) { return v[i - 1] == 0 && v[i] == 0 && v[i + 1] == 0; };
+                        one += hole(l) != hole(r);
+                        both += hole(l) && hole(r);
+                    }
+                    std::printf("INFO %sframes of silence on both sides %llu, on one %llu\n", n.c_str(), (unsigned long long)both, (unsigned long long)one);
+                    expect(both > 5 * block && one * 1000 < both, n + "both sides are lost at the same frames");
+                }
+            }
+        };
+    // The personal mix: the pan of a stereo participant is a balance.
+    tests["stereo-balance"] = [oneSide] {
+        auto s = build(3);
+        s->nominal = true;
+        s->p[1].channels = s->p[2].channels = 2;
+        s->p[1].inputs = s->p[2].inputs = 2;
+        make(*s, 2);
+        mesh(*s, 3);
+        int step = 0;
+        s->event = [&](double t, Sim& m) {
+            auto& e = *m.p[0].eng;
+            const auto set = [&](CommandKind k, float v, bool muted = false) { expect(e.submitMix(++m.p[0].own.nextId, 0, k, v, muted).outcome == Outcome::accepted, "stereo-balance: accepted"); };
+            if (step == 0 && t >= 10.5) { ++step; set(CommandKind::pan, 0.5f); }
+            if (step == 1 && t >= 12) { ++step; set(CommandKind::pan, -1.f); set(CommandKind::gain, 0.5f); }
+            if (step == 2 && t >= 13.5) { ++step; set(CommandKind::mute, 0.f, true); }
+            if (step == 3 && t >= 15) { ++step; set(CommandKind::mute, 0.f, false); set(CommandKind::pan, 0.f); set(CommandKind::gain, 1.f); }
+        };
+        run(*s, {0, 1, 2});
+        const struct { double from, left, right; const char* what; } want[]{
+            {9, 1, 1, "centre"}, {11, 0.5, 1, "half to the right: less of the left side only"}, {12.5, 0.5, 0, "all to the left, gain 0.5"}, {14, 0, 0, "muted"}, {15.5, 1, 1, "back"}};
+        for (const auto& w : want)
+            for (const bool right : {false, true}) {
+                const double gain = right ? w.right : w.left;
+                const auto a = oneSide(*s, 0, right, {{1, right}, {2, right}}, sec(w.from), sec(w.from + 0.9));
+                const double got = a.src[0].lag < 0 ? 0 : a.src[0].gM;
+                std::printf("INFO stereo-balance: %s, %s: %.4f (other %.4f)\n", w.what, right ? "right" : "left", got, a.src[1].gM);
+                expect(std::fabs(got - gain) < 0.01 && clean(a.src[1]) && std::fabs(a.src[1].gM - 1) < 0.01, std::string("stereo-balance: ") + w.what + (right ? ", right" : ", left") + "; the other participant unchanged");
+            }
+    };
+    // A participant changes what it sends (it opens its device again), there and
+    // back, while the listener goes on; all options on or none.
+    tests["stereo-change"] = [oneSide, absent] {
+        for (const bool all : {false, true}) {
+            auto s = build(3);
+            s->seconds = 26;
+            s->adapt = s->perPeer = s->trim = all;
+            if (all) s->occ = 5;
+            for (auto& q : s->p) { q.inputs = 2; q.rec.conceal = q.rec.skipStall = all; q.rec.supplyHoldMs = all ? 500 : 0; }
+            make(*s, 2);
+            mesh(*s, 3);
+            const std::string n = std::string("stereo-change") + (all ? ", all options: " : ": ");
+            int step = 0;
+            unsigned seen[3]{};
+            s->event = [&](double t, Sim& m) {
+                auto& q = m.p[1];
+                const double at[]{10, 15};
+                for (int k = 0; k < 2; ++k) {
+                    if (step == 2 * k && t >= at[k]) {
+                        ++step;
+                        seen[k] = m.p[0].eng->peerChannels(0);
+                        q.eng->setSendChannels(k == 0 ? 2 : 1);
+                        expect(q.eng->restart() == OpenError::none, n + "opened again");
+                    }
+                    if (step == 2 * k + 1 && t >= at[k] + 0.5) { ++step; q.own.recover(); }
+                }
+            };
+            run(*s, {0, 1, 2});
+            seen[2] = s->p[0].eng->peerChannels(0);
+            expect(seen[0] == 1 && seen[1] == 2 && seen[2] == 1, n + "the listener follows");
+            for (std::size_t l : {std::size_t(0), std::size_t(2)}) {
+                const auto a = oneSide(*s, l, true, {{1, true}, {2 - l, false}}, sec(12), sec(14.8)).src[0], b = oneSide(*s, l, false, {{1, false}, {2 - l, false}}, sec(12), sec(14.8)).src[0];
+                const auto c = oneSide(*s, l, true, {{1, false}, {2 - l, false}}, sec(17), sec(25)).src[0], d = oneSide(*s, l, true, {{1, true}}, sec(17), sec(25)).src[0];
+                std::printf("INFO %sp%zu: failed %llu %llu %llu\n", n.c_str(), l, (unsigned long long)a.failed, (unsigned long long)b.failed, (unsigned long long)c.failed);
+                expect(clean(a) && clean(b) && a.lag == b.lag, n + "then both sides, at p" + std::to_string(l));
+                expect(clean(c) && absent(d), n + "and mono on both again, at p" + std::to_string(l));
+                expect(s->p[l].eng->session().outputEndCount(OutputEnd::noReadySources) == 0 && s->p[l].dev->overCeiling == 0 && s->p[l].dev->nonFinite == 0, n + "the output stayed open");
+            }
+            bool other = true;  // in every state participant 1 is in
+            for (const auto& [from, to, right] : {std::tuple<double, double, bool>{9, 9.9, false}, {12, 14.8, true}, {17, 25, false}})
+                other &= clean(oneSide(*s, 0, true, {{2, false}, {1, right}}, sec(from), sec(to)).src[0]);
+            other &= s->p[0].eng->peerStats(1).gaps == 0 && s->p[2].eng->peerStats(0).gaps == 0;
+            expect(other, n + "the other participant is not touched");
+        }
+    };
+    // Stop, a lock and a leaving participant while a stereo stream is being
+    // filled: silent at once on both sides, and nothing of it afterwards.
+    tests["stereo-stop"] = [] {
+        for (int how = 0; how < 3; ++how) {
+            auto s = build(2, 1);
+            for (auto& q : s->p) { q.channels = 2; q.inputs = 2; q.rec.conceal = true; q.rec.supplyHoldMs = 500; }
+            s->p[2].channels = 1;
+            s->p[0].fault = std::make_unique<FaultPlan>();
+            s->p[0].fault->rules.push_back({0, 11.0, 11.2, 1, 0});
+            make(*s, 2);
+            s->p[1].dev->gen = s->p[1].dev->genRight = [](U at) { return float(0.1 * std::sin(2 * 3.14159265358979323846 * 200 * double(at % 48000) / 48000)); };
+            mesh(*s, 2);
+            const char* const names[]{"Stop", "device fault", "participant leaves"};
+            const std::string n = std::string("stereo-stop, ") + names[how] + ": ";
+            U at = 0;
+            s->fine = [&](double t, Sim& m) {
+                auto& e = *m.p[0].eng;
+                if (at || t < 11 || e.session().supplyFilledFrames() == 0) return;
+                at = m.p[0].dev->left.size();
+                if (how == 0) (void)e.emergencyStop();
+                if (how == 1) m.p[0].dev->fail();
+                if (how == 2) (void)e.removePeer(0);
+            };
+            run(*s, {0, 1});
+            U after = 0, before = 0;
+            const auto& d = *s->p[0].dev;
+            for (U f = at; f < d.left.size(); ++f) after += d.left[f] != 0 || d.right[f] != 0;
+            for (U f = at ? at - 256 : 0; f < at; ++f) before += d.left[f] != 0 && d.right[f] != 0;
+            std::printf("INFO %sfilled frames heard before %llu, frames not silent after %llu\n", n.c_str(), (unsigned long long)before, (unsigned long long)after);
+            expect(at && before > 100 && after == 0, n + "both sides silent at once and for good");
+        }
+    };
+    // One datagram for each block, as in mono: the receiver's rules count them.
+    tests["stereo-load"] = [] {
+        for (const unsigned block : {256u, 128u, 64u}) {
+            double rate[2]{};
+            unsigned count[2]{};
+            for (const bool stereo : {false, true}) {
+                auto s = build(2);
+                s->block = block; s->lead = block == 256 ? 2 : block == 128 ? 3 : 4; s->aooMs = block == 256 ? 10 : 5; s->noRef = true;
+                s->sizes.assign(2, {block});
+                for (auto& q : s->p) { q.channels = stereo ? 2 : 1; q.inputs = int(q.channels); }
+                make(*s, 1);
+                mesh(*s, 2);
+                run(*s, {0, 1});
+                const auto& e = *s->p[0].eng;
+                rate[stereo] = double(e.txPort().sentBytes + 28 * U(e.txPort().sent)) * 8 / s->seconds / 1e6;  // with IP and UDP headers
+                count[stereo] = e.txPort().sent;
+            }
+            std::printf("INFO stereo-load %u: to one peer %.3f Mbit/s mono, %.3f stereo; datagrams %u and %u\n", block, rate[0], rate[1], count[0], count[1]);
+            expect(count[1] <= count[0] + 4 && count[0] <= count[1] + 4 && rate[1] < 2 * rate[0], "stereo-load " + std::to_string(block) + ": as many datagrams as mono");
+        }
+    };
 
     std::vector<std::string> names;
     for (int i = 1; i < argc; ++i) names.push_back(argv[i]);

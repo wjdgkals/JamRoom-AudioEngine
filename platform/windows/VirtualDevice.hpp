@@ -7,7 +7,7 @@
 namespace jamroom::audio::windows_lab {
 
 // The producer stamps the packet when it creates PCM, not on delivery.
-// Independent mono sources and one stereo destination, all caller-owned.
+// Independent sources (mono; BL-015: or stereo) and one stereo destination, all caller-owned.
 // Stage 4.5.5d: a fixed number of source slots (was two: a, b). The device
 // layer capacity (8) is separate from the Audio Core capacity (maxSources,
 // 32); neither is a claim about how many participants play in real time.
@@ -24,6 +24,10 @@ struct Packet {
     std::uint64_t deadlineUs{};
     std::array<Plane, packetSources> planes{};
     std::array<bool, packetSources> ready = filled<bool, true>();
+    // BL-015: slots whose sound in this callback is stereo: `planes` is the
+    // left side, `right` the right one. Else `right` is not read.
+    std::array<Plane, packetSources> right{};
+    std::array<bool, packetSources> stereo{};
     // APR-002: no slot is ready, and one that has played is only briefly out
     // (its participant is still there). False: no ready slot locks at once.
     bool supplyOut{};
@@ -173,7 +177,7 @@ public:
         bool anyReady = false;
         for (std::size_t s = 0; s < sources_; ++s) {
             renew(s, packet.who[s]);
-            sources[s] = {h_[s], packet.planes[s].data(), n, packet.ready[s], packet.fill[s]};
+            sources[s] = {h_[s], packet.planes[s].data(), n, packet.ready[s], packet.fill[s], packet.stereo[s] ? packet.right[s].data() : nullptr};
             anyReady |= packet.ready[s];
         }
         // A late packet must still consume its block number. Retrying with

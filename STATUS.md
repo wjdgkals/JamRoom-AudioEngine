@@ -24,14 +24,13 @@
 ## 현재 작업
 
 ```
-id: BL-025(Level 2, 단일 에이전트) 실사용 합주 품질 평가 출력. 코드 = 68b40a2
-done: tools/PlayingQuality.hpp, p2multi·p2bridge·p2pair·p2win pair에 quality·quality_output 줄, 시험 6개, docs/QUALITY_BL025.md
-checkpoint: 로컬 결정적 460/460(시험의 변수 이름만 바꾸기 전 빌드, 바꾼 뒤 새 시험 6/6), 실시간 14/14, ASan/UBSan 4개·TSan 1개 보고 0
-next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51896466585/jobs 와 51896496426/jobs
-then: 둘 다 통과하면(알려진 BL-002 벤치 F는 표시) 23af92f의 브릿지 수정과 함께 기준선 승격 여부를 판단하고 BL-022·BL-025를 완료로 바꾼다
+id: BL-015(Level 3, 구현 1 + 독립 리뷰 1) 네트워크 스테레오. 기본은 모노 유지
+goal: 참가자가 두 채널을 한 스트림으로 보내고(P2Config::sendChannels=2, 도구 stereo=1), 받는 쪽은 스트림이 알리는 채널 수대로 재생한다
+done: 형식(S1), 수신 큐·보완 2채널(S2), 믹스 밸런스(S3), 시험 stereo-*, core_stereo, engine_conceal_stereo
+criteria: 모노 경로 표본 단위 동일, 좌우 시간 차 0, 크로스토크 0, 모노와 같은 지연, 장애 시험 통과, 양 OS CI
+then: 결정적 회귀 전체, 새니타이저, 독립 리뷰, 실시간 벤치(S4), CI
 baseline: 1b20a70 유지
-open: 독립 리뷰는 하지 않았다(Level 2). MeteredDevice는 두 컴퓨터 도구의 실제 장치 경로에 있으나 실제 장치에서는 실행하지 않았다. APR-007·APR-008·APR-009 승인 대기
-next_task: BL-015
+open: APR-007·APR-008·APR-009 승인 대기
 ```
 
 ## 진행 중 CI

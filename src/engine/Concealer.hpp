@@ -6,7 +6,7 @@
 // stream that stopped. The last cycle of the sender's own sound goes on and
 // fades out; the caller cross-fades from it into the first original frames that
 // follow. Device thread: fixed memory, no allocation, bounded work (one search
-// and one filter, about 70 000 additions at most, when a hole begins).
+// and one filter, about 70 000 additions at most, when a hole begins; twice that in stereo).
 //
 // Below and above about 2 kHz (at 48 kHz), each is repeated only as far as it did repeat:
 // a string goes on whole, of a drum its tone goes on and its noise does not.
@@ -68,14 +68,95 @@ public:
     // The next frame has no original: fill at most `frames`. `last`: the frame
     // the device was given before it.
     void begin(unsigned frames, float last) noexcept {
-        if (!std::isfinite(last)) last = 0;
         Past x, have;
+        recall(x, have);
+        const Cycle found = cycle(x, have);
+        start(frames, last, x, have, found);
+    }
+    // BL-015: the two sides of one stereo stream, which had their originals and
+    // holes at the same frames. The fills begin, fade out and are left together.
+    // The cycle of the louder side serves both, so that the image does not
+    // move, unless the other side repeats clearly better at another one: then
+    // it is another sound (an instrument to each side), with a cycle of its own.
+    static void begin(Concealer& left, Concealer& right, unsigned frames, float lastLeft, float lastRight) noexcept {
+        Past x, have, y, haveY;
+        left.recall(x, have);
+        right.recall(y, haveY);
+        const bool second = loudness(y) > loudness(x);
+        Cycle one = cycle(x, have), two = cycle(y, haveY);
+        if (second) follow(one, two, x, have);
+        else follow(two, one, y, haveY);
+        one.repeats = two.repeats = one.repeats || two.repeats;  // for how long: together
+        left.start(frames, lastLeft, x, have, one);
+        right.start(frames, lastRight, y, haveY, two);
+        // A side without sound says nothing about how long the seam must be.
+        if (left.peak_ > 0 && right.peak_ > 0) left.fade_ = right.fade_ = std::max(left.fade_, right.fade_);
+        else (left.peak_ > 0 ? right : left).fade_ = (left.peak_ > 0 ? left : right).fade_;
+    }
+    bool active() const noexcept { return pos_ < length_; }
+    // How long the cross-fade into the originals should be. It takes from them,
+    // so it is short where noise hides the seam: not after a long hole, nor where
+    // nothing of the fill was to be heard.
+    unsigned fade() const noexcept { return length_ && gone_ <= longest ? fade_ : join; }
+    float next() noexcept {
+        if (!active()) return 0.f;
+        const unsigned j = pos_ % lag_;
+        float v = cycle_[j];
+        if (pos_ < join) v += start_.at(pos_);
+        else if (j < join) v += wrap_.at(j);
+        ++pos_;
+        return std::clamp(v, -peak_, peak_) * (1.f - float(pos_) / float(length_));
+    }
+
+private:
+    using Past = std::array<float, memory>;
+    // The last frames in order; have: 1 where there is an original.
+    void recall(Past& x, Past& have) const noexcept {
         for (unsigned i = 0, k = at_; i < memory; ++i, k = k + 1 == memory ? 0 : k + 1) {
             const bool on = i >= memory - known_;
             x[i] = on ? past_[k] : 0.f;
             have[i] = on ? have_[k] : 0.f;
         }
-        const Cycle found = cycle(x, have);
+    }
+    static float loudness(const Past& x) noexcept {
+        float all = 0;
+        for (unsigned i = memory - 2 * reach; i < memory; ++i) all += x[i] * x[i];
+        return all;
+    }
+    // Two pieces of sound that do not fit: the difference between the end of
+    // one and where the other would have begun, given up over its first frames.
+    struct Joint {
+        float level{};
+        float at(unsigned i) const noexcept { return level * bend(1.f - float(i + 1) / float(join)); }
+    };
+    void put(float x, float have, float level) noexcept {
+        past_[at_] = x;
+        level_[at_] = level;
+        have_[at_] = have;
+        at_ = at_ + 1 == memory ? 0 : at_ + 1;
+        known_ += known_ < memory;
+    }
+    // How alike two stretches are where both have originals, a little less for
+    // every one of the `all` in the first that has none in the second; -1: too few.
+    static float alike(const float* a, const float* ha, const float* b, const float* hb, unsigned n, float all) noexcept {
+        float ab = 0, aa = 1e-9f, bb = 1e-9f, both = 0;
+        for (unsigned i = 0; i < n; ++i) {  // x is 0 where there is no original
+            ab += a[i] * b[i];
+            aa += a[i] * a[i] * hb[i];
+            bb += b[i] * b[i] * ha[i];
+            both += ha[i] * hb[i];
+        }
+        return both >= std::max(4.f, all / 4) ? ab / std::sqrt(aa * bb) - 0.02f * (1.f - both / all) : -1.f;
+    }
+    struct Cycle { unsigned lag, window; float originals; bool repeats; float likeness; };
+    // `quiet`, the cycle found in x, gives way to the louder side's if that fits x about as well.
+    static void follow(Cycle& quiet, const Cycle& loud, const Past& x, const Past& have) noexcept {
+        const unsigned at = memory - quiet.window;
+        if (alike(&x[at], &have[at], &x[at - loud.lag], &have[at - loud.lag], quiet.window, quiet.originals) >= quiet.likeness - 0.1f) quiet.lag = loud.lag;
+    }
+    // Takes `x` apart. The cycle to repeat may be that of the stream's other side.
+    void start(unsigned frames, float last, Past& x, const Past& have, const Cycle& found) noexcept {
+        if (!std::isfinite(last)) last = 0;
         lag_ = found.lag;
         fade_ = keepRepeating(x, have, found);
         peak_ = std::fabs(last);
@@ -114,49 +195,6 @@ public:
         length_ = std::min({frames, credit_, found.repeats ? longest : 2 * join});
         pos_ = gone_ = 0;
     }
-    bool active() const noexcept { return pos_ < length_; }
-    // How long the cross-fade into the originals should be. It takes from them,
-    // so it is short where noise hides the seam: not after a long hole, nor where
-    // nothing of the fill was to be heard.
-    unsigned fade() const noexcept { return length_ && gone_ <= longest ? fade_ : join; }
-    float next() noexcept {
-        if (!active()) return 0.f;
-        const unsigned j = pos_ % lag_;
-        float v = cycle_[j];
-        if (pos_ < join) v += start_.at(pos_);
-        else if (j < join) v += wrap_.at(j);
-        ++pos_;
-        return std::clamp(v, -peak_, peak_) * (1.f - float(pos_) / float(length_));
-    }
-
-private:
-    using Past = std::array<float, memory>;
-    // Two pieces of sound that do not fit: the difference between the end of
-    // one and where the other would have begun, given up over its first frames.
-    struct Joint {
-        float level{};
-        float at(unsigned i) const noexcept { return level * bend(1.f - float(i + 1) / float(join)); }
-    };
-    void put(float x, float have, float level) noexcept {
-        past_[at_] = x;
-        level_[at_] = level;
-        have_[at_] = have;
-        at_ = at_ + 1 == memory ? 0 : at_ + 1;
-        known_ += known_ < memory;
-    }
-    // How alike two stretches are where both have originals, a little less for
-    // every one of the `all` in the first that has none in the second; -1: too few.
-    static float alike(const float* a, const float* ha, const float* b, const float* hb, unsigned n, float all) noexcept {
-        float ab = 0, aa = 1e-9f, bb = 1e-9f, both = 0;
-        for (unsigned i = 0; i < n; ++i) {  // x is 0 where there is no original
-            ab += a[i] * b[i];
-            aa += a[i] * a[i] * hb[i];
-            bb += b[i] * b[i] * ha[i];
-            both += ha[i] * hb[i];
-        }
-        return both >= std::max(4.f, all / 4) ? ab / std::sqrt(aa * bb) - 0.02f * (1.f - both / all) : -1.f;
-    }
-    struct Cycle { unsigned lag, window; float originals; bool repeats; };
     // Takes out of `x` what does not repeat at this lag; how long to cross-fade.
     static unsigned keepRepeating(Past& x, const Past& have, const Cycle& c) noexcept {
         // The frames within 7 of each, the nearest most (a triangle: about
@@ -220,7 +258,7 @@ private:
             const unsigned a = memory - w * d;
             if (const float v = alike(&x[a], &have[a], &x[a - k], &have[a - k], w * d, n * d); v > top) { top = v; at = k; }
         }
-        return {at, w * d, n * d, top > 0.5f};
+        return {at, w * d, n * d, top > 0.5f, top};
     }
     Past past_{}, have_{}, level_{};      // the last frames; have_: 1 original, 0 a hole; level_: how loud they were played
     std::array<float, maxLag> cycle_{};   // the cycle being repeated

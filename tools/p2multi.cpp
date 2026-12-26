@@ -272,6 +272,7 @@ int main(int argc, char** argv) {
         else if (k == "occ") cfg.occupancy.mode = std::atoi(v.c_str());
         else if (k == "hold_ms") cfg.recovery.supplyHoldMs = unsigned(std::atoi(v.c_str()));  // APR-002 research, 0: off
         else if (k == "skip") cfg.recovery.skipStall = v == "1";  // BL-022 research: after a stall of the own device go on with the sound of now
+        else if (k == "stereo") cfg.sendChannels = v == "1" ? 2 : 1;  // BL-015: everyone sends two channels (the same signal on both)
         else if (k == "refill") cfg.steadyRefill = v == "1";  // BL-027 (default 1, APR-004): no false underrun while playing
         else if (k == "trim") cfg.trimStart = v == "1";  // BL-012 B3 research: drop a start surplus block while the output is locked
         else if (k == "legacy") {}  // 1: the defaults before APR-003 and APR-004 (applied above)

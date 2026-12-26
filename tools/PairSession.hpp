@@ -93,7 +93,7 @@ struct Options {
     static const Map& keys() {
         static const Map k{{"peer", ""}, {"port", "47800"}, {"peer_port", ""}, {"seconds", "600"}, {"status_s", "10"}, {"level_db", "-30"},
                            {"input", "ident"}, {"log", ""}, {"block", "256"}, {"lead", "2"}, {"aoo_ms", ""}, {"occ", ""}, {"adapt", ""},
-                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"skip", ""}, {"legacy", "0"}};
+                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"skip", ""}, {"stereo", "0"}, {"legacy", "0"}};
         return k;
     }
     static bool number(const std::string& s, double lo, double hi, double& v) {
@@ -138,6 +138,8 @@ struct Options {
         if (!get("hold_ms").empty()) { if (!num("hold_ms", 0, 500, v)) return false; cfg.recovery.supplyHoldMs = unsigned(v); }
         if (!get("stall_ms").empty()) { if (!num("stall_ms", 0, 5000, v)) return false; cfg.deviceStallMs = unsigned(v); }
         if (!get("skip").empty()) { if (!num("skip", 0, 1, v)) return false; cfg.recovery.skipStall = v == 1; }
+        if (!num("stereo", 0, 1, v)) return false;
+        cfg.sendChannels = v == 1 ? 2 : 1;  // BL-015
         if (!get("conceal").empty()) { if (!num("conceal", 0, 1, v)) return false; cfg.recovery.conceal = v == 1; }
         if (!get("adapt").empty() && !cfg.adaptive.set(get("adapt"))) { error = "adapt=0|1|low|stability"; return false; }
         input = get("input");
@@ -275,6 +277,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     };
     // What counts for the summary: while the output is open and the peer has not ended its session.
     Counts was{}, from{}, total{};
+    unsigned channels = 0;  // BL-015: of the peer's stream
     bool counting = false, open = false, left = false, there = false, sending = false, openWhole = false, wasSending = true;
     double countS = 0, openS = 0, openSince = 0, countSince = 0, silentS = 0, awayS = 0, lastT = 0, longestPause = 0, statusAt = 0;
     double nextStatus = o.statusS;
@@ -437,6 +440,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         if (counting && !sending && t - countSince > 0.1) { silentS += pause; wasSending = false; }
         // The rate of a device that is open: from 25 s on its estimate has settled.
         const bool deviceOpen = state == DeviceState::open;
+        if (const unsigned n = e.peerChannels(0)) channels = n;
         const std::int64_t ppm = deviceOpen ? st.clockMilliPpm.load(std::memory_order_relaxed) : INT64_MIN;
         const bool ppmKnown = ppm != INT64_MIN && steadyUs(nullptr) - deviceSince > 25000000;
         link.tell(ppmKnown ? ppm : INT64_MIN, open, sending);
@@ -513,6 +517,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
              ull(total.rxLate), double(st.rxWakeLateMaxUs.load()) / 1000, ull(st.clockSteps.load()), e.advisedBlocks(0), e.bufferBlocks(), e.threadInitOk(), ull(st.stallSkips.load()),
              double(st.stallFrames.load()) * toMs);
     const double rate = 1000 / toMs;
+    log.line("PAIR summary channels sent=%u heard=%u (0: unknown)\n", o.cfg.sendChannels, channels);
     log.line("PAIR summary quality %s latency_ms=not_measured\n", playing::soundText(heard, breaks, rate).c_str());
     log.line("PAIR summary quality_output %s cpu_pct=%.1f cpu_of=this_program (from the first r on, while neither side had ended it)\n", playing::ticksText(metered.meter(), rate).c_str(), cpuPct);
     v.ran = !link.self();
