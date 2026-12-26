@@ -1691,9 +1691,7 @@ public:
     // time (us) of the next tick (1: no device time yet).
     U rxStep() {
         if (!open_) return 1;  // closed: no AOO objects
-        // APR-008: with a goal as well. AOO's own room is 10 blocks (27 ms at 128):
-        // a burst on top of the goal did not fit, and all that was queued was dropped.
-        jamroom_aoo_room(adaptive_ || goalMode() ? int(FrameQueue::normal) : 0);
+        jamroom_aoo_room(adaptive_ ? int(FrameQueue::normal) : 0);
         jamroom_aoo_sinc(cfg_.sincResampler);
         if (const int p = policy_.load(std::memory_order_relaxed); p != policyIn_) {
             policyIn_ = p;
@@ -1933,6 +1931,7 @@ private:
         U bursts{}, burstSize{}, between{}, arrivedAt{};
         U usual{};       // BL-010: most datagrams in one RX tick while playing, since the last return
         bool dropped{};  // BL-010: the early drop was used in this outage
+        unsigned least{}, leastWas{}, leastOf{};  // smallest burst of these and of the 32 before (0: none)
         U burst{};       // 4.5.5f: most datagrams in one RX tick since the outage began
         // published: epoch << 8 | StreamState (RX writes, anyone reads)
         std::atomic<U> stream{0};
@@ -3004,6 +3003,13 @@ private:
             sl.bursts = arrived <= since + 1 && arrived <= 2 * sl.burstSize ? sl.bursts + 1 : 1;
             sl.burstSize = arrived;
             sl.between = 0;
+            if (sl.bursts == 1 || sl.leastOf == 32) {  // of the last 32 whole ones, or those so far
+                sl.leastWas = sl.bursts == 1 ? 0 : sl.least;
+                sl.least = unsigned(arrived);
+                sl.leastOf = 0;
+            }
+            sl.least = std::min(sl.least, unsigned(arrived));
+            ++sl.leastOf;
         } else if (++sl.between > 3) {
             sl.bursts = 0;
         }
@@ -3011,6 +3017,14 @@ private:
     bool rhythmic(const Slot& sl, U arrived) const noexcept { return sl.bursts >= 3 && arrived <= sl.burstSize + 1; }
     // Half of what always comes at once (frames): the mean queue has that much on top.
     double halfBurst(const Slot& sl) const noexcept { return rhythmic(sl, 0) ? double((sl.burstSize - 1) * cfg_.block) / 2 : 0; }
+    // The same for the goal, which stays: what came at once in each of the last 16 or more. An uneven
+    // path delivers in bursts as well, each of another size: the largest of
+    // them raised the goal until the next burst found no room in AOO's queue (APR-008 review).
+    double steadyBurst(const Slot& sl) const noexcept {
+        if (!rhythmic(sl, 0) || (!sl.leastWas && sl.leastOf < 16)) return 0;
+        const unsigned n = sl.leastWas ? std::min(sl.leastWas, sl.least) : sl.least;
+        return double((n - 1) * cfg_.block) / 2;
+    }
     bool excessAfterBurst(const Slot& sl, float fill) const noexcept {
         const auto& O = cfg_.occupancy;
         return !adaptive_ && O.mode && O.dropExcess && sl.down && sl.settledBefore && sl.burst >= 3 && !rhythmic(sl, sl.burst) && fill >= 0.f &&
@@ -3159,7 +3173,7 @@ private:
             if (sl.occMeasure) --sl.occMeasure;
             // The sender's callbacks may have grown since the goal was taken:
             // what always comes at once is needed on top of the buffer.
-            if (const double burst = halfBurst(sl); burst > 0) {
+            if (const double burst = steadyBurst(sl); burst > 0) {
                 sl.occGoal = std::max(sl.occGoal, sl.capacity + burst);
                 sl.occStop = std::max(sl.occStop, sl.capacity + burst);
             }

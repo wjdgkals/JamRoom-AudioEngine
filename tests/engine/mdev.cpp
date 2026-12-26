@@ -6529,8 +6529,8 @@ int main(int argc, char** argv) {
             }
         };
     // Found by review (APR-008): each block 0 to 25 ms late at random, the queue on
-    // the rise. AOO's queue had no room for a burst on top of the goal and dropped
-    // everything in it: up to 6 interruptions in 500 s, none with mode 3.
+    // the rise. The largest burst raised the goal, for good; then AOO's queue had no
+    // room for the next one and dropped everything in it: 5 interruptions, none with mode 3.
     for (const unsigned block : {128u, 64u})
         tests["drift-bursts-" + std::to_string(block)] = [hostRun, hostLine, block] {
             struct Way {
