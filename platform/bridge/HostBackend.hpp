@@ -165,6 +165,45 @@ inline UnderrunCause classify(const UnderrunInfo& u) noexcept {
     return c;
 }
 
+// BL-017: how the DAW called the plugin in the open session, from the records
+// (its entry times). Report only. One writer (the backend thread); the owner
+// may read at any time. The distance between two calls is held against the
+// length of the first: bunched is under half of it (calls bunched together, or
+// one device block split), late is over one and a half.
+struct DawCalls {
+    std::atomic<U> calls{}, otherSize{};      // otherSize: shorter than the block the DAW announced
+    std::atomic<U> bunched{}, late{}, longestUs{};
+    std::atomic<U> sendOffFrames{}, monoFrames{};  // Send off or bypassed; a one-channel track
+    std::atomic<std::uint32_t> smallest{}, largest{};
+    void clear() noexcept {
+        for (auto* a : {&calls, &otherSize, &bunched, &late, &longestUs, &sendOffFrames, &monoFrames}) a->store(0, std::memory_order_relaxed);
+        smallest.store(0, std::memory_order_relaxed);
+        largest.store(0, std::memory_order_relaxed);
+        lastUs_ = lastN_ = 0;
+    }
+    void add(U tUs, std::uint32_t n, std::uint32_t flags, unsigned maxBlock, unsigned rate) noexcept {
+        const auto up = [](std::atomic<U>& a, U by = 1) { a.store(a.load(std::memory_order_relaxed) + by, std::memory_order_relaxed); };
+        if (lastN_ && tUs >= lastUs_) {
+            const U d = tUs - lastUs_, nominal = lastN_ * 1000000 / rate;
+            if (d < nominal / 2) up(bunched);
+            if (d > nominal + nominal / 2) up(late);
+            if (d > longestUs.load(std::memory_order_relaxed)) longestUs.store(d, std::memory_order_relaxed);
+        }
+        lastUs_ = tUs;
+        lastN_ = n;
+        if (n != maxBlock) up(otherSize);
+        if (flags & fSendOff) up(sendOffFrames, n);
+        if (flags & fMonoIn) up(monoFrames, n);
+        const auto s = smallest.load(std::memory_order_relaxed);
+        if (!s || n < s) smallest.store(n, std::memory_order_relaxed);
+        if (n > largest.load(std::memory_order_relaxed)) largest.store(n, std::memory_order_relaxed);
+        up(calls);
+    }
+
+private:
+    U lastUs_{}, lastN_{};
+};
+
 enum class Refusal { none, noPlugin, rate, block, channels };
 
 inline const char* refusalName(Refusal r) noexcept {
@@ -217,6 +256,7 @@ public:
         nextDueUs_ = 0;
         pastN_ = 0;
         emptyUs_ = 0;
+        calls_.clear();
         faulted_.store(false);
         stallCause_.store(StallCause::none);
         lastFault_.store(wl::DeviceFault::none);
@@ -327,6 +367,7 @@ public:
                 r_->upRead.store(rd + 1, std::memory_order_release);
                 return stall(StallCause::gap), fault(wl::DeviceFault::stalled);
             }
+            calls_.add(tUs, n, flags, maxBlock_, rate_);
             // Underruns the plugin reported (it played silence: this body was
             // late): `underrunFault` of them within 128 records stall the session.
             if (++windowRecords_ > 128) { windowRecords_ = 1; underrunRun_ = 0; }
@@ -458,6 +499,7 @@ public:
     U underrunCount(UnderrunCause c) const noexcept { return underrunBy_[std::size_t(c)]; }
     std::size_t underrunLogged() const noexcept { return underrunLogN_; }
     const UnderrunInfo& underrun(std::size_t i) const noexcept { return underrunLog_[i]; }
+    const DawCalls& dawCalls() const noexcept { return calls_; }  // BL-017: of the session open now, or the last one
 
 private:
     // One handled record (backend thread only): what an underrun is traced back to.
@@ -589,6 +631,7 @@ private:
     U nextDueUs_{};
     Past past_[kPast]{};
     U pastN_{}, emptyUs_{};
+    DawCalls calls_;
     U underrunBy_[std::size_t(UnderrunCause::count)]{};
     UnderrunInfo underrunLog_[kUnderrunLog]{};
     std::size_t underrunLogN_{};
@@ -597,18 +640,23 @@ private:
 
 // Tools and tests, after stop(): the causes, then up to `most` single underruns
 // (t_ms from t0Us, nowUs clock). No names or paths.
-inline void printUnderruns(const HostBackend& h, U t0Us, std::size_t most = 40) {
-    std::printf("underrun_causes");
+inline std::string underrunCausesText(const HostBackend& h) {
+    std::string t = "underrun_causes";
     for (unsigned c = 0; c < unsigned(UnderrunCause::count); ++c)
-        std::printf(" %s=%llu", underrunName(UnderrunCause(c)), (unsigned long long)h.underrunCount(UnderrunCause(c)));
-    std::printf(" logged=%zu\n", h.underrunLogged());
-    for (std::size_t i = 0; i < std::min(most, h.underrunLogged()); ++i) {
-        const auto& u = h.underrun(i);
-        std::printf("underrun t_ms=%.1f cause=%s daw_interval_us=%llu nominal_us=%llu body_us=%llu publish=%llu backlog=%llu wake=%llu process=%llu\n",
-                    (double(u.atUs) - double(t0Us)) / 1e3, underrunName(u.cause), (unsigned long long)u.intervalUs, (unsigned long long)u.nominalUs,
-                    (unsigned long long)u.bodyUs(), (unsigned long long)u.publishUs, (unsigned long long)u.backlogUs,
-                    (unsigned long long)u.wakeUs, (unsigned long long)u.processUs);
-    }
+        t += std::string(" ") + underrunName(UnderrunCause(c)) + "=" + std::to_string(h.underrunCount(UnderrunCause(c)));
+    return t + " logged=" + std::to_string(h.underrunLogged());
+}
+inline std::string underrunText(const UnderrunInfo& u, U t0Us) {
+    char b[320];
+    std::snprintf(b, sizeof b, "underrun t_ms=%.1f cause=%s daw_interval_us=%llu nominal_us=%llu body_us=%llu publish=%llu backlog=%llu wake=%llu process=%llu",
+                  (double(u.atUs) - double(t0Us)) / 1e3, underrunName(u.cause), (unsigned long long)u.intervalUs, (unsigned long long)u.nominalUs,
+                  (unsigned long long)u.bodyUs(), (unsigned long long)u.publishUs, (unsigned long long)u.backlogUs,
+                  (unsigned long long)u.wakeUs, (unsigned long long)u.processUs);
+    return b;
+}
+inline void printUnderruns(const HostBackend& h, U t0Us, std::size_t most = 40) {
+    std::printf("%s\n", underrunCausesText(h).c_str());
+    for (std::size_t i = 0; i < std::min(most, h.underrunLogged()); ++i) std::printf("%s\n", underrunText(h.underrun(i), t0Us).c_str());
 }
 
 }  // namespace jamroom::bridge

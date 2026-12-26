@@ -6,6 +6,7 @@ Stage 4.5.5j. 이 안내의 단계는 **아직 실제 DAW에서 실행된 적이
 - pluginval 검증
 - 최소 시험 호스트(`bridgehost`)와 본체(`p2bridge mode=body`)를 함께 띄운 2 프로세스 시험
 - 모의 DAW 벤치
+- 결과 로그: 흉내 낸 DAW와 시험 호스트로 확인(BL-017)
 
 처음 실행하는 사람이 결과를 기록한다. 실제 DAW에서 실행하고 기록한 경우에만 "DAW 호환성 시험 성공"으로 적는다. 구조는 `docs/VST3_BRIDGE_IO.md`를 참고한다.
 
@@ -60,11 +61,21 @@ cmake --build build --config Release --target jamroom_bridge_VST3 p2bridge
 
 ### 공통: 본체 실행
 
-명령 프롬프트에서 본체를 먼저 실행한다. 본체는 플러그인을 기다리며, 1초마다 상태를 출력한다.
+명령 프롬프트에서 본체를 먼저 실행한다. 본체는 플러그인을 기다리며, 1초마다 상태를 출력한다. **D1부터 D7까지 한 번에 이어서 하고, 결과는 `log=`에 적은 파일 하나에 모인다**(화면에도 같은 내용이 나온다).
 
 ```bat
-build\Release\p2bridge.exe --allow-loopback-and-recover 1800 mode=body block=256 lead=2 aoo_ms=10 > body_D1.log
+build\Release\p2bridge.exe --allow-loopback-and-recover 3600 mode=body block=256 lead=2 aoo_ms=10 log=daw_256.log
 ```
+
+본체 창에서 글자를 치고 Enter를 누른다.
+
+| 키 | 언제 |
+|---|---|
+| `1`–`7` | 그 단계(D1–D7)를 **시작하기 직전**. 이후의 끊김, 버튼, 연결 횟수가 그 단계의 몫으로 기록된다. 앞 단계로 돌아가도 된다(이어서 더해진다) |
+| `x` | 끊김, 잡음, 이중 소리처럼 **이상한 소리를 들었을 때 바로**. 시각이 남는다 |
+| `q` | 시험을 마칠 때. 단계별 요약을 쓰고 끝난다. Ctrl+C나 창 닫기로 끝내도 요약이 남는다 |
+
+- 같은 이름의 로그가 이미 있으면 시작하지 않는다(앞 결과를 지우지 않기 위해서). 이름을 바꾼다. D6의 "본체 다시 실행"도 새 이름으로 한다.
 
 - 상대(가상 참가자 B)는 440 Hz 사인파(진폭 0.1, −20 dBFS)를 보낸다. Recover 뒤에는 이 소리가 들려야 한다.
 - 블록 128 시험은 `block=128 lead=3 aoo_ms=5`, 64 시험은 `block=64 lead=4 aoo_ms=5`로 실행한다(4.5.5i 후보 설정).
@@ -99,13 +110,33 @@ D6 수명주기 항목:
 
 ## 5. 기록할 결과
 
-- 본체 로그의 이벤트 줄 전부(`bridge_open`, `bridge_fault`, `bridge_refused`, `plugin_stop`, `plugin_recover`, `recover_applied`)와 마지막 `status` 3줄(`records`, `underruns`, `overflows`).
-- 플러그인 창 아래 줄: "Bridge latency", "Underruns", "Dropped blocks".
-- Windows 버전, DAW 이름과 버전, 장치 모델·드라이버 버전, ASIO 버퍼, 들은 소리(끊김·클릭·이중 소리), 실패 시 그 시각.
+**로그 파일 전체**와, 로그가 알 수 없는 다음 항목을 함께 남긴다.
+
+- Windows 버전, DAW 이름과 버전, 장치 모델·드라이버 버전, ASIO 버퍼. 이름, 주소, 파일 경로는 적지 않는다(로그에도 남지 않는다).
+- 들은 소리(끊김·클릭·이중 소리), 표의 기대와 다르게 움직인 항목.
+- 플러그인 창의 상태 문구와 맨 아래 숫자("Underruns", "Dropped blocks").
+
+로그의 맨 끝 `BODY summary` 아래에 단계마다 다음 줄이 나온다. `step=0`은 첫 키를 누르기 전이다.
+
+| 줄 | 값 | 뜻 |
+|---|---|---|
+| `BODY step=N` | `longest_clean_s` | **먼저 볼 값.** 출력이 열린 채 빠진 소리가 하나도 없던 가장 긴 시간. D2는 120 이상이어야 한다 |
+| | `underruns`, `dropped_blocks` | 본체가 늦어 DAW가 무음을 낸 호출 수, 본체에 닿지 못한 입력 블록 수 |
+| | `locks no_ready`, `deadline` | 저절로 잠긴 횟수(데이터 공백, 본체의 처리 지각). Recover를 누를 때까지 무음이다 |
+| | `you_marked` | `x`를 누른 횟수 |
+| `... events` | `opened`, `recover_pressed`, `recover_applied`, `stop_pressed`, `refused`, `second_plugin` | 연결, 플러그인 버튼, 거부(레이트·블록), 두 번째 플러그인이 끼워진 횟수. `recover_pressed`가 `recover_applied`보다 많으면 눌러도 열리지 않은 때가 있다 |
+| | `faults restarted`, `disconnected`, `stopped`, `stalled` | 연결이 끝난 이유: 버퍼나 레이트 변경, 플러그인 제거·DAW 종료, 오프라인 렌더, DAW가 부르지 않음(D3)이나 연속 지각 |
+| `... daw` | `calls`, `other_size` | DAW가 플러그인을 부른 횟수와, 그중 알려 준 버퍼보다 작은 크기로 부른 횟수. 0이 아니면 블록을 나누는 DAW다 |
+| | `bunched`, `late` | 앞 호출의 길이에 비해 절반보다 빨리 온 호출, 1.5배보다 늦게 온 호출. **언더런이 `bunched`가 많은 단계에 몰리면** DAW가 호출을 몰아서 하는 것이다(BL-002의 `daw_interval`) |
+| | `send_off_s`, `one_channel_s`, `peak_at_peer` | Send를 껐거나 Bypass인 시간, 입력이 한 채널이던 시간, 상대에게 닿은 가장 큰 소리(D7) |
+| `quality ... peer->daw` | `original_pct`, `interruptions`, `ticks_cut` | 상대의 소리가 DAW로 넘어가기까지의 품질(`docs/QUALITY_BL025.md`). **플러그인에서 생긴 언더런은 여기 없다.** 위의 `underruns`를 본다 |
+| `quality ... daw->peer` | 같음 | 내 소리가 상대에게 들린 품질 |
+
+연결 하나가 끝날 때마다 나오는 `BODY session=` 줄에는 버퍼(`daw_max_block`), 호출 크기의 범위(`size_min`, `size_max`), 가장 긴 호출 간격(`longest_ms`), 본체가 깨어나는 데 걸린 시간(`body_wake_us`)이 있다. 그 아래 `underrun` 줄은 언더런 하나하나의 원인이다(`docs/VST3_BRIDGE_IO.md` 9.6절). 이벤트 줄(`bridge_open`, `bridge_fault`, `bridge_refused`, `plugin_stop`, `plugin_recover`, `recover_applied`)은 일어난 순서대로 있다.
 
 판정(기록용):
 
-- **DAW 호환성 시험 성공(해당 DAW·버퍼):** D1–D6이 표의 기대대로 동작하고, D2에서 2분간 `underruns`가 늘지 않으며 끊김이 들리지 않는다.
+- **DAW 호환성 시험 성공(해당 DAW·버퍼):** D1–D6이 표의 기대대로 동작하고, D2에서 `longest_clean_s`가 120 이상이고 끊김이 들리지 않는다.
 - **부분 성공:** 연결과 소리는 되지만 언더런, 결함 또는 기대와 다른 수명주기 동작이 있다. 항목과 시각을 적는다.
 - **실패:** 플러그인이 목록에 없음, 로드 실패, DAW 멈춤·충돌, 연결 안 됨.
 

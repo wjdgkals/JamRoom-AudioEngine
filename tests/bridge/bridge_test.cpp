@@ -1167,6 +1167,52 @@ static void underrunCause() {
     }) == V{C::dawInterval}));
 }
 
+// BL-017: how the DAW called the plugin, in virtual time: every number is known.
+static void dawCalls() {
+    Pair pr("calls");
+    static U now;
+    now = 1000000;
+    const BridgeClock clock{nullptr, [](void*) noexcept -> U { return now; }};
+    BridgeClient c(pr.plugin.get(), 91);
+    c.setClock(clock);
+    CHECK(c.activate(48000, 480, 2, true));  // 10 ms
+    HostOptions o; o.manual = true; o.clock = clock;
+    HostBackend h(pr.body.get(), o);
+    EchoSink sink;
+    wl::Negotiated nego{};
+    CHECK(h.open(req(), nego) && h.start(sink));
+    Daw d(480);
+    const auto& s = h.dawCalls();
+    const auto call = [&](U afterUs, int n, bool stereo = true) { now += afterUs; d.call(c, n, stereo); h.pump(); };
+    call(0, 480);                              // the first has no distance
+    for (int k = 0; k < 10; ++k) call(10000, 480);
+    CHECK(s.calls == 11 && s.otherSize == 0 && s.bunched == 0 && s.late == 0 && s.longestUs == 10000 && s.smallest == 480 && s.largest == 480);
+    call(4999, 480);                           // bunched
+    call(5000, 480);                           // exactly half is not
+    CHECK(s.bunched == 1 && s.late == 0);
+    call(15000, 480);                          // exactly one and a half is not
+    call(15001, 480);
+    CHECK(s.bunched == 1 && s.late == 1 && s.longestUs == 15001);
+    call(10000, 96);                           // one device block in two calls
+    call(20, 384);
+    call(8000, 480);                           // on time for the 8 ms before it
+    CHECK(s.calls == 18 && s.otherSize == 2 && s.bunched == 2 && s.late == 1 && s.smallest == 96 && s.largest == 480);
+    CHECK(s.sendOffFrames == 0 && s.monoFrames == 0);
+    call(10000, 480, false);                   // a one-channel track
+    c.setSend(false);
+    call(10000, 480);
+    c.setSend(true);
+    c.setBypassed(true);
+    call(10000, 480);
+    c.setBypassed(false);
+    CHECK(s.monoFrames == 480 && s.sendOffFrames == 960 && s.calls == 21);
+    CHECK(pr.body.get()->downUnderrun.load() == 0);
+    h.close();
+    CHECK(s.calls == 21);                      // still there after the end
+    CHECK(h.open(req(), nego) && s.calls == 0 && s.longestUs == 0 && s.smallest == 0);  // a new session
+    h.close();
+}
+
 int main(int argc, char** argv) {
     const std::string k = argc > 1 ? argv[1] : "";
     if (k == "integrity_fixed") integrityFixed();
@@ -1192,6 +1238,7 @@ int main(int argc, char** argv) {
 #endif
     else if (k == "time_axis") timeAxis();
     else if (k == "underrun_cause") underrunCause();
+    else if (k == "daw_calls") dawCalls();
     else if (k.rfind("realtime_", 0) == 0) {
         const std::string w = argc > 4 ? argv[4] : "poll";
         realtime(std::atoi(k.c_str() + 9), argc > 2 ? std::atof(argv[2]) : 5, argc > 3 ? unsigned(std::atoi(argv[3])) : 0u,

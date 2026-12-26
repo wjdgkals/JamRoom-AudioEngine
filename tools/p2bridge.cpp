@@ -39,15 +39,22 @@
 // level it receives from the DAW. On a bridge fault the body closes A and
 // reopens it locked when the plugin is back. One status line per second.
 // Nothing is resumed without a Recover pressed in the plugin.
+// tools/BodySession.hpp. log=FILE: everything also goes to this one file (an
+// existing one is refused). Keys, then Enter: 1..7 the step of the guide that
+// begins now, x something sounded wrong, q end. Ctrl+C ends it the same way,
+// with the summary.
 #include "P2Engine.hpp"
+#include "BodySession.hpp"
 #include "Measure.hpp"
 #include "PlayingQuality.hpp"
 #include "SilenceReport.hpp"
 #include "bridge/HostBackend.hpp"
 #include "device/SimDevice.hpp"
 
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -215,215 +222,45 @@ struct Side {
     U silencedAtOpen{}, silencedAtStop{}, notReadyAtOpen{}, notReadyAtStop{}, missingAtOpen{}, missingAtStop{}, zeroedAtOpen{}, zeroedAtStop{};
 };
 
-// 4.5.5j.1 CP2: the Recover sequence as timed events. abs_us is the
-// system-wide monotonic clock shared with the plugin's process
-// (PcmBridge nowUs), so a host's own log lines can be placed on it.
-static const char* reasonName(Reason r) {
-    switch (r) {
-        case Reason::none: return "none";
-        case Reason::staleAuthority: return "stale_authority";
-        case Reason::duplicate: return "duplicate";
-        case Reason::badValue: return "bad_value";
-        case Reason::queueFull: return "queue_full";
-        case Reason::resultsFull: return "results_full";
-        case Reason::expired: return "expired";
-        case Reason::staleSource: return "stale_source";
-        case Reason::unsafeRevision: return "unsafe_revision";
-        case Reason::outputUnavailable: return "output_unavailable";
-        case Reason::streamNotReady: return "stream_not_ready";
-    }
-    return "?";
-}
-static void event(U t0, const char* what, const char* detail = "") {
-    const U now = br::nowUs();
-    std::printf("event t_ms=%.3f abs_us=%llu %s %s\n", double(now - t0) / 1e3, (unsigned long long)now, what, detail);
-    std::fflush(stdout);
-}
-
-static int runBody(const P2Config& cfg, double seconds, double toneHz, float amp, bool dawAxis, U bRetryUs, br::WakeMode wake) {
-    const U seeds[2]{1001, 2002};
-    br::SharedRegion map;
-    if (!map.open(br::defaultName())) { std::fprintf(stderr, "shared memory\n"); return 2; }
-    Side A, B;
-    A.name = "a";
-    B.name = "b";
-    br::HostOptions o;
-    o.dawTime = dawAxis;
-    o.wake = wake;
-    o.wakeHandle = map.wakeHandle();
-    o.sleepUs = napThunk;
-    o.threadInit = proAudio;
-    A.host = std::make_unique<br::HostBackend>(map.get(), o);
-    B.dev = std::make_unique<eng::SimDevice>(std::vector<unsigned>{unsigned(cfg.block)});
-    B.dev->setInput(1, toneHz, amp, 0);
-    for (int i = 0; i < 2; ++i) {
-        auto& s = i == 0 ? A : B;
-        P2Config c = cfg;
-        c.seed = seeds[i];
-        c.input = InputSource::device;
-        DeviceBackend& backend = i == 0 ? static_cast<DeviceBackend&>(*A.host) : static_cast<DeviceBackend&>(*B.dev);
+// mode=body: what the operator types, and Ctrl+C or the window's close button.
+static std::atomic<char> bodyKey{0};
+static std::atomic<bool> bodyDone{false};
 #ifdef _WIN32
-        s.eng = std::make_unique<P2Engine>(backend, c, MonotonicClock{nullptr, steadyUs}, Sleeper{nullptr, wintimer::winSleep});
+static BOOL WINAPI onConsole(DWORD what) {
+    bodyKey = 'q';
+    if (what == CTRL_C_EVENT || what == CTRL_BREAK_EVENT) return TRUE;
+    for (int i = 0; i < 400 && !bodyDone; ++i) Sleep(10);  // the window closes when this returns
+    return TRUE;
+}
 #else
-        s.eng = std::make_unique<P2Engine>(backend, c);
+static void onInterrupt(int) { bodyKey = 'q'; }
 #endif
-    }
-    // BL-026: A's stream interruptions and the reason its output ended (report only).
-    StreamLog aLog(4096);
-    std::size_t aLogSeen = 0;
-    U aEndSeen = 0;
-    A.eng->setStreamLog(&aLog);
-    if (!A.eng->connect(*B.eng) || !B.eng->connect(*A.eng)) { std::fprintf(stderr, "loopback setup failed\n"); return 2; }
-    if (B.eng->open(DeviceRequest{"virtual", 48000, 0, 0, 1, 0, ""}) != OpenError::none) { std::fprintf(stderr, "peer b\n"); return 2; }
-    B.eng->start();
-    std::printf("body waiting for the JamRoom Bridge plugin (48 kHz, blocks up to 1024)\n");
-    std::fflush(stdout);
-    const U t0 = steadyUs(nullptr), t0Abs = br::nowUs();
-    bool aOpen = false, bApplied = false, bPending = false, aAppliedSeen = false;
-    U aPlayedAtApply = 0;
-    struct { bool bArr, bPlay, aArr, aPlay, aOut; } seen{};
-    U bRecoverId = 0, bNextTry = 0;
-    U nextLine = t0, cmd = 10, recoverId = 0;
-    br::Refusal lastRefusal = br::Refusal::none;
-    while (double(steadyUs(nullptr) - t0) / 1e6 < seconds) {
-        B.eng->heartbeat();
-        B.eng->service();
-        Result r{};
-        while (B.eng->poll(r))
-            if (r.command.id == bRecoverId && r.outcome != Outcome::accepted) {
-                if (r.outcome == Outcome::applied) bApplied = B.eng->enableSend();
-                bPending = false;
-                char d[96];
-                std::snprintf(d, sizeof d, "id=%llu outcome=%s reason=%s send=%d", (unsigned long long)r.command.id,
-                              r.outcome == Outcome::applied ? "applied" : "rejected", reasonName(r.reason), int(bApplied));
-                event(t0Abs, "peer_b_recover_result", d);
-            }
-        // First signs of each stream (A: B's PCM to the DAW; B: A's PCM from the DAW).
-        if (aOpen) {
-            const auto& pa = A.eng->peerStats(0);
-            const auto& pb = B.eng->peerStats(0);
-                        if (!seen.bArr && pb.arrivals.load()) { seen.bArr = true; event(t0Abs, "peer_b_first_arrival_from_a"); }
-            if (!seen.bPlay && pb.playing.load()) { seen.bPlay = true; event(t0Abs, "peer_b_stream_playing"); }
-            if (!seen.aArr && pa.arrivals.load()) { seen.aArr = true; event(t0Abs, "a_first_arrival_from_b"); }
-            if (!seen.aPlay && pa.playing.load()) { seen.aPlay = true; event(t0Abs, "a_stream_playing"); }
-            if (recoverId && !seen.aOut && pa.framesPlayed.load() > aPlayedAtApply && aAppliedSeen) {
-                seen.aOut = true;
-                event(t0Abs, "a_first_remote_frames_to_daw");
-            }
-        }
-        for (const std::size_t n = aLog.n.load(std::memory_order_acquire); aLogSeen < n; ++aLogSeen) {
-            const auto& g = aLog.v[aLogSeen];
-            if (g.from == g.to) continue;
-            char d[192];
-            std::snprintf(d, sizeof d, "from=%s to=%s tick=%llu at_ms=%.1f arrived=%u since_arrival_ms=%.2f wake_late_ms=%.2f fill=%.3f corr_ppm=%.1f",
-                          streamStateName(g.from), streamStateName(g.to), (unsigned long long)g.tick, (double(g.us) - double(t0)) / 1e3, g.arrived,
-                          g.sinceArrivalUs == ~U(0) ? -1.0 : double(g.sinceArrivalUs) / 1e3, double(g.wakeLateUs) / 1e3, double(g.fill), g.corrPpm);
-            event(t0Abs, "a_stream", d);
-        }
-        if (const auto x = silence::ends(*A.eng); x.last != wl::OutputEnd::none && x.us != aEndSeen) {
-            aEndSeen = x.us;
-            char d[96];
-            std::snprintf(d, sizeof d, "reason=%s at_ms=%.1f frame=%llu", wl::outputEndName(x.last), (double(x.us) - double(t0)) / 1e3, (unsigned long long)x.frame);
-            event(t0Abs, "a_output_ended", d);
-        }
-        if (!aOpen) {
-            if (!A.host->outputs().empty()) {
-                const auto e = A.eng->open(DeviceRequest{br::HostBackend::kName, 48000, 0, 0, int(cfg.sendChannels), 0, ""});
-                if (e == OpenError::none) {
-                    A.eng->start();
-                    aOpen = true;
-                    unsigned st = 0, rc = 0;
-                    A.host->takeRequests(st, rc);  // baseline: earlier presses do nothing
-                    std::printf("bridge_open rate=48000 daw_max_block=%u bridge_latency_frames=%u output=locked (press Recover in the plugin)\n",
-                                map.get()->pluginMaxBlock.load(), A.host->latencyFrames());
-                    event(t0Abs, "a_open");
-                    lastRefusal = br::Refusal::none;
-                } else if (A.host->refusal() != lastRefusal) {
-                    lastRefusal = A.host->refusal();
-                    std::printf("bridge_refused reason=%s rate=%u\n", br::refusalName(lastRefusal), A.host->refusedRate());
-                }
-            }
-        } else {
-            A.eng->heartbeat();
-            if (A.eng->service() == DeviceState::faulted) {
-                const auto f = A.eng->session().fault();
-                std::printf("bridge_fault reason=%s stall=%s -> closed; reopens locked when the plugin is back\n",
-                            eng::faultName(f), br::stallName(A.host->stallCause()));
-                A.host->publishOutputOn(false);
-                A.eng->close();
-                aOpen = false;
-                bApplied = false;  // B lost A's stream: recovered again when A is back
-                seen = {};
-                aAppliedSeen = false;
-                recoverId = 0;
-            } else {
-                unsigned stops = 0, recovers = 0;
-                A.host->takeRequests(stops, recovers);
-                if (stops) {
-                    std::printf("plugin_stop -> emergency_stop=%d\n", int(A.eng->emergencyStop()));
-                    A.host->publishOutputOn(false);
-                }
-                                if (recovers) {
-                    event(t0Abs, "plugin_recover_seen");
-                    recoverId = ++cmd;
-                    const auto res = A.eng->submitRecover(recoverId);
-                    char d[64];
-                    std::snprintf(d, sizeof d, "outcome=%s reason=%s", res.outcome == Outcome::accepted ? "accepted" : "rejected", reasonName(res.reason));
-                    event(t0Abs, "a_recover_submitted", d);
-                    std::printf("plugin_recover -> %s\n", res.outcome == Outcome::accepted ? "accepted" : "rejected");
-                }
-                Result ra{};
-                while (A.eng->poll(ra))
-                    if (ra.command.id == recoverId && ra.outcome != Outcome::accepted) {
-                        if (ra.outcome == Outcome::applied) {
-                            aPlayedAtApply = A.eng->peerStats(0).framesPlayed.load();
-                            aAppliedSeen = true;
-                            const int send = int(A.eng->enableSend());
-                            char d[64];
-                            std::snprintf(d, sizeof d, "send=%d", send);
-                            event(t0Abs, "a_recover_applied", d);
-                            std::printf("recover_applied send=%d\n", send);
-                            A.host->publishOutputOn(true);
-                        } else {
-                            char d[64];
-                            std::snprintf(d, sizeof d, "reason=%s", reasonName(ra.reason));
-                            event(t0Abs, "a_recover_rejected", d);
-                        }
-                    }
-            }
-        }
-        // The virtual peer is this harness's own (it plays nowhere): its
-        // Recover needs A's stream, so it is asked while A is open, with a new
-        // id every 500 ms until applied, and again after A reopens.
-        if (aOpen && !bApplied && !bPending && steadyUs(nullptr) >= bNextTry) {
-            bRecoverId = ++cmd;
-            const auto res = B.eng->submitRecover(bRecoverId);
-            bPending = res.outcome == Outcome::accepted;
-            bNextTry = steadyUs(nullptr) + bRetryUs;
-            char d[96];
-            std::snprintf(d, sizeof d, "id=%llu outcome=%s reason=%s", (unsigned long long)bRecoverId,
-                          bPending ? "accepted" : "rejected", reasonName(res.reason));
-            event(t0Abs, "peer_b_recover_submitted", d);
-        }
-        const U now = steadyUs(nullptr);
-        if (now >= nextLine) {
-            nextLine = now + 1000000;
-            const auto* rg = map.get();
-            std::printf("status t=%.0f open=%d peer_b=%d plugin_alive=%d records=%llu underruns=%llu overflows=%llu daw_peak_at_peer=%.4f\n",
-                        double(now - t0) / 1e6, int(aOpen), int(bApplied), int(br::pluginAlive(*rg, br::nowUs())),
-                        (unsigned long long)rg->hostRecords.load(), (unsigned long long)rg->downUnderrun.load(),
-                        (unsigned long long)rg->upOverflow.load(), double(B.dev->peak.exchange(0.f)));
-            std::fflush(stdout);
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    if (aOpen) { A.eng->emergencyStop(); A.eng->close(); }
-    B.eng->emergencyStop();
-    B.eng->close();
-    A.host->close();
-    br::printUnderruns(*A.host, t0Abs);  // BL-002: every session of this body
-    std::printf("body done\n");
-    return 0;
+static int runBody(const body::Options& o, const std::string& file) {
+    static_assert(std::atomic<char>::is_always_lock_free);
+    int rc = 2;
+    {
+        pair::Log log;
+        if (!log.open(file)) { std::fprintf(stderr, "log file exists already or cannot be written\n"); return 2; }
+#ifdef _WIN32
+        SetConsoleCtrlHandler(onConsole, TRUE);
+#else
+        if (std::signal(SIGINT, onInterrupt) == SIG_IGN) std::signal(SIGINT, SIG_IGN);  // started in the background
+#endif
+        std::thread([] {
+            std::string s;
+            while (std::getline(std::cin, s)) if (!s.empty()) bodyKey = s[0];
+        }).detach();
+        body::Host host;
+        host.sleepUs = napThunk;
+        host.threadInit = proAudio;
+#ifdef _WIN32
+        host.sleeper = {nullptr, wintimer::winSleep};
+#endif
+        host.command = [] { return bodyKey.exchange(0); };
+        rc = body::run(o, host, log);
+    }  // everything is written
+    bodyDone = true;
+    return rc;
 }
 
 int main(int argc, char** argv) {
@@ -439,7 +276,7 @@ int main(int argc, char** argv) {
     const double seconds = std::atof(argv[2]);
     if (!(seconds >= 14 && seconds <= 3600)) { std::fprintf(stderr, "seconds 14..3600\n"); return 2; }
     P2Config cfg{};
-    std::string mode, sb = "256";
+    std::string mode, sb = "256", logFile;
     unsigned daw = 256, margin = 0;
     float amp = 0.1f;
     double toneHz = 440;
@@ -469,6 +306,7 @@ int main(int argc, char** argv) {
         else if (k == "tone_hz") toneHz = std::atof(v.c_str());
         else if (k == "axis" && (v == "body" || v == "daw")) dawAxis = v == "daw";
         else if (k == "daw_sizes") dawSizes = sizesOf(v);
+        else if (k == "log") logFile = v;  // body mode
         else if (k == "b_retry_ms") bRetryMs = U(std::atoll(v.c_str()));
         else if (k == "wake" && (v == "poll" || v == "event" || v == "hybrid"))
             wake = v == "poll" ? br::WakeMode::poll : v == "event" ? br::WakeMode::event : br::WakeMode::hybrid;
@@ -497,7 +335,14 @@ int main(int argc, char** argv) {
     if (!(amp > 0 && amp <= 0.25f) || daw < 16 || daw > 1024) { std::fprintf(stderr, "amp 0..0.25, daw 16..1024\n"); return 2; }
     const bool bridge = mode == "bridge";
     aoo_initialize();
-    if (mode == "body") return runBody(cfg, seconds, toneHz, amp, dawAxis, bRetryMs * 1000, wake);
+    if (mode != "body" && !logFile.empty()) { std::fprintf(stderr, "log= is for mode=body\n"); return 2; }
+    if (mode == "body") {
+        body::Options o;
+        o.cfg = cfg; o.seconds = seconds; o.toneHz = toneHz; o.amp = amp; o.dawAxis = dawAxis; o.peerRetryUs = bRetryMs * 1000; o.wake = wake;
+        const int rc = runBody(o, logFile);
+        std::fflush(nullptr);
+        std::_Exit(rc);  // the thread that reads the keyboard still waits in it
+    }
     const U seeds[2]{1001, 2002};
     // Destroyed last: the engines' sessions (HostBackend) and the DAW use the mappings.
     br::SharedRegion bodyMap;
