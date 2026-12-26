@@ -2237,7 +2237,7 @@ int main(int argc, char** argv) {
     // is filled per hole than with straight lines, and there is no step at its end.
     // Those are felt for one frame of a slower sender (BL-034), filled as 2.
     tests["sinc-rates"] = [] {
-        for (const auto& [rate, reach] : {std::pair<double, U>{32000, 22 - 2}, {44100, 17 - 2}, {48000, 15}}) {
+        for (const auto& [rate, reach] : {std::pair<double, U>{32000, 22 - 2}, {44100, 17 - 2}, {48000, 15}, {88200, 18}, {96000, 16}, {192000, 17}}) {
             U filled[2]{}, lost = 0;
             double bend[2]{}, quiet = 0;
             for (int k = 0; k < 3; ++k) {  // no loss, then loss: with the better one, with AOO's own
@@ -2250,7 +2250,7 @@ int main(int argc, char** argv) {
                 s->p[0].rec.conceal = true;
                 auto f = std::make_unique<FaultPlan>();
                 f->lossByTime = true;
-                if (k) f->rules.push_back({0, 11.0, 14.0, 1, 0.05});
+                if (k) f->rules.push_back({0, 11.0, 14.0, 1, rate > 48000 ? 0.2 : 0.05});  // shorter blocks: more of them are sent again in time
                 s->p[0].fault = std::move(f);
                 make(*s, 1);
                 s->p[1].dev->rate = rate;
@@ -2302,6 +2302,69 @@ int main(int argc, char** argv) {
                 std::printf("INFO %stop %.4f, sharpest bend %.6f, %.1f times the tone's own\n", n.c_str(), top, most, most / own);
                 expect(top > 0.05 && s->p[0].eng->peerStats(0).framesPlayed > sec(5), n + "heard");
                 expect(most <= 4 * own, n + "no tick");
+            }
+    };
+
+    // BL-036: a sender at 88.2 kHz and up plays 1 kHz, and with it a tone nobody can
+    // hear that the change of rate puts at 5 kHz. Through the whole engine, with a
+    // straight line (it is there, as loud as it was sent) and with the better
+    // resampler (it is not); some blocks are lost, and the queue does the same in both.
+    tests["rate-fold"] = [] {
+        for (const auto& [mine, theirs] : {std::pair<double, double>{48000, 96000}, {48000, 88200}, {48000, 192000}, {44100, 96000}})
+            for (unsigned B : {256u, 128u, 64u}) {
+                const double high = mine - 5000;
+                double heard[2]{}, folded[2]{};
+                std::array<U, 5> did[2]{};
+                for (int on = 0; on < 2; ++on) {
+                    auto s = build(2);
+                    s->block = B;
+                    s->noRef = true;
+                    s->wakeTimes = true;
+                    s->seconds = 20;
+                    s->sizes.assign(2, {B});
+                    s->p[0].sinc = on;
+                    s->p[0].rec.supplyHoldMs = 500;
+                    s->p[0].fault = std::make_unique<FaultPlan>();
+                    s->p[0].fault->lossByTime = true;
+                    s->p[0].fault->rules.push_back({0, 14.0, 18.0, 1, 0.3});
+                    make(*s, 1);
+                    s->p[0].dev->rate = mine;
+                    s->p[1].dev->rate = theirs;
+                    s->p[1].dev->ppm = 80;
+                    s->p[0].dev->gen = [](U) { return 0.f; };
+                    s->p[1].dev->gen = [theirs = theirs, high](U k) {
+                        const double t = double(k) / theirs;
+                        return float(0.1 * std::sin(6.283185307179586 * std::fmod(1000 * t, 1.0)) + 0.1 * std::sin(6.283185307179586 * std::fmod(high * t, 1.0)));
+                    };
+                    mesh(*s, 2);
+                    run(*s, {0, 1});
+                    // One second, faded in and out: the level at `hz`, or within 20 Hz of it.
+                    const auto at = [&](double hz) {
+                        double most = 0;
+                        for (double f = hz - 20; f <= hz + 20; f += 0.5) {
+                            double re = 0, im = 0;
+                            for (U i = 0; i < U(mine); ++i) {
+                                const double w = 0.5 - 0.5 * std::cos(6.283185307179586 * double(i) / mine), a = 6.283185307179586 * f * double(i) / mine, v = s->p[0].dev->left[U(12 * mine) + i];
+                                re += w * v * std::cos(a);
+                                im += w * v * std::sin(a);
+                            }
+                            most = std::max(most, std::hypot(re, im) * 4 / mine);
+                        }
+                        return 20 * std::log10(most / 0.1 + 1e-9);
+                    };
+                    heard[on] = at(1000);
+                    folded[on] = at(5000);
+                    const auto& q = s->p[0].eng->peerStats(0);
+                    did[on] = {U(q.framesPlayed), U(q.aooLost), U(q.gaps), U(q.staleResets), U(q.occRef)};
+                }
+                const std::string n = "rate-fold " + std::to_string(int(mine)) + " hears " + std::to_string(int(theirs)) + ", " + std::to_string(B) + ": ";
+                std::printf("INFO %s%.0f Hz is heard at 5 kHz: %.1f dB, with the better resampler %.1f; 1 kHz %.2f and %.2f dB; lost %llu blocks\n", n.c_str(), high, folded[0], folded[1], heard[0], heard[1], (unsigned long long)did[1][1]);
+                // Over a second the rate wanders a little (docs/RESAMPLER_BL016.md 4), in both alike.
+                expect(heard[1] > -0.5 && std::fabs(heard[1] - heard[0]) < 0.05, n + "what was played is heard as loud as without it");
+                expect(folded[0] > -10, n + "the tone is there to fold");
+                expect(folded[1] < -60, n + "nothing is heard that was not played");
+                expect(did[1][1] > 5, n + "blocks were lost");
+                expect(did[0] == did[1], n + "the queue does the same as without it, also when blocks are lost");
             }
     };
 

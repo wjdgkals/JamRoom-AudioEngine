@@ -205,7 +205,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_executable(resampler_test tests/engine/resampler_test.cpp)
     target_link_libraries(resampler_test PRIVATE jae_engine)
     target_compile_options(resampler_test PRIVATE ${jae_warnings})
-    foreach(s same response copy channels edge cost)
+    foreach(s same response copy channels edge fold cost)
         add_test(NAME engine_resampler_${s} COMMAND resampler_test ${s})
     endforeach()
     # BL-017: two engines that know each other by address (docs/PAIR_TEST_GUIDE_KO.md).
@@ -275,7 +275,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               stereo-mixed-256 stereo-mixed-128 stereo-mixed-64 stereo-mixed-variable-256 stereo-mixed-variable-128 stereo-mixed-variable-64  # BL-015
               stereo-same-256 stereo-same-128 stereo-same-64 stereo-loss-256 stereo-loss-128 stereo-loss-64
               stereo-daw-256 stereo-daw-128 stereo-daw-64 stereo-balance stereo-change stereo-stop stereo-load
-              sinc-same-256 sinc-same-128 sinc-same-64 sinc-quality sinc-rates rate-ticks rate-far-256 rate-far-128 rate-far-64 rate-blocks  # BL-016
+              sinc-same-256 sinc-same-128 sinc-same-64 sinc-quality sinc-rates rate-ticks rate-far-256 rate-far-128 rate-far-64 rate-blocks rate-fold  # BL-016
               drift-plain drift-adapt drift-conceal drift-stereo drift-sinc drift-all drift-reopen drift-bursts-128 drift-bursts-64 headroom-policy
               drift-blocks-64-256 drift-blocks-128-256 drift-blocks-64-128 drift-blocks-256-128  # APR-008
               life-stall-policy-256 life-stall-policy-128 life-stall-policy-64)  # APR-009
@@ -284,7 +284,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     endforeach()
     # BL-016: some of them again with the better resampler for everyone.
     foreach(s conceal-loss-128-slow conceal-resync-mix-64 conceal-sizes-256-64 conceal-sizes-64-256 fill-account answer-128 heard-256
-              stereo-same-128 stereo-loss-256 goal-128 headroom-128 mixed-everything-128 life-short-128)
+              stereo-same-128 stereo-loss-256 goal-128 headroom-128 mixed-everything-128 life-short-128 rate-far-256 rate-far-128 rate-far-64 rate-blocks)
         add_test(NAME engine_sinc_${s} COMMAND mdev ${s})
         set_tests_properties(engine_sinc_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine ENVIRONMENT MDEV_SINC=1)
     endforeach()

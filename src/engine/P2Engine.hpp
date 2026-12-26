@@ -721,6 +721,8 @@ struct P2Config {
     // BL-016 (docs/RESAMPLER_BL016.md, default off): what is heard is resampled with
     // 16 samples around each instead of a straight line between two. 7 frames
     // (0.15 ms) more delay; the queue and every decision about it are the same.
+    // BL-036: it also keeps what a sender of a much higher rate plays above this
+    // device's range from being heard as another sound. Without it that folds.
     bool sincResampler{false};
     static constexpr U rightSeed = 500009;  // synthetic ident input: seed of the right side - seed
     // Research comparison only: tag spacing at the nominal rate (no fitted
@@ -2458,9 +2460,10 @@ private:
         sl.capacity = std::max(1.0, std::ceil(std::max(std::floor(std::max(0, cfg_.aooBufferMs) * theirs / 1000), double(cfg_.block)) / size)) * size * (rate_ > 0 ? rate_ : 48000.0) / theirs;
         sl.each = size * (rate_ > 0 ? rate_ : 48000.0) / theirs / double(cfg_.block);
         sl.steady = U(std::ceil(1.5 * double(cfg_.block) * theirs / (size * (rate_ > 0 ? rate_ : 48000.0))));
-        // Those 14 are the sender's frames; one more, as the ratio moves.
+        // Those 14 are the sender's frames (more of a much faster one, BL-036); one
+        // more, as the ratio moves.
         if (cfg_.sincResampler)
-            sl.feltReach = int(std::ceil((jamroom::SincTable::taps - 2) * (rate_ > 0 ? rate_ : 48000.0) / std::max(8000, int(f.header.samplerate)))) + 1;
+            sl.feltReach = int(std::ceil((jamroom::soundTaps(int(f.header.samplerate), rate_ > 0 ? int(rate_) : 48000) - 2) * (rate_ > 0 ? rate_ : 48000.0) / std::max(8000, int(f.header.samplerate)))) + 1;
         else  // BL-034: a stream of a lower rate is read one of its frames later
             // (more than that many of mine, also at a whole ratio: the clocks differ)
             sl.feltReach = f.header.samplerate < std::int32_t(rate_) ? int(rate_ / std::max(8000, int(f.header.samplerate))) + 1 : 0;
@@ -3285,7 +3288,7 @@ private:
     // Removed slots are freed; the workers re-apply every slot at their
     // first step (seen epochs reset).
     bool setupAoo() {
-        if (cfg_.sincResampler) (void)jamroom::SincTable::get();  // built here, not on the RX worker
+        if (cfg_.sincResampler) (void)jamroom::SincTable::get(), (void)jamroom::FoldTable::get();  // built here, not on the RX worker
         src_ = aoo_source_new(cfg_.aooId);
         if (!src_) return false;
         aoo_format_pcm f{};

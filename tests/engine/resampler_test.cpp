@@ -6,6 +6,8 @@
 //   channels   each channel as if it were alone; nothing old after clear()
 //   edge       another rate, any block size: a read is never out of reach (BL-035), every sample lies on the straight line
 //              between two of the sender's (BL-034), also at the end of what has come
+//   fold       a sender of a much higher rate (BL-036): what is above the range of this
+//              device does not come back as a sound that was never played
 //   cost       time per block (report only)
 #include "JamroomResampler.hpp"
 
@@ -259,6 +261,133 @@ void edge() {
             }
 }
 
+// BL-036: tones of a faster sender, the line and the better one. Level of what
+// comes out against the tone itself: for those that fit, how much of it is
+// there; for the others, how loud the sound is that they turn into.
+void fold() {
+    const auto level = [](int from, int to, double hz, bool sinc, double ppm) {
+        jamroom::Resampler r;
+        r.setup(256, 256, from, to, 1, sinc);
+        r.update(from, to * (1 + ppm * 1e-6));
+        std::vector<float> x(256), y(256);
+        const double w = 2 * pi * hz / from;
+        long in = 0;
+        double sum = 0;
+        for (int k = 0; k < 120; ++k) {
+            while (r.read_available() < 256) {
+                for (auto& v : x) v = float(0.5 * std::sin(w * double(in++)));
+                r.write(x.data(), 256);
+            }
+            r.read(y.data(), 256);
+            for (float v : y) sum += k < 8 ? 0 : double(v) * v;
+        }
+        return 10 * std::log10(sum / (112 * 256) / 0.125 + 1e-12);
+    };
+    for (auto [from, to] : {std::pair{96000, 48000}, {88200, 48000}, {192000, 48000}, {96000, 44100}, {88200, 44100}, {176400, 44100}, {192000, 96000}, {48000, 32000}, {192000, 44100}, {192000, 16000}}) {
+        const std::string n = "fold " + std::to_string(from) + " to " + std::to_string(to) + ": ";
+        const double top = std::min(16000.0, 0.34 * to);
+        double line = -200, better = -200, at = 0, off = 0, offLine = 0;
+        for (double hz = 500; hz < from / 2.0; hz += 500) {
+            const double lands = std::fabs(hz - to * std::round(hz / to));  // the frequency it is heard at
+            if (hz <= top) {
+                offLine = std::max(offLine, std::fabs(level(from, to, hz, false, 100)));
+                off = std::max({off, std::fabs(level(from, to, hz, true, 100)), std::fabs(level(from, to, hz, true, -100))});
+            } else if (hz > to / 2.0 && lands <= 0.42 * to && lands <= 18500) {
+                line = std::max(line, level(from, to, hz, false, 100));
+                const double b = std::max(level(from, to, hz, true, 100), level(from, to, hz, true, -100));
+                if (b > better) better = b, at = hz;
+            }
+        }
+        std::printf("INFO %sloudest that folds: the line %.1f dB, the better one %.1f dB (%.0f Hz); up to %.0f Hz off by %.2f and %.3f dB\n", n.c_str(), line, better, at, top, offLine, off);
+        expect(better <= -60, n + "nothing above its range folds back louder than -60 dB");
+        expect(off <= 0.15, n + "what is in its range stays, within 0.15 dB");
+    }
+    // The same to read and to write at every step as without it, the sound as
+    // early as said, each channel by itself, nothing old after clear().
+    for (int from : {88200, 96000, 192000}) {
+        const std::string n = "fold " + std::to_string(from) + " to 48000: ";
+        jamroom::Resampler on, line, one;
+        on.setup(128, 128, from, 48000, 2, true);
+        line.setup(128, 128, from, 48000, 2, false);
+        one.setup(128, 128, from, 48000, 1, true);
+        std::mt19937 rng(9);
+        std::vector<float> x(256), a(256), b(256), c(128), l(128);
+        bool same = true, apart = true;
+        double err = 0, sum = 0, t = -double(jamroom::soundTaps(from, 48000) / 2 - 1);
+        long in = 0;
+        for (int k = 0; k < 20000; ++k) {
+            const double sr = 48000 * (1 + double(int(rng() % 2001) - 1000) * 1e-6);
+            for (auto* r : {&on, &line, &one}) r->update(from, sr);
+            while (line.read_available() < 256 && line.write_available() >= 256) {
+                for (std::size_t i = 0; i < 128; ++i, ++in) {
+                    x[2 * i] = l[i] = float(0.5 * std::sin(2 * pi * std::fmod(3000 * double(in) / from, 1.0)));
+                    x[2 * i + 1] = float(int(rng() % 2001) - 1000) * 1e-3f;
+                }
+                on.write(x.data(), 256);
+                line.write(x.data(), 256);
+                one.write(l.data(), 128);
+                same = same && on.read_available() == line.read_available() && on.write_available() == line.write_available() && on.queued() == line.queued();
+            }
+            if (line.read_available() >= 256) {
+                on.read(a.data(), 256);
+                line.read(b.data(), 256);
+                one.read(c.data(), 128);
+                for (std::size_t i = 0; i < 128; ++i, t += from / sr) {
+                    apart = apart && a[2 * i] == c[i];
+                    const double s = 0.5 * std::sin(2 * pi * std::fmod(3000 * t / from, 1.0));
+                    if (k > 10) err += (a[2 * i] - s) * (a[2 * i] - s), sum += s * s;
+                }
+            }
+            same = same && on.read_available() == line.read_available() && on.write_available() == line.write_available() && on.queued() == line.queued();
+        }
+        std::printf("INFO %s%.3f ms later, error of 3 kHz %.1f dB\n", n.c_str(), (jamroom::soundTaps(from, 48000) / 2 - 1) * 1000.0 / from, 10 * std::log10(err / sum));
+        expect(same, n + "as much to read, to write and queued at every step");
+        expect(apart, n + "each channel as if it were alone");
+        expect(err / sum <= 1e-6, n + "3 kHz as it was sent, that much later (error at most -60 dB)");
+        on.clear();
+        std::fill(x.begin(), x.end(), 0.f);
+        while (on.read_available() < 256) on.write(x.data(), 256);
+        on.read(a.data(), 256);
+        expect(std::all_of(a.begin(), a.end(), [](float v) { return v == 0.f; }), n + "nothing old after clear()");
+    }
+    // Which senders are filtered: nothing changes for rates near each other.
+    using jamroom::soundFolds;
+    using jamroom::soundTaps;
+    expect(!soundFolds(48000, 48000) && !soundFolds(48000, 44100) && !soundFolds(44100, 48000) && !soundFolds(48000, 96000) && soundFolds(88200, 48000) && soundFolds(88200, 44100), "fold: only of a much faster sender");
+    expect(soundTaps(48000, 44100) == 16 && soundTaps(48000, 48000) == 16 && soundTaps(96000, 48000) == 32 && soundTaps(192000, 48000) == 64 && soundTaps(192000, 44100) == 72 && soundTaps(192000, 16000) == 192, "fold: as many of its frames as last 16 of mine");
+    expect(soundTaps(2000000000, 8000) == jamroom::FoldTable::most, "fold: bounded work");
+    // Filled as far as it lets itself be: what is read is not overwritten. Against
+    // one with far more room than it asks for.
+    for (int from : {48000, 88200, 96000, 192000})
+        for (int to : {48000, 44100, 16000})
+            for (int B : {64, 256}) {
+                jamroom::Resampler tight, wide;
+                tight.setup(B, B, from, to, 1, true);
+                wide.setup(B * 40, B, from, to, 1, true);
+                std::mt19937 rng(13);
+                std::vector<float> x(static_cast<std::size_t>(B)), a(x.size()), b(x.size());
+                bool same = true;
+                long reads = 0;
+                for (int k = 0; k < 2000; ++k) {
+                    const double sr = to * (1 + double(int(rng() % 2001) - 1000) * 1e-6);
+                    tight.update(from, sr);
+                    wide.update(from, sr);
+                    while (tight.write_available() >= B) {
+                        for (auto& v : x) v = float(int(rng() % 2001) - 1000) * 1e-3f;
+                        tight.write(x.data(), B);
+                        wide.write(x.data(), B);
+                    }
+                    if (tight.read_available() < B) { same = false; break; }
+                    tight.read(a.data(), B);
+                    wide.read(b.data(), B);
+                    // The place in the ring is counted from another start: rounding.
+                    for (std::size_t i = 0; i < a.size(); ++i) same = same && std::fabs(a[i] - b[i]) < 1e-4f;
+                    ++reads;
+                }
+                expect(same && reads == 2000, "fold " + std::to_string(from) + " to " + std::to_string(to) + ", " + std::to_string(B) + ": right when it is full");
+            }
+}
+
 void cost() {
     for (int B : {64, 128, 256}) {
         std::vector<float> x(std::size_t(B), 0.1f);
@@ -274,6 +403,18 @@ void cost() {
         Pair p(B, B, 1);
         jamroom::Resampler line;
         line.setup(B, B, 48000, 48000, 1, false);
+        for (int from : {96000, 192000}) {  // BL-036
+            jamroom::Resampler far;
+            far.setup(B, B, from, 48000, 1, true);
+            far.update(from, 48005);
+            const auto t = std::chrono::steady_clock::now();
+            for (int k = 0; k < 20000; ++k) {
+                while (far.read_available() < B) far.write(x.data(), B);
+                far.read(x.data(), B);
+            }
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count() / 20000;
+            std::printf("INFO cost %3d frames of a sender at %d: sinc %.2f us (%.3f %% of the block)\n", B, from, us, us / (B / 0.048) * 100);
+        }
         const double a = time(p.own), l = time(line), b = time(p.sinc);
         std::printf("INFO cost %3d frames: AOO's %.2f us, the line %.2f us, sinc %.2f us (%.3f %% of the block)\n", B, a, l, b, b / (B / 0.048) * 100);
     }
@@ -287,6 +428,7 @@ int main(int argc, char** argv) {
     if (s == "copy" || s.empty()) copy();
     if (s == "channels" || s.empty()) channels();
     if (s == "edge" || s.empty()) edge();
+    if (s == "fold" || s.empty()) fold();
     if (s == "cost" || s.empty()) cost();
     std::printf("%s\n", failures ? "FAILED" : "OK");
     return failures != 0;
