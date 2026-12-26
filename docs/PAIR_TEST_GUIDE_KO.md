@@ -43,7 +43,7 @@ p2win pair --allow-network-and-recover peer=<상대 IPv4> type=asio device="<정
 1. `peer answers`가 나올 때까지 기다린다(최대 10초쯤). `hint`가 나오면 6절을 본다.
 2. 양쪽에서 `r` + Enter. `recover applied (output open)`이 나와야 한다. `nothing to play from the peer yet`이면 몇 초 뒤 다시 `r`을 누른다.
 3. 상대의 잡음이 작게 들리는지 확인한다. **양쪽 모두 `r`을 눌러야 서로 들린다**(누르기 전에는 0을 보낸다).
-4. 시간이 끝날 때까지 둔다. 끊기는 소리가 들리면 시각을 적는다. `output_locked`가 나오면 이유를 확인하고 `r`로 다시 연다. **몇 번 눌렀는지도 결과다.**
+4. 시간이 끝날 때까지 둔다. 끊기는 소리가 들리면 시각을 적는다. `output_locked`가 나오면 이유를 확인하고 `r`로 다시 연다. **몇 번 눌렀는지도 결과다.** `device_fault`나 `device open but silent`가 나오면 장치 문제다. `t`로 장치를 다시 열고 `r`을 누른다.
 5. 끝나면 두 사람의 로그를 모두 보관한다. 한쪽 로그만으로는 반대 방향을 알 수 없다.
 
 | 키 | 동작 |
