@@ -15,7 +15,9 @@
 // BL-034: the last sample of a read can lie between the last frame written and the
 // next one, which is not here yet (by up to 1 - srfrom / srto of a frame: 0.08 from
 // 44.1 to 48 kHz, 0.0001 between two devices of the same rate). AOO took what its
-// ring held there, 2.5 blocks old: a tick. Here the line goes on as it came.
+// ring held there, 2.5 blocks old: a tick. Here a stream of a lower rate is read
+// one of its frames later (0.02 ms), where both ends of the line are always here.
+// At equal rates nothing is later: the last frame stands in for the next.
 
 #include "SincTable.hpp"
 #include "common.hpp"
@@ -28,14 +30,15 @@ namespace jamroom {
 // The interface of aoo::dynamic_resampler. `n` counts samples of all channels.
 class Resampler {
 public:
-    void setup(std::int32_t nfrom, std::int32_t nto, std::int32_t, std::int32_t, std::int32_t nchannels, bool sinc) {
+    void setup(std::int32_t nfrom, std::int32_t nto, std::int32_t srfrom, std::int32_t srto, std::int32_t nchannels, bool sinc) {
         table_ = sinc ? &SincTable::get() : nullptr;
+        behind_ = !sinc && srfrom < srto;
         nchannels_ = std::max<std::int32_t>(1, nchannels);
         space_ = std::int32_t(std::max(nfrom, nto) * nchannels_ * 2.5);  // AOO_RESAMPLER_SPACE
         // Whole frames (AOO's ring ended within one if the block was odd: the
         // channels changed places). Behind what can still be read: the frames
         // before it, and one ahead.
-        frames_ = (space_ + nchannels_ - 1) / nchannels_ + (sinc ? SincTable::taps + 1 : 1);
+        frames_ = (space_ + nchannels_ - 1) / nchannels_ + (sinc ? SincTable::taps + 1 : 2);
         // Each channel by itself, twice in a row: any `taps` frames lie together.
         buffer_.assign(std::size_t(nchannels_) * std::size_t(frames_) * 2, 0.f);
         clear();
@@ -57,11 +60,8 @@ public:
             for (std::int32_t c = 0; c < nchannels_; ++c) put(c, float(data[i * nchannels_ + c]));
             if (++wrpos_ == frames_) wrpos_ = 0;
         }
-        // BL-034: until the next frame comes, the line through the last two.
-        for (std::int32_t c = 0; c < nchannels_; ++c) {
-            const float* last = channel(c) + wrpos_ + frames_ - 1;
-            put(c, 2 * last[0] - last[-1]);
-        }
+        // The last sample read may lie a hair behind the last one written.
+        for (std::int32_t c = 0; c < nchannels_; ++c) put(c, table_ ? 0.f : channel(c)[wrpos_ + frames_ - 1]);
         balance_ += n;
     }
     void read(aoo_sample* data, std::int32_t n) {
@@ -75,8 +75,9 @@ public:
                 if (from < 0) from += frames_;
                 for (std::int32_t c = 0; c < nchannels_; ++c) data[i + c] = table_->at(channel(c) + from, fract);
             } else {
+                const std::int32_t from = !behind_ ? index : index ? index - 1 : frames_ - 1;
                 for (std::int32_t c = 0; c < nchannels_; ++c) {
-                    const float* x = channel(c) + index;
+                    const float* x = channel(c) + from;
                     const double a = x[0], b = x[1];
                     data[i + c] = aoo_sample(fract == 0 ? a : a + (b - a) * fract);
                 }
@@ -92,6 +93,7 @@ private:
     void put(std::int32_t c, float v) noexcept { channel(c)[wrpos_] = channel(c)[wrpos_ + frames_] = v; }
 
     const SincTable* table_{};  // nullptr: straight lines
+    bool behind_{};             // read one frame later
     std::vector<float> buffer_;
     std::int32_t nchannels_{1}, space_{}, frames_{}, wrpos_{};
     double rdpos_{}, balance_{}, ratio_{1};

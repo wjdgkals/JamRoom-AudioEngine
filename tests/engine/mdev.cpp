@@ -2234,9 +2234,10 @@ int main(int argc, char** argv) {
 
     // BL-016: a sender at another rate. The filter reaches over 14 of its
     // frames, which last longer here (one more: the ratio moves): so much more
-    // is filled per hole than with AOO's own, and there is no step at its end.
+    // is filled per hole than with straight lines, and there is no step at its end.
+    // Those are felt for one frame of a slower sender (BL-034), filled as 2.
     tests["sinc-rates"] = [] {
-        for (const auto& [rate, reach] : {std::pair<double, U>{32000, 22}, {44100, 17}, {48000, 15}}) {
+        for (const auto& [rate, reach] : {std::pair<double, U>{32000, 22 - 2}, {44100, 17 - 2}, {48000, 15}}) {
             U filled[2]{}, lost = 0;
             double bend[2]{}, quiet = 0;
             for (int k = 0; k < 3; ++k) {  // no loss, then loss: with the better one, with AOO's own

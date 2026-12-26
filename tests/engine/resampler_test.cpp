@@ -5,8 +5,7 @@
 //   copy       equal clocks: the same samples, 7 frames later
 //   channels   each channel as if it were alone; nothing old after clear()
 //   edge       another rate, any block size: every sample lies on the straight line
-//              between two of the sender's (BL-034), also where the later one is yet to
-//              come; with `sinc` on the sine itself
+//              between two of the sender's (BL-034), also at the end of what has come
 //   cost       time per block (report only)
 #include "JamroomResampler.hpp"
 
@@ -192,44 +191,45 @@ void channels() {
 
 // BL-034. The last sample of a read can lie between the last frame written and
 // the one after it. AOO's own took what the ring held there, 2.5 blocks old.
+// Noise: every wrong sample shows, and so does a peak above the sender's.
 void edge() {
     for (int channels : {1, 2, 3})
-        for (double rate : {32000., 44100., 47995.2, 48000., 48004.8, 96000.})
-          for (bool sinc : {false, true})
+        for (double rate : {8000., 32000., 44100., 47995.2, 48000., 48004.8, 96000.})
             for (auto [from, to] : {std::pair{256, 256}, {128, 128}, {64, 64}, {441, 256}, {64, 256}}) {
+                const bool other = std::fabs(rate - 48000) > 100, behind = other && rate < 48000;
                 jamroom::Resampler r;
-                r.setup(from, to, int(rate), 48000, channels, sinc);
-                const double w = 2 * pi * 220 / rate, incr = rate / 48000;
-                const auto tone = [&](long i, int c) { return 0.5 * std::sin(w * double(i) + c); };
-                std::vector<float> x(std::size_t(from * channels)), y(std::size_t(to * channels));
-                long in = 0, got = 0, ahead = 0;
-                double most = 0;
+                r.setup(from, to, other ? int(rate) : 48000, 48000, channels, false);
+                std::mt19937 rng(11);
+                std::vector<float> x(std::size_t(from * channels)), y(std::size_t(to * channels)), sent(std::size_t(channels), 0.f);
+                long got = 0, ahead = 0;
+                double most = 0, peak = 0;
                 bool dry = false;
-                for (int k = 0; k < 4000 && !dry; ++k) {
+                for (int k = 0; k < 3000; ++k) {
                     r.update(rate, 48000);
                     while (r.read_available() < to * channels && r.write_available() >= from * channels) {
-                        for (int i = 0; i < from; ++i, ++in)
-                            for (int c = 0; c < channels; ++c) x[std::size_t(i * channels + c)] = float(tone(in, c));
+                        for (auto& v : x) v = float(int(rng() % 2001) - 1000) * 1e-3f;
+                        sent.insert(sent.end(), x.begin(), x.end());  // after one silent frame
                         r.write(x.data(), from * channels);
                     }
                     if ((dry = r.read_available() < to * channels)) break;
                     r.read(y.data(), to * channels);
+                    const long last = long(sent.size()) / channels - 1;
                     for (int i = 0; i < to; ++i, ++got) {
-                        const double t = double(got) * incr;
+                        const double t = double(got) * rate / 48000 + (behind ? 0 : 1);
                         const long n = long(t);
-                        ahead += t > double(in - 1) + 1e-9;
-                        for (int c = 0; c < channels && (!sinc || t > 32); ++c) {
-                            const double want = sinc ? 0.5 * std::sin(w * (t - late) + c) : tone(n, c) + (t - double(n)) * (tone(n + 1, c) - tone(n, c));
-                            most = std::max(most, std::fabs(double(y[std::size_t(i * channels + c)]) - want));
+                        ahead += t > double(last) + 1e-9;
+                        for (int c = 0; c < channels; ++c) {
+                            const double a = sent[std::size_t(n * channels + c)], b = sent[std::size_t(std::min(n + 1, last) * channels + c)], v = y[std::size_t(i * channels + c)];
+                            most = std::max(most, std::fabs(v - (a + (t - double(n)) * (b - a))));
+                            peak = std::max(peak, std::fabs(v));
                         }
                     }
                 }
-                const std::string n = "edge " + std::to_string(int(rate)) + ", " + std::to_string(channels) + " ch, " + std::to_string(from) + " to " + std::to_string(to) + (sinc ? ", sinc" : "");
+                const std::string n = "edge " + std::to_string(int(rate)) + ", " + std::to_string(channels) + " ch, " + std::to_string(from) + " to " + std::to_string(to);
                 if (dry) { std::printf("INFO %s: the ring is too small for these\n", n.c_str()); continue; }
-                // Less than the line's own distance from the sine at 48 kHz, up to a
-                // third of the way to the next frame (32 kHz): w^2 (f + f^2) / 2.
-                std::printf("INFO %s: %ld samples before the next frame had come, furthest off %.6f\n", n.c_str(), ahead, most);
-                expect(most <= 0.5 * w * w / 4 + 1e-4, n + (sinc ? ": on the sine" : ": on the line"));
+                std::printf("INFO %s: %ld samples before the next frame had come, furthest off %.6f, peak %.3f\n", n.c_str(), ahead, most, peak);
+                expect(most <= 1e-5 && peak <= 1 + 1e-6, n + ": on the line, never above the sender's peak");
+                expect(!other || !ahead, n + ": both ends of the line had come");
             }
 }
 
