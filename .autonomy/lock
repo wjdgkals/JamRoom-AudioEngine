@@ -1,5 +1,5 @@
-state=held
-holder=run-20261226-1557
-started=2026-12-26T15:57:48Z
-heartbeat=2026-12-26T16:50:54Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261226-1557 2026-12-26T16:55:21Z BL-036 implemented (sinc=1, off by default); Windows CI 51978037356 and Linux 51971742992 running
