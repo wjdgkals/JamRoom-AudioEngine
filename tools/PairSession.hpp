@@ -92,7 +92,7 @@ struct Options {
     static const Map& keys() {
         static const Map k{{"peer", ""}, {"port", "47800"}, {"peer_port", ""}, {"seconds", "600"}, {"status_s", "10"}, {"level_db", "-30"},
                            {"input", "ident"}, {"log", ""}, {"block", "256"}, {"lead", "2"}, {"aoo_ms", ""}, {"occ", ""}, {"adapt", ""},
-                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"legacy", "0"}};
+                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"skip", ""}, {"legacy", "0"}};
         return k;
     }
     static bool number(const std::string& s, double lo, double hi, double& v) {
@@ -136,6 +136,7 @@ struct Options {
         if (!get("resend").empty()) { if (!num("resend", -2, 64, v)) return false; cfg.aooResendLimit = int(v); }
         if (!get("hold_ms").empty()) { if (!num("hold_ms", 0, 500, v)) return false; cfg.recovery.supplyHoldMs = unsigned(v); }
         if (!get("stall_ms").empty()) { if (!num("stall_ms", 0, 5000, v)) return false; cfg.deviceStallMs = unsigned(v); }
+        if (!get("skip").empty()) { if (!num("skip", 0, 1, v)) return false; cfg.recovery.skipStall = v == 1; }
         if (!get("conceal").empty()) { if (!num("conceal", 0, 1, v)) return false; cfg.recovery.conceal = v == 1; }
         if (!get("adapt").empty() && !cfg.adaptive.set(get("adapt"))) { error = "adapt=0|1|low|stability"; return false; }
         input = get("input");
@@ -494,8 +495,9 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
              "not_logged=%llu (ms: of those that resumed)\n",
              ull(outN[0]), ull(outN[1]), ull(outN[2] + outN[3]), double(outLong) * toMs, double(outFrames) * toMs, ull(outWhy[0]), ull(outWhy[1]), ull(outWhy[2]), ull(outWhy[3]), ull(outMeant),
              ull(e.outagesLost()));
-    log.line("PAIR summary engine tx_late=%llu rx_late=%llu (in counted_s) rx_wake_late_max_ms=%.2f clock_steps=%llu advised_buffer_blocks=%u of %u threads_priority=%u\n", ull(total.txLate),
-             ull(total.rxLate), double(st.rxWakeLateMaxUs.load()) / 1000, ull(st.clockSteps.load()), e.advisedBlocks(0), e.bufferBlocks(), e.threadInitOk());
+    log.line("PAIR summary engine tx_late=%llu rx_late=%llu (in counted_s) rx_wake_late_max_ms=%.2f clock_steps=%llu advised_buffer_blocks=%u of %u threads_priority=%u own_stalls_skipped=%llu skipped_ms=%.1f\n", ull(total.txLate),
+             ull(total.rxLate), double(st.rxWakeLateMaxUs.load()) / 1000, ull(st.clockSteps.load()), e.advisedBlocks(0), e.bufferBlocks(), e.threadInitOk(), ull(st.stallSkips.load()),
+             double(st.stallFrames.load()) * toMs);
     v.ran = !link.self();
     v.contact = s.contact;
     v.ends = std::accumulate(std::begin(ends), std::end(ends), U(0));

@@ -286,7 +286,10 @@ public:
     };
 
     // Owner, callbacks and writer quiescent.
-    void reset(std::size_t block, std::size_t ahead = normal) noexcept {
+    // `newest`: a device that stands still keeps the newest blocks, not the
+    // oldest (BL-022, Recovery::skipStall).
+    void reset(std::size_t block, std::size_t ahead = normal, bool newest = false) noexcept {
+        newest_ = newest;
         block_ = std::clamp<std::size_t>(block, 1, maxFrames);
         ahead_ = std::min(ahead, slots);
         for (auto& s : slot_) s.word.store(word(blockMask, 0xFFFF, empty), std::memory_order_relaxed);
@@ -303,7 +306,7 @@ public:
         const U consumed = consumed_.load(std::memory_order_acquire);
         if (ahead) *ahead = pos > consumed ? pos - consumed : 0;
         if (pos + block_ <= consumed) return Write::late;
-        if (pos >= consumed + (ahead_ - 1) * block_) return Write::overflow;
+        if (!newest_ && pos >= consumed + (ahead_ - 1) * block_) return Write::overflow;
         auto& s = slot_[b % slots];
         U w = s.word.load(std::memory_order_acquire);
         if ((w & 3) == reading || (w & 3) == writing) return Write::busy;
@@ -413,6 +416,25 @@ public:
         consumed_.store(pos + n, std::memory_order_release);
         return r;
     }
+    // Reader (BL-022): the block of frame `pos` is there and is the sender's.
+    bool sound(U pos, U inc) noexcept {
+        const U b = pos / block_;
+        auto& s = slot_[b % slots];
+        U w = word(b, inc, ready);
+        if (!s.word.compare_exchange_strong(w, word(b, inc, reading), std::memory_order_acq_rel)) return false;
+        const bool play = s.playing;
+        s.word.store(word(b, inc, ready), std::memory_order_release);
+        return play;
+    }
+    // Reader (BL-022): the next read is not of the frames after the last one.
+    // It is faded in, with concealment on out of the sound before it.
+    static void jump(Tail& t, Shape shape) noexcept {
+        if (shape.conceal && t.has && !t.missing) {
+            t.fill.begin(shape.conceal, t.last);
+            t.missing = true;
+        }
+        t.gap = true;
+    }
     // Reader, for a slot it does not read (vacant participant): the device
     // position still advances, so a later writer is neither late nor overflowing.
     void skip(U end) noexcept { consumed_.store(end, std::memory_order_release); }
@@ -480,6 +502,7 @@ private:
         unsigned stream{};  // APR-006: counts the streams this participant has started
     };
     std::array<Slot, slots> slot_{};
+    bool newest_{};
     std::size_t block_{256}, ahead_{normal};
     std::atomic<U> consumed_{0};
     U readBlocks_{};
@@ -543,6 +566,15 @@ public:
     }
     std::uint64_t steps() const noexcept { return steps_; }
     std::uint64_t skipped() const noexcept { return skipped_; }
+    // BL-022: at `p` the device's frames are known to be on another line (what
+    // is off by less than its jitter is not): no waiting for stepConfirm.
+    void moved(const DeviceTimeline::Point& p) noexcept {
+        if (!w_ || p.generation != generation_ || std::fabs(double(p.us) - timeUs(double(p.frames))) <= 1000) return;
+        if (valid()) carry_ = slope();
+        ++steps_;
+        off_ = 0;
+        restart();
+    }
 
 private:
     double slope() const noexcept { return cxy_ / cxx_; }
@@ -690,6 +722,15 @@ struct P2Config {
         // Every other lock (deadline, fault, Stop, lease, close) is unchanged.
         unsigned supplyHoldMs{0};
         unsigned supplyHoldRefill{10};  // at least 5
+        // BL-022 research option (docs/LIFECYCLE_BL022.md 7), off by default:
+        // this engine's own device did not call for a while (more than 10 ms and
+        // two callbacks) and goes on. Off, it is first given what was queued
+        // meanwhile, that much late: the delay stays, or the queue runs out
+        // and the output locks. On, it goes on with the sound of now: the
+        // frames whose time went by are skipped, once the next callback shows
+        // that the device does not catch up. After more than 500 ms the output
+        // locks (no ready source) and a Recover is heard at once.
+        bool skipStall{false};
     } recovery{};
     // Stage 4.5.5f: AOO sink resend limit. -1 (auto): 0 when a resend cannot
     // arrive before the sink buffer runs out (AOO requests a resend only once
@@ -928,7 +969,7 @@ inline std::string optionsText(const P2Config& c) {
            std::to_string(std::min(c.txLateBlocks, c.lead)) + " hold_ms=" + std::to_string(c.recovery.supplyHoldMs) +
            " trim=" + std::to_string(int(c.trimStart)) + " refill=" + std::to_string(int(c.steadyRefill)) +
            " slack_peer=" + std::to_string(int(c.slackPerPeer)) + " resend=" + std::to_string(c.aooResendLimit) +
-           " conceal=" + std::to_string(int(c.recovery.conceal)) + " adapt=" + c.adaptive.text();
+           " conceal=" + std::to_string(int(c.recovery.conceal)) + " adapt=" + c.adaptive.text() + " skip=" + std::to_string(int(c.recovery.skipStall));
 }
 
 // Lock-free counters: one writer each, read by the owner.
@@ -936,6 +977,7 @@ struct P2Stats {
     // device thread
     std::atomic<U> callbacks{}, framesMissing{}, framesPresent{}, maxCallback{}, minCallback{~U(0)}, notReady{}, partial{};
     std::atomic<U> captureFrames{}, captureDropped{};
+    std::atomic<U> stallSkips{}, stallFrames{};  // BL-022, skipStall: times and frames skipped
     // TX worker
     std::atomic<U> txBlocks{}, txZero{}, txLate{}, txEnqueueFail{}, txNoClock{}, txUnknown{};
     // BL-019: blocks past the deadline that kept their PCM (txLate counts the
@@ -956,7 +998,7 @@ struct P2Stats {
                         &txBlocks, &txZero, &txLate, &txEnqueueFail, &txNoClock, &txUnknown, &rxTicks, &rxPlaying, &rxLate,
                         &rxBusy, &rxOverflow, &rxWakeLateMaxUs, &rxNoClock, &clockSteps, &clockSkipped, &rxUnknown,
                         &rxTickMaxUs, &rxTickSumUs, &rxWakeLateTicks, &rxSlackTicks, &rxSlackExpired, &rxSlackMaxUs,
-                        &txLateSent, &txLateMaxUs})
+                        &txLateSent, &txLateMaxUs, &stallSkips, &stallFrames})
             a->store(0);
         clockMilliPpm.store(INT64_MIN);
         minCallback.store(~U(0));
@@ -1239,7 +1281,7 @@ public:
         session_.setSources(cfg_.peers);
         if (cfg_.deviceStallMs) session_.setStallLimit(std::max(100u, cfg_.deviceStallMs) * U(1000));
         session_.setSupplyHold(cfg_.recovery.supplyHoldMs, cfg_.recovery.supplyHoldRefill, cfg_.recovery.conceal ? VirtualDevice::maxSupplyFillMs : 0);
-        for (auto& sl : *slots_) sl.queue.reset(cfg_.block, adaptive_ ? FrameQueue::slots : FrameQueue::normal);
+        for (auto& sl : *slots_) sl.queue.reset(cfg_.block, adaptive_ ? FrameQueue::slots : FrameQueue::normal, cfg_.recovery.skipStall);
         input_.setInputOpen(true);
         session_.setTimeline(&timeline_);
         ports_ = tx_.open(cfg_.net.anyInterface, cfg_.net.txPort) && rx_.open(cfg_.net.anyInterface, cfg_.net.rxPort);
@@ -1607,13 +1649,13 @@ public:
         // the block of time its answer needs.
         for (unsigned i = 0; toDeadline_ && i < cfg_.peers; ++i)
             if (auto& sl = (*slots_)[i]; std::exchange(sl.askNow, false) && sl.sink) aoo_sink_send(sl.sink);
-        if (!observe(rxClock_)) {
+        if (!observeRx()) {
             stats_.rxNoClock.fetch_add(1, std::memory_order_relaxed);
             return 1;
         }
         if (!rxStarted_) {
             DeviceTimeline::Point p{};
-            timeline_.read(p);
+            axis().read(p);
             rxK_ = p.frames / cfg_.block + 1;  // first tick still ahead of the device
             for (unsigned i = 0; i < cfg_.peers; ++i) (*slots_)[i].k = rxK_;
             rxStarted_ = true;
@@ -1831,6 +1873,20 @@ private:
 
     // Tag rate: the fitted device rate, or the nominal one (comparison mode).
     double tagRate(const StreamClock& c) const noexcept { return cfg_.nominalTags ? rate_ : c.rate(); }
+    // The frames the participants are played at: the device's, and with
+    // skipStall those it did not call for.
+    const DeviceTimeline& axis() const noexcept { return cfg_.recovery.skipStall ? skipped_ : timeline_; }
+    bool observeRx() noexcept {
+        DeviceTimeline::Point p{};
+        if (axis().read(p)) {
+            if (const U at = skipAt_.load(std::memory_order_acquire); at > skipSeen_ && p.count >= at) {
+                skipSeen_ = at;
+                rxClock_.moved(p);
+            }
+            rxClock_.observe(p);
+        }
+        return rxClock_.generation() != 0 && rxClock_.generation() == generation_;
+    }
     bool observe(StreamClock& c) noexcept {
         DeviceTimeline::Point p{};
         if (timeline_.read(p)) c.observe(p);
@@ -3065,7 +3121,7 @@ private:
         }
         txAxis_ = TagAxis{};
         txSent_ = 0;
-        rxK_ = playedTo_ = 0;
+        rxK_ = playedTo_ = skipSeen_ = 0;
         slackSince_ = 0;
         rxStarted_ = false;
     }
@@ -3224,13 +3280,71 @@ private:
         for (auto& sl : *slots_) settle(sl);
         for (auto& sl : *slots_) endOutage(sl, Outage::Result::closed, sl.outTo);
     }
+    // BL-022, skipStall, device thread: where in the participants' queues this
+    // callback reads. `due_` is when it should have come, as the callbacks
+    // before it came (slowly corrected: any rate, any jitter).
+    enum class Skip { none, jump, cut };
+    U playAtNow(U first, std::size_t n, Skip& how) noexcept {
+        DeviceTimeline::Point p{};
+        if (!timeline_.read(p)) return first + skip_;
+        const double us = 1e6 / (p.nominal > 0 ? p.nominal : 48000.0), now = double(p.us);
+        if (p.generation != skipped_.generation()) {
+            skipped_.begin(p.generation, p.nominal);
+            due_ = now;
+        }
+        const double step = std::max(StreamClock::stepUs, 2 * double(biggest_.load(std::memory_order_relaxed)) * us);
+        double late = now - due_;
+        // Whole callbacks: they go on beginning where slackLimit() takes them to.
+        const U g = std::gcd(std::max<U>(1, callbackGcd_.load(std::memory_order_relaxed)), U(cfg_.block));
+        U by = U(std::llround(std::fabs(late) / us / double(g))) * g;
+        const auto sound = [&](U at) {
+            for (unsigned i = 0; i < cfg_.peers; ++i) {
+                auto& sl = (*slots_)[i];
+                if (const U c = sl.ctl.load(std::memory_order_acquire); PeerState(c & 3) == PeerState::active && sl.queue.sound(at, c >> 2)) return true;
+            }
+            return false;
+        };
+        if (std::exchange(settling_, false) && late > 0 && late < step && by && sound(first + skip_ + by)) {
+            skip_ += by;
+            late -= double(by) * us;
+            stats_.stallFrames.fetch_add(by, std::memory_order_relaxed);
+            how = Skip::jump;
+        } else if (late >= step) {
+            // A device that catches up is less late at every callback.
+            const bool stays = lateBefore_ >= step && late > lateBefore_ - double(callbackBefore_) * us / 2;
+            if (late > double(maxStallUs)) how = Skip::cut;
+            else if (const bool old = sound(first + skip_); sound(first + skip_ + by) ? stays || !old : stays && !old) how = Skip::jump;
+            if (how != Skip::none) {
+                // Not seen yet whether the next one comes at once: then one
+                // more skipped now would be one too many.
+                settling_ = !stays;
+                if (settling_ && by > n) by -= n;
+                skip_ += by;
+                late -= double(by) * us;
+                stats_.stallSkips.fetch_add(1, std::memory_order_relaxed);
+                stats_.stallFrames.fetch_add(by, std::memory_order_relaxed);
+            }
+        } else if (late <= -step && lateBefore_ <= -step && skip_) {  // it did catch up, after all
+            by = std::min(by, skip_);
+            skip_ -= by;
+            late += double(by) * us;
+            how = Skip::jump;
+        }
+        lateBefore_ = late;
+        callbackBefore_ = n;
+        due_ = now - late + std::clamp(late, -step, step) * 0.002 + double(n) * us;
+        if (how != Skip::none) skipAt_.store(skipped_.count() + 1, std::memory_order_release);
+        skipped_.publish(first + skip_, p.us);
+        return first + skip_;
+    }
     static void fillThunk(void* p, Packet& packet, std::size_t n) noexcept { static_cast<P2Engine*>(p)->fill(packet, n); }
     void fill(Packet& packet, std::size_t n) noexcept {
         lastCallback_.store(n, std::memory_order_relaxed);
         if (const U g = callbackGcd_.load(std::memory_order_relaxed); !g || n % g) callbackGcd_.store(std::gcd(g, U(n)), std::memory_order_relaxed);
         if (n > biggest_.load(std::memory_order_relaxed)) biggest_.store(n, std::memory_order_relaxed);
         if (cfg_.input != InputSource::device) synth(n);
-        const U pos = packet.stamp.firstFrame;
+        auto skip = Skip::none;
+        const U pos = cfg_.recovery.skipStall ? playAtNow(packet.stamp.firstFrame, n, skip) : packet.stamp.firstFrame;
         bool anyReady = false, supplyOut = false;
         const bool open = session_.outputOpen();
         auto shape = shape_;
@@ -3281,6 +3395,15 @@ private:
                 sl.tail.epoch = c >> 2;
                 sl.unplayed = 0;
             }
+            if (skip == Skip::cut) {  // too long for sound to go on without a Recover
+                sl.tail.fill.reset();
+                sl.tail.gap = sl.tail.missing = true;
+                sl.unplayed += n;
+                std::fill(plane, plane + n, 0.f);
+                sl.queue.skip(pos + n);
+                continue;
+            }
+            if (skip == Skip::jump) FrameQueue::jump(sl.tail, shape);
             const auto r = sl.queue.read(pos, n, plane, c >> 2, &sl.tail, shape);
             if (!open) sl.tail.fill.reset();  // nor what is not (fully) heard now
             // The slot changed while it was read (removed and reused within
@@ -3326,7 +3449,7 @@ private:
         // APR-002: a participant that has played and is still in its slot is
         // out; a removed or never heard one is not a brief outage.
         packet.supplyOut = !anyReady && supplyOut;
-        if (trace_) trace_->log[trace::pushed].add(trace::nowNs(), pos, mask);  // 4.5.5e diagnostics: per-slot play mask
+        if (trace_) trace_->log[trace::pushed].add(trace::nowNs(), packet.stamp.firstFrame, mask);  // 4.5.5e diagnostics: per-slot play mask
         stats_.notReady.fetch_add(!anyReady, std::memory_order_relaxed);
         stats_.partial.fetch_add(partial, std::memory_order_relaxed);
         stats_.callbacks.fetch_add(1, std::memory_order_relaxed);
@@ -3357,12 +3480,16 @@ private:
         if (shape_.conceal) shape_.conceal = std::clamp(unsigned(rate_ / 100), 1u, cfg_.recovery.concealFrames);  // APR-006: 10 ms at any rate
         endOutages();
         for (auto& sl : *slots_) {
-            sl.queue.reset(cfg_.block, adaptive_ ? FrameQueue::slots : FrameQueue::normal);
+            sl.queue.reset(cfg_.block, adaptive_ ? FrameQueue::slots : FrameQueue::normal, cfg_.recovery.skipStall);
             sl.tail = FrameQueue::Tail{};
             sl.unplayed = 0;
             sl.duringFilled = sl.duringGap = sl.duringSilent = 0;
         }
         trailing_ = heldFill_ = 0;
+        skip_ = callbackBefore_ = 0;
+        lateBefore_ = 0;
+        settling_ = false;
+        skipAt_.store(0, std::memory_order_relaxed);
         input_.reset();
         captured_.store(0, std::memory_order_release);
         callbackGcd_.store(0, std::memory_order_relaxed);
@@ -3376,6 +3503,7 @@ private:
     Sleeper sleeper_;
     InputPath input_;
     DeviceTimeline timeline_;
+    DeviceTimeline skipped_;  // BL-022, skipStall: see axis()
     DeviceSession session_;
     // Participant slots: allocated once with the engine (never on the device
     // thread), stable addresses for AOO endpoints.
@@ -3400,6 +3528,12 @@ private:
     // after somebody did; frames of it that were concealment alone (a hold).
     U trailing_{}, heldFill_{};
     std::array<std::uint8_t, maxFrames> marks_{};
+    // BL-022, skipStall: frames skipped since open; how late the last callback was.
+    static constexpr U maxStallUs = 500000;  // the longest supply hold
+    U skip_{}, callbackBefore_{};
+    double due_{}, lateBefore_{};
+    bool settling_{};
+    std::atomic<U> skipAt_{0};  // skipped_.count() of the last change of skip_
     // owner / workers (workers own their part while running)
     std::thread txThread_, rxThread_;
     std::atomic<bool> quit_{false};
@@ -3411,6 +3545,7 @@ private:
     StreamClock txClock_, rxClock_;  // TX and RX worker, one each
     TagAxis txAxis_;
     U txSent_{}, rxK_{};
+    U skipSeen_{};    // RX worker: skipAt_ when last seen
     U playedTo_{};    // RX worker: ticks before this are counted in rxPlaying
     U lookUs_{}, lastLookUs_{};  // BL-013 C1 RX worker: this look at the socket, the one before
     U slackSince_{};  // BL-001 RX worker: tick rxK_ has waited for data since (0: not)

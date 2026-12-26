@@ -70,7 +70,7 @@ public:
     // SimDevice (no catch-up: the frame axis falls behind real time); 2 skip
     // like a hardware clock (the skipped frames are lost, the axis stays).
     int stallMode{0};
-    U reanchors{}, skippedFrames{};
+    U reanchors{}, skippedFrames{}, behindFrames{};  // behindFrames: of mode 1, output and input behind the global axis
 
     std::vector<std::string> outputs() override { return {"manual"}; }
     bool open(const DeviceRequest& r, Negotiated& a) override {
@@ -167,6 +167,7 @@ public:
         if (after) after();
         if (stallMode && double(vnow) > exact_ + 20000) {
             if (stallMode == 1) {  // SimDevice: re-anchor, the frames continue from where they were
+                behindFrames += U((double(vnow) - exact_) / upf);
                 exact_ = double(vnow);
                 ++reanchors;
             } else {  // hardware: the clock went on; the missed frames are lost
@@ -7040,6 +7041,207 @@ int main(int argc, char** argv) {
             const auto brief = hangRun(block, 60, 500), briefOff = hangRun(block, 60, 0), none = hangRun(block, 0, 500), noneOff = hangRun(block, 0, 0);
             expect(!brief.faulted && brief.hash == briefOff.hash && none.hash == noneOff.hash, n + "on, a short hang or none: the output is the same sample for sample");
         };
+    // Participant 0's device does not call for `ms` at 12 s and goes on
+    // (Recovery::skipStall): on a clock that went on (mode 2), that did not (1),
+    // or with every callback it missed at once (0).
+    struct Short {
+        unsigned block;
+        double ms;
+        int mode{2};
+        bool skip{true};
+        unsigned hold{}, n{2};
+        double again{};               // and again so many seconds later
+        std::vector<unsigned> sizes{};  // its callbacks (none: one block)
+        bool all{};                   // adaptive, occupancy mode 5, concealment
+        bool workers{};               // its workers stand still as well
+        U jitterUs{};
+        double loss{};
+        bool recover{};               // Recover 1 s after it
+    };
+    struct ShortRun {
+        U gaps{}, ends{}, silent{}, old{}, over{}, skips{}, skipped{}, otherFailed{}, late{};
+        long before{}, after{};
+        bool heard{}, open{};
+        double backAt{-1};  // first sound after the Recover (s)
+        std::size_t hash{};
+    };
+    const auto shortRun = [](const Short& c) {
+        auto s = build(c.n);
+        s->block = c.block;
+        s->aooMs = c.block == 256 ? 10 : 5;
+        s->seconds = 19;
+        s->sizes.assign(c.n, {c.block});
+        if (!c.sizes.empty()) s->sizes[0] = c.sizes;
+        auto& q = s->p[0];
+        q.rec.supplyHoldMs = c.all ? 500 : c.hold;
+        q.rec.skipStall = c.skip;
+        if (c.all) {
+            q.rec.conceal = s->adapt = true;
+            s->occ = 5;
+        }
+        if (c.loss > 0) {
+            q.fault = std::make_unique<FaultPlan>();
+            q.fault->rules.push_back({0, 10, 19, 1, c.loss});
+        }
+        std::vector<double> at;
+        if (c.ms > 0) at.push_back(12);
+        if (c.again > 0) at.push_back(12 + c.again);
+        if (c.workers)
+            for (const double t : at) q.rxStalls.push_back({t, t + c.ms / 1000}), q.txStalls.push_back({t, t + c.ms / 1000});
+        make(*s, c.n - 1);
+        mesh(*s, c.n);
+        q.dev->stallMode = c.mode;
+        q.dev->jitterUs = c.jitterUs;
+        for (const double t : at) q.dev->stalls.push_back({t, c.ms});
+        const double back = 12 + c.again + c.ms / 1000;
+        if (c.recover) s->event = [&, done = false](double t, Sim& m) mutable { if (!done && t >= back + 1) { done = true; m.p[0].own.recover(); } };
+        std::vector<std::size_t> everyone;
+        for (std::size_t i = 0; i < c.n; ++i) everyone.push_back(i);
+        run(*s, everyone);
+        ShortRun r{};
+        r.gaps = q.eng->peerStats(0).gaps;
+        for (int k = 1; k < int(outputEnds); ++k) r.ends += q.eng->session().outputEndCount(OutputEnd(k));
+        r.open = q.eng->session().outputOpen();
+        r.skips = q.eng->stats().stallSkips;
+        r.skipped = q.eng->stats().stallFrames;
+        r.late = q.eng->stats().rxLate;
+        for (auto& p : s->p) r.over += p.dev->overCeiling;
+        const auto a = analyse(*s, 0, {1}, sec(10), sec(11.9)).src[0];
+        r.before = a.lag;
+        for (std::size_t i = 1; i < c.n; ++i) s->p[i].dev->inOffset -= q.dev->behindFrames;  // its frames after the stall are of a later time
+        const auto w = others(c.n, 0);
+        const auto b = analyse(*s, 0, w, sec(back + 2.5) - q.dev->behindFrames, sec(18.5) - q.dev->behindFrames);
+        r.after = b.src[0].lag;
+        r.heard = clean(b.src[0]);
+        for (std::size_t i = 1; i < b.src.size(); ++i) r.otherFailed += !clean(b.src[i]);
+        r.hash = hashOut(*s);
+        // The 250 ms after it, 128 frames at a time: silent, or how old.
+        const auto& out = q.dev->left;
+        const U from = sec(back) - q.dev->behindFrames;
+        for (U f = from; f + 128 <= std::min<U>(from + sec(0.25), out.size()) && c.n == 2; f += 128) {
+            double e = 0, top = 0;
+            for (U i = 0; i < 128; ++i) e += double(out[f + i]) * out[f + i];
+            if (e < 1e-7) { r.silent += 128; continue; }
+            long best = -1;
+            for (long lag = 0; lag < long(c.ms * 48) + 3000; ++lag) {
+                const long long k = (long long)f - (long long)s->p[1].dev->inOffset - lag;
+                double d = 0, p = 0;
+                for (U i = 0; i < 128; ++i) { const double v = s->p[1].ref[U(k) + i]; d += v * out[f + i]; p += v * v; }
+                if (const double cc = d / std::sqrt(e * p + 1e-30); cc > top) { top = cc; best = lag; }
+            }
+            if (top > 0.7 && best > a.lag + 480) r.old += 128;  // 10 ms later than before
+        }
+        for (U f = sec(back + 1); c.recover && f < out.size() && r.backAt < 0; ++f) if (out[f] != 0.f) r.backAt = double(f) / 48000 - back - 1;
+        std::printf("INFO life-short %u, %.0f ms, mode %d, skip %d%s%s, n %u, hold %u: gaps %llu ends %llu open %d, silent %.1f old %.1f ms, delay %ld -> %ld heard %d, skipped %llu (%llu times), back %.3f\n", c.block, c.ms, c.mode, int(c.skip),
+                    c.all ? ", all" : "", c.workers ? ", workers too" : "", c.n, q.rec.supplyHoldMs, (unsigned long long)r.gaps, (unsigned long long)r.ends, int(r.open), double(r.silent) / 48, double(r.old) / 48, r.before, r.after, int(r.heard),
+                    (unsigned long long)r.skipped, (unsigned long long)r.skips, r.backAt);
+        return r;
+    };
+    // Sound goes on at once, at most one callback of it from before the stall,
+    // with the delay it had (the phase of the device is another one: a block).
+    const auto shortJudge = [](const std::string& n, const Short& c, const ShortRun& r) {
+        const long size = c.sizes.empty() ? long(c.block) : long(c.sizes[0]);
+        expect(r.ends == 0 && r.open && r.gaps == 0 && r.silent == 0 && r.old <= U(size) + 127, n + "goes on at once, never locked, no more than one callback of old sound");
+        expect(r.heard && r.otherFailed == 0 && std::labs(r.after - r.before) <= std::max(long(c.block), size) + 2 && r.over == 0, n + "then heard whole, with the delay it had");
+        expect(r.skips == 1 + (c.again > 0), n + "skipped once per stall");
+    };
+    for (const unsigned block : {256u, 128u, 64u}) {
+        const std::string b = std::to_string(block);
+        tests["life-short-" + b] = [shortRun, shortJudge, block, b] {
+            U locked = 0, old = 0;
+            for (const double ms : {30., 60., 120., 300.}) {
+                const Short c{block, ms}, off{block, ms, 2, false};
+                const auto x = shortRun(off);
+                locked += !x.open;
+                old += x.old;
+                shortJudge("life-short " + b + ", " + std::to_string(int(ms)) + " ms: ", c, shortRun(c));
+            }
+            expect(locked >= 2 && old > 0, "life-short " + b + ": off, old sound and locks (known)");
+        };
+        tests["life-short-slip-" + b] = [shortRun, shortJudge, block, b] {  // the device's own clock stood still
+            for (const double ms : {30., 60., 300.}) shortJudge("life-short-slip " + b + ", " + std::to_string(int(ms)) + " ms: ", {block, ms, 1}, shortRun({block, ms, 1}));
+        };
+        // Nothing to skip: not one sample is another.
+        tests["life-short-same-" + b] = [shortRun, block, b] {
+            const auto same = [&](Short c, const std::string& n) {
+                c.skip = false;
+                const auto off = shortRun(c);
+                c.skip = true;
+                const auto on = shortRun(c);
+                expect(on.skips == 0 && on.hash == off.hash, "life-short-same " + b + ", " + n + ": the same output, sample for sample");
+            };
+            same({block, 0}, "no stall");
+            same({block, 0, 2, true, 500, 2, 0, {}, true, false, 3000, 0.03}, "every option, jitter and loss");
+            same({block, 0, 2, true, 0, 2, 0, {64, 448, 32, 480}}, "uneven callbacks");
+            same({block, 0, 2, true, 0, 2, 0, {1024}}, "large callbacks");
+            same({block, block == 64 ? 15. : 30., 0}, "a device that catches up");
+        };
+        // Longer than a hold may last: locked, nothing old, and a Recover is heard at once.
+        tests["life-short-long-" + b] = [shortRun, block, b] {
+            for (const unsigned hold : {0u, 500u})
+                for (const double ms : {600., 2000.}) {
+                    Short c{block, ms, 2, true, hold};
+                    c.recover = true;
+                    const auto on = shortRun(c);
+                    const std::string n = "life-short-long " + b + ", " + std::to_string(int(ms)) + " ms, hold " + std::to_string(hold) + ": ";
+                    expect(on.ends == 1 && on.old == 0 && on.silent >= sec(0.24), n + "locked by its first callback, nothing old");
+                    expect(on.open && on.heard && on.backAt >= 0 && on.backAt < 0.1, n + "a Recover is heard within 100 ms");
+                }
+        };
+        // With everything else that works on the queue.
+        tests["life-short-mix-" + b] = [shortRun, shortJudge, block, b] {
+            const auto go = [&](const Short& c, const std::string& n) { shortJudge("life-short-mix " + b + ", " + n + ": ", c, shortRun(c)); };
+            Short c{block, 60};
+            c.all = true;
+            go(c, "all options");
+            c.again = 0.4;
+            go(c, "twice");
+            c = {block, 60};
+            c.n = 3;
+            go(c, "three participants");
+            c = {block, 60};
+            c.jitterUs = 2000;
+            go(c, "jitter");
+            c = {block, 60};
+            c.sizes = {block * 2};
+            go(c, "callbacks of two blocks");
+            c.sizes = {block / 2};
+            go(c, "callbacks of half a block");
+        };
+        // The whole program stands still: AOO's queue runs out as it does without
+        // the option, so this takes a hold. It is silent for less long.
+        tests["life-short-workers-" + b] = [shortRun, block, b] {
+            Short c{block, 60, 2, false, 500};
+            c.workers = true;
+            const auto off = shortRun(c);
+            c.skip = true;
+            const auto on = shortRun(c);
+            expect(on.open && on.ends == 0 && on.heard && on.old <= off.old && on.silent * 2 < off.silent, "life-short-workers " + b + ": goes on by itself, silent less than half as long as without it");
+        };
+    }
+    // Research, not in CTest: how that compares; callbacks of other sizes. Then B block, M mode, SKIP.
+    tests["life-short-workers"] = [shortRun] {
+        for (const unsigned block : {256u, 128u, 64u})
+            for (const unsigned hold : {0u, 500u})
+                for (const bool skip : {false, true})
+                    for (const double ms : {20., 40., 60.}) {
+                        Short c{block, ms, 2, skip, hold};
+                        c.workers = true;
+                        (void)shortRun(c);
+                    }
+        for (const unsigned block : {256u, 128u, 64u})
+            for (const unsigned size : {block / 2 * 3, block * 2, block / 2}) {
+                Short c{block, 0};
+                c.sizes = {size};
+                std::printf("%u: ", size);
+                (void)shortRun(c);
+            }
+    };
+    tests["life-short-sweep"] = [shortRun] {
+        for (const unsigned hold : {0u, 500u})
+            for (const double ms : {12., 15., 20., 30., 45., 60., 90., 120., 200., 300., 450.})
+                (void)shortRun({unsigned(std::atoi(std::getenv("B"))), ms, std::atoi(std::getenv("M")), std::getenv("SKIP") != nullptr, hold});
+    };
     // However long it was closed, what came meanwhile stays as no delay: at most
     // a block above what the first opening gives at any phase of the devices.
     for (const unsigned block : {256u, 128u, 64u})

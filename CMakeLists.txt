@@ -256,7 +256,10 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               mixed-busy-256 mixed-busy-128 mixed-busy-64 mixed-everything-256 mixed-everything-128 mixed-everything-64
               mixed-other-256 mixed-other-128 mixed-other-64 mixed-repeat
               life-size-256 life-size-128 life-size-64 life-closed-256 life-closed-128 life-closed-64 life-often-256 life-often-128 life-often-64  # BL-022
-              life-adapt life-hang-256 life-hang-128 life-hang-64)
+              life-adapt life-hang-256 life-hang-128 life-hang-64
+              life-short-256 life-short-128 life-short-64 life-short-slip-256 life-short-slip-128 life-short-slip-64
+              life-short-same-256 life-short-same-128 life-short-same-64 life-short-long-256 life-short-long-128 life-short-long-64
+              life-short-mix-256 life-short-mix-128 life-short-mix-64 life-short-workers-256 life-short-workers-128 life-short-workers-64)
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()
