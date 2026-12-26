@@ -16,7 +16,7 @@
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | Development Strategy V3(D-029) + **2026-12-25 우선순위 조정(D-040, D-041)**: Phase C·D 연계, 예방과 복구의 분리, BL-010 앞당김. 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md` 3.2–3.3절, 순서 `ROADMAP.md` 3절 |
 | 진행 단계 | **Phase C·D 연계 개발 중.** Phase A의 BL-028은 분류 완료. Phase B 구현 완료. 완료: BL-010 R1, BL-013 C1, BL-029(APR-005로 기본 적용). 128·64 브릿지 언더런은 미해결이고 최적화는 실제 장치 측정 뒤로 보류(BL-002) |
-| 현재 작업 | BL-017 전체 지연 측정 구현 완료(도구). CI 확인 중 |
+| 현재 작업 | BL-017의 DAW 시험 결과 한 파일(도구). 앞의 전체 지연 측정은 CI 확인 중 |
 | 다음 작업 | CI 2개 반영 → BL-017의 DAW 시험 결과 형식 → BL-018(SYNCROOM을 같은 방법으로 재는 절차) → BL-006. 승격은 BL-038의 미해결 조건을 적은 채 할 수 있는지 사용자 판단을 받는다 |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032·D-037·D-046, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 **모드 5**(APR-008, D-074. 되돌리기 `occ=3`), `txLateBlocks`=리드, `steadyRefill` 켬, `aooResendLimit=-2`. `supplyHoldMs` 0, `trimStart`·`slackPerPeer` 꺼짐 |
 | 미해결 문제 | 두 컴퓨터의 시계 차이로 인한 끊김(BL-004)은 기본값에서 해결(가상, 실제 두 컴퓨터 확인 전), **실제 데이터 부족 한 번이 Recover까지의 무음이 되는 문제**(2명 128에서 불규칙 지각 최대 16 ms면 8/8 잠김. BL-013, BL-010), 공유 실행기에서 콜백이 마감을 넘기면 잠김(BL-028, 분류 완료·회귀 근거 없음, 선점 원인은 실제 장치에서 확인), 128·64 브릿지 언더런(BL-002, 보류·미해결), 128 장시간 지연 변화(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
@@ -24,11 +24,10 @@
 ## 현재 작업
 
 ```
-id: BL-017 전체 지연 측정(Level 2, 도구만, 보고 전용) — 구현 완료, CI 확인 중. 코드 = 97c4072
-done: 상대 입력 → 내 출력의 시간을 실제로 나온 소리로 잼(p2win pair의 summary latency), 케이블로 장치까지 재는 echo=1, 안내 7a절, DAW·ASIO 안내의 옛 브랜치 이름 수정
-checkpoint: Linux 52002787557(코드 60f72b4. 97c4072와의 차이는 선언 한 줄), Windows 52005421960(97c4072) 진행 중
-next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/52002787557/jobs, 52005421960/jobs
-then: ① 성공이면 BL-033·036·037 완료 처리(TSan 5분할 확인) ② BL-017의 DAW 시험 결과 형식 ③ BL-018
+id: BL-017 DAW 시험의 결과 한 파일(Level 2, 도구와 계측만, 보고 전용) — 진행(run-20261226-2057)
+goal: 실제 DAW 시험(BL-202)의 결과를 손으로 옮겨 적지 않고 본체의 로그 한 파일로 모은다. DAW가 플러그인을 어떤 크기·간격으로 부르는지 남겨 BL-002(실제 원인 확인)의 자료로 쓴다
+done_when: ① p2bridge mode=body log= 과 단계 번호·표시·종료 명령, 단계별 요약 ② Ctrl+C로 끝내도 요약이 남음 ③ 엔진 동작 불변, 결정적 시험과 실시간 시험 통과 ④ 안내 갱신 ⑤ Linux·Windows CI
+prev: BL-017 전체 지연 측정(97c4072)은 Linux 52002787557, Windows 52005421960 진행 중
 baseline: b640865 유지
 open: APR-009 보류. 모드 3보다 나쁜 조건 4가지 미해결(BL-038). 기본값의 접힘 잡음은 BL-104 승인 전까지 남음
 ```
