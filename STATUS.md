@@ -12,39 +12,41 @@
 | 활성 브랜치 | `research/autonomous-audio` |
 | 출발 커밋 | `76248c2`(`research/stage455j1-bridge`, 4.5.5j.1 승인) |
 | 검증된 기준선 | `1b20a70`(run-20261225-1657에서 승격. BL-014 드럼, BL-031, BL-011 모드 4 기본 꺼짐): Linux 51813131613에서 결정적·실시간, 새니타이저 2종, 2~4명과 4명 600 s, 6명 성공, 벤치 30 s 7/8. Windows 51810381835 전체 성공(벤치 8/8). **예외 3건:** ① Linux 128 브릿지 F(언더런 1, BL-002 미해결) ② Windows multi는 이 커밋이 아니라 기본 경로 출력이 같은 `1c9f1ab`로 돌렸다(51797267042: 4명 600 s까지 P) ③ 그 실행의 6명 1/3과 `churn_n6` F(BL-107, 기준선 범위 밖). 120 s 벤치는 `8bc3099`에서만 돌렸다. 개발 기준선이며 최종 제품 설정도, 128·64 장시간 안정 기준선도 아니다. 이전: `3ec9297`, `8bc3099`, `4cb0ec4`, `71552d0`, `80d471f` |
-| 후보 커밋 | `23af92f`(`ef18bcb`에 브릿지 수정 3건과 시험을 더함. 엔진 `src/`는 같음). `ef18bcb`는 Windows 4명 600 s가 F(`deadline` 잠금 1건, BL-028과 같은 분류, 회귀 근거 없음)이고 TSan이 진행 중이라 **승격하지 않음** |
+| 후보 커밋 | `68b40a2`(`23af92f`에 품질 평가 출력과 시험만 더함. 엔진 `src/`와 `platform/`은 `23af92f`와 같음). `23af92f`: Windows 전부 성공(51891586259), Linux는 `68b40a2`의 CI가 겸한다. **승격은 그 결과를 보고 판단**(참고: 엔진 `src/`가 같은 `ef18bcb`의 Windows 4명 600 s F 1건은 `deadline`, BL-028과 같은 분류. Linux는 새니타이저 2종까지 성공, 128 브릿지 벤치 F 1건은 BL-002) |
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | Development Strategy V3(D-029) + **2026-12-25 우선순위 조정(D-040, D-041)**: Phase C·D 연계, 예방과 복구의 분리, BL-010 앞당김. 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md` 3.2–3.3절, 순서 `ROADMAP.md` 3절 |
 | 진행 단계 | **Phase C·D 연계 개발 중.** Phase A의 BL-028은 분류 완료. Phase B 구현 완료. 완료: BL-010 R1, BL-013 C1, BL-029(APR-005로 기본 적용). 128·64 브릿지 언더런은 미해결이고 최적화는 실제 장치 측정 뒤로 보류(BL-002) |
-| 현재 작업 | BL-022 자율 작업 구현 완료(`23af92f`). **CI 확인** |
-| 다음 작업 | CI 확인 → `23af92f`의 Linux CI(sanitizers, bridge) → 기준선 판단 → BL-025 |
+| 현재 작업 | BL-025 도구 출력 구현 완료(`68b40a2`). **CI 확인** |
+| 다음 작업 | CI 확인 → 기준선 판단 → BL-015 스테레오(S1부터, 기본 모노 유지) |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032·D-037·D-046, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 모드 3, `txLateBlocks`=리드, `steadyRefill` 켬, `aooResendLimit=-2`. `supplyHoldMs` 0, `trimStart`·`slackPerPeer` 꺼짐 |
 | 미해결 문제 | **두 컴퓨터의 시계 차이로 기본값이 몇 분 뒤 장애 없이 끊기고 잠김**(BL-004, 해결책은 기본 꺼짐, APR-008), **실제 데이터 부족 한 번이 Recover까지의 무음이 되는 문제**(2명 128에서 불규칙 지각 최대 16 ms면 8/8 잠김. BL-013, BL-010), 공유 실행기에서 콜백이 마감을 넘기면 잠김(BL-028, 분류 완료·회귀 근거 없음, 선점 원인은 실제 장치에서 확인), 128·64 브릿지 언더런(BL-002, 보류·미해결), **반복 장치 정지 뒤 기본 점유 보정이 큐를 비워 새 장애 없이 끊김**(BL-011, 해결책은 기본 꺼짐, APR-007), 지연이 줄어드는 클록 편차의 끊김(부족 쪽 보정 없음), 128 장시간 지연 변화(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
 
 ## 현재 작업
 
 ```
-id: BL-022(Level 3) DAW가 버퍼를 바꿀 때와 플러그인이 둘일 때. 코드 = 23af92f
-done: 전체 경로의 결정적 시험 life-daw-* 9개, bridge_restart_race, bridge_displaced. 기본 경로의 브릿지 결함 3건 수정. 독립 리뷰 1명(2회)
-checkpoint: 결정적 453/453과 실시간 14/14는 마지막 브릿지 수정(주인 확인) 전의 빌드다. 최종 코드로는 브릿지·life-daw 35개 중 34(bridge_realtime_64 1건 F, 부하 중 모의 DAW 호출이 190번 늦음. 단독 2/2 통과), ASan/UBSan·TSan 각 8개 보고 0. Windows 빌드와 pluginval은 CI가 맡는다
-next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51891586259/jobs 와 51886582746/jobs
-then: 51886582746이 끝난 뒤 Linux를 sanitizers, bridge, bench 30|256 128|direct bridge 로 시작(그 전에 시작하면 TSan이 취소된다)
+id: BL-025(Level 2, 단일 에이전트) 실사용 합주 품질 평가 출력. 코드 = 68b40a2
+done: tools/PlayingQuality.hpp, p2multi·p2bridge·p2pair·p2win pair에 quality·quality_output 줄, 시험 6개, docs/QUALITY_BL025.md
+checkpoint: 로컬 결정적 460/460(시험의 변수 이름만 바꾸기 전 빌드, 바꾼 뒤 새 시험 6/6), 실시간 14/14, ASan/UBSan 4개·TSan 1개 보고 0
+next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51896466585/jobs 와 51896496426/jobs
+then: 둘 다 통과하면(알려진 BL-002 벤치 F는 표시) 23af92f의 브릿지 수정과 함께 기준선 승격 여부를 판단하고 BL-022·BL-025를 완료로 바꾼다
 baseline: 1b20a70 유지
-open: 마지막 수정(준비할 때마다 새 표)은 리뷰어의 권고대로이나 다시 리뷰하지 않았다. APR-007·APR-008·APR-009 승인 대기
-next_task: BL-025
+open: 독립 리뷰는 하지 않았다(Level 2). MeteredDevice는 두 컴퓨터 도구의 실제 장치 경로에 있으나 실제 장치에서는 실행하지 않았다. APR-007·APR-008·APR-009 승인 대기
+next_task: BL-015
 ```
 
 ## 진행 중 CI
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Windows | 51891586259 | `67093d4`(코드 `23af92f`) | bridge, bench `30\|256 128\|direct bridge` | 브릿지 수정, MSVC, pluginval | 2026-12-26 |
-| Linux | 51886582746 | `ef18bcb` | sanitizers, bridge, multi, bench | 남은 것: ASan 1번, TSan 3개 | 2026-12-26 |
+| Linux | 51896466585 | `f7a5b36`(코드 `68b40a2`) | sanitizers, bridge, bench `30\|256 128\|direct bridge` | 브릿지 수정(`23af92f`)과 BL-025 | 2026-12-26 |
+| Windows | 51896496426 | `f7a5b36`(코드 `68b40a2`) | bridge, 같은 bench | MSVC, `p2win` 빌드, 새 시험 | 2026-12-26 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-26 | Windows | 51891586259 | `67093d4`(코드 `23af92f`) | bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(msvc 결정적 453, JUCE 3, 실시간 14. pluginval 포함 bridge 성공. 벤치 4/4 P, 언더런 0). 브릿지 수정 3건 확인 |
+| 2026-12-26 | Linux | 51886582746(최종) | `ef18bcb` | sanitizers, bridge, multi, bench | 실행 전체는 **F**(벤치의 128 브릿지 `skip=1` 1건, BL-002). 나머지는 모두 성공: build-test, multi(6명 포함), ASan/UBSan 3/3, TSan 3/3(경합 보고 0) |
 | 2026-12-26 | Windows | 51886584908 | `ef18bcb` | bridge, multi, bench 30 s 256·128 direct·bridge·`skip=1` | msvc 성공, bridge 성공(벤치 6/6 P, 언더런 0). multi **F**: 2~4명 20 s와 4명 120 s는 P. **4명 600 s F**(p0이 311 s에 `deadline`으로 잠겨 끝까지 무음. p0의 콜백 처리 최대 6,976 µs로 마감 5,333 µs 초과, 나머지 1,829–2,770. 데이터 부족 0. BL-028), `gap3s_n4`·`churn_n4_r2` F(`deadline`), 6명 3/3·`gap100_n6` F(BL-107). CPU 4명 85–100 %의 느린 실행기 |
 | 2026-12-26 | Linux | 51886582746(일부) | `ef18bcb` | sanitizers, bridge, multi, bench | build-test, multi(6명 포함), ASan/UBSan 2/3 성공. 벤치 5/6 P, 128 브릿지 `skip=1` **F**(언더런 1, 원인 `wake` 3.5 ms, 2.7 ms 무음 1개, 출력 유지, BL-002). ASan 1번과 TSan 진행 중 |
 | 2026-12-26 | Windows | 51879865474 | `dde78ec`(코드 `ab3f78d`) | bridge, bench 30 s 256·128 direct·bridge·`skip=1` | **전체 성공**(msvc 결정적 439, JUCE 3, 실시간 14. 벤치 6/6 P, 언더런 0) |
@@ -136,6 +138,7 @@ next_task: BL-025
 
 | 실행 ID | 시작 → 끝 커밋 | 잠금 | 항목 | 결과 요약 |
 |---|---|---|---|---|
+| run-20261226-0357 | `f00964f` → `68b40a2` + 문서 | 정상 획득·해제 | BL-025 | 앞 실행의 CI 반영(Windows 전부 성공, Linux는 새니타이저까지 성공하고 BL-002 벤치 1건만 F). 합주 품질 평가 B를 벤치와 두 컴퓨터 도구의 같은 출력으로 만듦(보고 전용, 엔진·판정 변경 없음). 기본값에서 잃은 블록마다 시작과 끝에 틱이 나는 것을 수치로 확인(`conceal`은 0). 시험 6개 추가. CI 2개 진행 중 |
 | run-20261226-0257 | `f77a0f6` → `23af92f` + 문서 | 정상 획득·해제 | BL-022 | DAW·플러그인·본체·엔진을 함께 돌리는 가상 시간 시험을 만들고 기본 경로의 브릿지 결함 3건을 고침(새 세션에 예전 블록 크기가 남음, 밀려난 플러그인이 닫히면 새 플러그인이 계속 무음, 동시에 켜면 주인이 둘). 뒤의 둘은 독립 리뷰가 발견. 앞 실행의 CI에서 Windows 4명 600 s F(BL-028 분류). Windows CI 진행 중 |
 | run-20261226-0057 | `3ab5488` → `ef18bcb` + 문서 | 정상 획득·해제 | BL-022 | 앞 실행의 CI 반영(Windows 6명만 F, Linux F). Linux 실패에서 실제 결함(닫힌 동안 쌓인 패킷이 새 스트림을 끊고 잠금)을 찾아 기본 경로에서 수정. 내 장치가 30–300 ms 멈춘 뒤 옛 소리·잠김이 생기는 문제를 `skipStall`(기본 꺼짐)로 해결. 독립 리뷰 3명. 첫 리뷰가 앞의 두 설계를 재현으로 깨서 세 번째 설계로 확정했다. 시험 30개 추가. CI 2개 진행 중 |
 | run-20261225-2357 | `c6a578d` → `fd0dca0` + 문서 | 정상 획득·해제 | BL-022 | 앞 실행의 CI 반영(Windows 전부 성공, Linux 실시간 1건은 시험의 시점 경합이라 수정). 버퍼를 줄여 다시 열면 예전 마감을 쓰던 기본 경로 결함 수정. 독립 리뷰 1명이 드라이버 멈춤 뒤 옛 소리가 나오는 이전부터의 결함을 발견, 기본 꺼짐 옵션으로 막고 APR-009 등록. 시험 15개 추가 |
