@@ -67,6 +67,7 @@ p2win pair --allow-network-and-recover peer=<상대 IPv4> type=asio device="<정
 | P4 | 인터넷 | `block=128` | 600 s | 실제 회선의 지각과 손실 |
 | P5 | 인터넷 | `block=128 occ=5 adapt=1 hold_ms=500 conceal=1` | 600 s | 예방·보완·복구를 함께 켠 구성 |
 | P6 | 통과한 구성 | `inputs=1 input=device` | 자유 | 실제 악기 합주 |
+| P7 | 통과한 구성 | `inputs=2 input=device stereo=1` | 자유 | 스테레오 악기(신스, 스테레오 이펙트). 보내는 사람만 적는다. 올림 대역폭이 약 2배다 |
 
 P2와 P3은 **양쪽이 같은 옵션**으로, 같은 두 컴퓨터에서 이어서 한다. P6은 앞 단계의 소리 크기를 확인한 뒤에만 하고, 처음에는 악기 볼륨을 낮춘다.
 

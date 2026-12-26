@@ -77,7 +77,7 @@
 | 참가자 입장·퇴장, 스트림 교체 | 전체 | `engine_multi_*`, `hold-leave`, `fill-leave`, `fill-restart`, `fill-takeover` |
 | 다른 참가자 장애가 정상 참가자에 미치는 영향 | A, D | `engine_recovery_*`, `slack-other`, `slot-wait`, `slot-limit`, `mixed-other-*` |
 | 가변 DAW 콜백 | F | `bridge_*`(가변 블록), `engine_clock_clock-variable*` |
-| 모노·스테레오 혼합 | E | 없음(구현과 함께) |
+| 모노·스테레오 혼합, 형식 변경 | E | `stereo-mixed-*`, `stereo-change`, `stereo-same-*`(장애 여러 개), `stereo-loss-*`, `stereo-daw-*`, `stereo-stop` |
 | 버퍼 변경 중 장애, 복구 중 버퍼 변경 | C, D | `adapt-trouble`, `adapt-stop`, `adapt-long`, `adapt-lost` |
 | 들어오는 중의 회선 멈춤 | C, D | `first-late-*`, `adapt-first` |
 | 상대의 큰 장치 콜백 | D, F | `resync-bursts-*`, `resync-twice`, `recover-callbacks` |

@@ -440,8 +440,8 @@ void stereo() {
     const std::size_t frames = 48000 * 4;
     const auto one = instrument(0, frames), other = instrument(5, frames), beat = kit(5, frames);
     const std::vector<float> none(frames, 0.f);
-    std::vector<float> minus(frames), small(frames);
-    for (std::size_t i = 0; i < frames; ++i) { minus[i] = -one[i]; small[i] = other[i] / 16; }
+    std::vector<float> minus(frames), faint(frames);
+    for (std::size_t i = 0; i < frames; ++i) { minus[i] = -one[i]; faint[i] = other[i] / 16; }
     for (const unsigned block : {64u, 256u}) {
         const std::string n = "stereo " + std::to_string(block) + ": ";
         const auto lost = losses(frames, block, block / 3, 20, 5);
@@ -463,10 +463,10 @@ void stereo() {
             expect((right ? x.left : x.right) == none && (right ? x.right : x.left) == mono(beat), n + (right ? "left" : "right") + " silent: exactly silent, the other as in mono");
         }
         // Two sounds: neither is farther from its original than silence is.
-        for (const auto* second : std::initializer_list<const std::vector<float>*>{&other, &small, &beat}) {
+        for (const auto* second : std::initializer_list<const std::vector<float>*>{&other, &faint, &beat}) {
             const auto x = playSides(one, *second, lost, block, block, {64, 480}), y = playSides(one, *second, lost, block, block, {64, 0});
             const double l = error(one, x.left), r = error(*second, x.right), l0 = error(one, y.left), r0 = error(*second, y.right);
-            const std::string what = n + (second == &beat ? "guitar and drums" : second == &small ? "guitar and a quiet voice" : "guitar and voice");
+            const std::string what = n + (second == &beat ? "guitar and drums" : second == &faint ? "guitar and a quiet voice" : "guitar and voice");
             std::printf("INFO %s: error left %.1f (silence %.1f), right %.1f (%.1f) dB\n", what.c_str(), l, l0, r, r0);
             expect(l < l0 && r < r0 + 0.5, what + ": no farther from the originals than silence");
         }
