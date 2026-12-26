@@ -277,7 +277,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               stereo-daw-256 stereo-daw-128 stereo-daw-64 stereo-balance stereo-change stereo-stop stereo-load
               sinc-same-256 sinc-same-128 sinc-same-64 sinc-quality sinc-rates rate-ticks rate-far-256 rate-far-128 rate-far-64 rate-blocks  # BL-016
               drift-plain drift-adapt drift-conceal drift-stereo drift-sinc drift-all drift-reopen  # APR-008
-              life-stall-policy-256 life-stall-policy-128 life-stall-policy-64)  # APR-009  # BL-016
+              life-stall-policy-256 life-stall-policy-128 life-stall-policy-64)  # APR-009
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()
