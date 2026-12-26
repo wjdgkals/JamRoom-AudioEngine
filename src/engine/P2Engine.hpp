@@ -755,7 +755,7 @@ struct P2Config {
         // +1 one such block was played (CP6: played but not identified).
         unsigned resyncBlocks{0};
         unsigned starveBlocks{19}; // unplayable RX ticks before `gap` becomes `starved` (~100 ms)
-        unsigned staleArrivals{6}; // datagrams in one RX tick of a returning stream: a stale backlog
+        unsigned staleArrivals{6}; // datagrams in one RX tick of a returning stream: a stale backlog (more if its blocks are shorter: Slot::steady)
         bool resetOnResume{true};  // reset the participant's AOO source queue when it returns
         unsigned rampFrames{64};   // fade-in when a slot plays after unplayed frames (0: off)
         // BL-014 (docs/CONCEAL_BL014.md, research, default off): one stage for
@@ -1577,7 +1577,7 @@ public:
     const Port& txPort() const noexcept { return tx_; }
     const Port& rxPort() const noexcept { return rx_; }
     U generation() const noexcept { return generation_; }
-    unsigned resyncBlocks() const noexcept { return resyncNeed_; }  // 4.5.5e: the resync hold in use
+    unsigned resyncBlocks() const noexcept { return resyncNeed_.load(std::memory_order_relaxed); }  // 4.5.5e: the resync hold in use
     int resendLimit() const noexcept { return resendLimit_; }        // 4.5.5f: the AOO sink resend limit in use
     // Worker thread setup (before start), e.g. Windows MMCSS "Pro Audio".
     // Returns 1 if applied; counted in threadInitOk.
@@ -1609,7 +1609,7 @@ public:
     // BL-013 C1, any thread: the AOO buffer (blocks, at least one) this
     // participant's measured margin asks for with everything else unchanged,
     // and the one in use. Advice only: nothing applies it.
-    unsigned bufferBlocks() const noexcept { return unsigned(aooCapacity_ / cfg_.block); }
+    unsigned bufferBlocks() const noexcept { return unsigned(aooCapacity_.load(std::memory_order_relaxed) / cfg_.block); }
     unsigned advisedBlocks(unsigned slot, U allow = 0) const noexcept {
         return unsigned(std::max(1, int(bufferBlocks()) + peerStats(slot).margin.advise(double(periodUs()), allow)));
     }
@@ -1917,6 +1917,7 @@ private:
         int occDir{};  // guard: +1 draining a backlog, -1 refilling, 0 idle
         bool settledBefore{};  // 4.5.5f: the guard reference had settled before the current outage
         double capacity{1};              // BL-035: AOO's audio queue for the stream (frames of this device): a fill of 1
+        U steady{};                      // BL-035: 1.5 times the datagrams a tick brings of blocks this short: no backlog
         double fillWas{-1}, came{};      // BL-010 R2: frames queued after the last tick (-1: not playing); frames that came while it plays
         U cameTicks{};                   // in how many ticks
         double refBefore{};              // mean queue (occF) when the last outage began (0: not known)
@@ -2451,6 +2452,7 @@ private:
         // frames of this device: the sender's rate and block can be others.
         const double theirs = std::max(8000, int(f.header.samplerate)), size = std::max(1, int(f.header.blocksize));
         sl.capacity = std::max(1.0, std::ceil(std::max(std::floor(std::max(0, cfg_.aooBufferMs) * theirs / 1000), double(cfg_.block)) / size)) * size * (rate_ > 0 ? rate_ : 48000.0) / theirs;
+        sl.steady = U(std::ceil(1.5 * double(cfg_.block) * theirs / (size * (rate_ > 0 ? rate_ : 48000.0))));
         // Those 14 are the sender's frames; one more, as the ratio moves.
         if (cfg_.sincResampler)
             sl.feltReach = int(std::ceil((jamroom::SincTable::taps - 2) * (rate_ > 0 ? rate_ : 48000.0) / std::max(8000, int(f.header.samplerate)))) + 1;
@@ -2845,13 +2847,13 @@ private:
     // Silence the sender sends is playable PCM: it stays `playing`.
     bool advance(Slot& sl, bool playable, float fill = -1.f) noexcept {
         const auto& R = cfg_.recovery;
-        const unsigned need = sl.watching ? ~0u : resyncNeed_;  // BL-031: not yet
+        const unsigned need = sl.watching ? ~0u : resyncNeed_.load(std::memory_order_relaxed);  // BL-031: not yet
         const U arrived = sl.arrived;
         if (arrived) burstRhythm(sl, arrived);
         // A backlog, delivered faster than real time (adaptive, after an
         // outage: dropLate). Not what a sender with large callbacks always does.
         // Nor while it is watched (BL-031): what is not needed goes at the end.
-        const bool stale = (!adaptive_ || !sl.down) && !sl.watching && arrived > R.staleArrivals && !rhythmic(sl, arrived);
+        const bool stale = (!adaptive_ || !sl.down) && !sl.watching && arrived > std::max<U>(R.staleArrivals, sl.steady) && !rhythmic(sl, arrived);
         sl.arrived = 0;
         if (sl.down && arrived > sl.burst) sl.burst = arrived;
         if (sl.st == StreamState::playing && playable && arrived > sl.usual) sl.usual = arrived;
@@ -3656,7 +3658,7 @@ private:
         aooCapacity_ = std::max<U>(1, (frames + B - 1) / B) * B;
         resendLimit_ = toDeadline_ ? 5 : cfg_.aooResendLimit >= 0 ? cfg_.aooResendLimit : frames < 3 * B ? 0 : 5;
         resyncNeed_ = cfg_.recovery.resyncBlocks ? cfg_.recovery.resyncBlocks : unsigned((frames + B - 1) / B) + 2;  // auto: blocks in the AOO sink buffer + 2
-        for (auto& sl : *slots_) sl.capacity = double(aooCapacity_);
+        for (auto& sl : *slots_) sl.capacity = double(aooCapacity_.load(std::memory_order_relaxed));
     }
     static void resetThunk(void* p) noexcept { static_cast<P2Engine*>(p)->resetDevice(); }
     void resetDevice() noexcept {  // DeviceSession::open, callbacks quiescent
@@ -3740,7 +3742,7 @@ private:
     U slackSince_{};  // BL-001 RX worker: tick rxK_ has waited for data since (0: not)
     bool rxStarted_{};
     FrameQueue::Shape shape_{};
-    unsigned resyncNeed_{1};
+    std::atomic<unsigned> resyncNeed_{1};  // this and aooCapacity_: set at every open, read by any thread
     int32_t resendLimit_{};
     bool toDeadline_{};  // BL-029: aooResendLimit -2
     bool adaptive_{};    // BL-013 C2
@@ -3748,7 +3750,7 @@ private:
     std::atomic<int> policy_{};  // C4: as asked for; policyIn_, budget_: in use (RX worker)
     int policyIn_{-1};
     P2Config::Adaptive::Budget budget_{};
-    U aooCapacity_{};  // 4.5.5f: AOO sink audio queue (samples): whole blocks of its buffer
+    std::atomic<U> aooCapacity_{};  // 4.5.5f: AOO sink audio queue (samples): whole blocks of its buffer
     OutageLog outages_;  // BL-010
     // 4.5.5e research fault injection (RX worker after start)
     RxFault fault_{};

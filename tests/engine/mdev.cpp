@@ -2390,6 +2390,48 @@ int main(int argc, char** argv) {
             }
     };
 
+    // BL-035: other rates and other block sizes at once, up to 16 blocks of a sender
+    // in one tick of the listener (more than 6 were taken for a backlog, for ever).
+    // What the listener counts as queued is in its own frames: the guard's reference
+    // is the buffer AOO really made.
+    tests["rate-blocks"] = [] {
+        struct Side { double rate; unsigned block; };
+        const std::pair<Side, Side> pairs[]{{{48000, 256}, {96000, 64}}, {{48000, 256}, {88200, 64}}, {{48000, 256}, {192000, 128}}, {{48000, 256}, {192000, 64}},
+                                            {{48000, 128}, {192000, 64}}, {{48000, 256}, {48000, 32}}, {{48000, 64}, {44100, 256}}, {{96000, 64}, {48000, 256}}, {{96000, 256}, {96000, 256}}};
+        for (const auto& [a, b] : pairs) {
+            const Side side[2]{a, b};
+            auto s = build(2);
+            s->aooMs = 10;
+            s->noRef = true;
+            s->wakeTimes = true;
+            s->seconds = 20;
+            s->sizes = {{a.block}, {b.block}};
+            for (int i = 0; i < 2; ++i) s->p[i].block = side[i].block;
+            make(*s, 1);
+            for (int i = 0; i < 2; ++i) {
+                s->p[i].dev->rate = side[i].rate;
+                s->p[i].dev->gen = [rate = side[i].rate](U k) { return float(0.15 * std::sin(6.283185307179586 * std::fmod(220 * double(k) / rate, 1.0))); };
+            }
+            mesh(*s, 2);
+            run(*s, {0, 1});
+            for (int i = 0; i < 2; ++i) {
+                const Side me = side[i], you = side[1 - i];
+                const std::string n = "rate-blocks " + std::to_string(int(me.rate)) + "/" + std::to_string(me.block) + " hears " + std::to_string(int(you.rate)) + "/" + std::to_string(you.block) + ": ";
+                const auto& q = s->p[i].eng->peerStats(0);
+                double top = 0;
+                for (U k = U(15 * me.rate); k < U(19 * me.rate); ++k) top = std::max(top, std::fabs(double(s->p[i].dev->left[k])));
+                // AOO: whole blocks of the sender for 10 ms, at least one of mine.
+                const unsigned theirs = std::max(unsigned(you.rate / 100), me.block), whole = (theirs + you.block - 1) / you.block * you.block;
+                const double buffer = whole * me.rate / you.rate;
+                std::printf("INFO %stop %.3f, played %.2f s, gaps %llu, stale %llu, reference %llu frames of a buffer of %.0f, %u blocks\n", n.c_str(), top, double(q.framesPlayed) / me.rate,
+                            (unsigned long long)q.gaps, (unsigned long long)q.staleResets, (unsigned long long)q.occRef, buffer, s->p[i].eng->bufferBlocks());
+                expect(top > 0.14 && double(q.framesPlayed) > 19 * me.rate && q.gaps == 0 && q.staleResets == 0, n + "heard, nothing interrupts it");
+                expect(std::fabs(double(q.occRef) - buffer) <= 2, n + "counted in its own frames");
+                expect(s->p[i].eng->bufferBlocks() == (unsigned(me.rate / 100) + me.block - 1) / me.block, n + "its buffer in blocks at its own rate");
+            }
+        }
+    };
+
     // BL-016: the same signals with the better resampler: what the clocks'
     // difference takes from the treble with AOO's own (3 to 4 dB) stays.
     tests["sinc-quality"] = [] {
