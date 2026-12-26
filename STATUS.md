@@ -44,6 +44,7 @@ next_task: CI 확인 → BL-022 남은 것(짧은 멈춤 뒤의 옛 소리, 브�
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-26 | Windows | 51869799128 | `fd0dca0` | bridge, multi, bench 30 s | msvc 성공(결정적 412, JUCE 3, 실시간 14), bridge 성공. multi **F**: 2~4명 정상·장애·교체 전부 P(4명 CPU 55–60 %), 6명 20 s 1회차(한 방향 전달 99.3 %, 데이터 부족 37 ms, 자동 재개)와 `churn_n6`(한 명 `deadline` 잠금) F. 6명은 확장 목표이며 이전에도 실패(BL-107) |
 | 2026-12-26 | Linux | 51863990251 | `bf33641`(코드 `04cd87b`) | sanitizers(3분할), bridge, bench 30 s | bridge, ASan/UBSan, TSan 성공(보고 0, 시간 초과 해소). build-test **F**: 결정적 400/400, 실시간 11/12(`engine_pair_reopen`, 상태 줄과 결함이 같은 순간에 겹친 시험의 시점 경합, `fd0dca0`에서 수정) |
 | 2026-12-26 | Windows | 51864127573 | `618af38`(코드 `04cd87b`) | bridge, asio, bench 30 s 256·128 direct·bridge | **전체 성공**(msvc 결정적 399·JUCE 3·실시간 12, ASIO 빌드·시험 약 25분, bridge). Windows 포트 수정 확인 |
 | 2026-12-25 | Windows | 51863988084 | `bf33641` | bridge, asio, bench 30 s | **취소**(시작 약 2분 뒤. ASIO 작업의 시간 초과 원인을 고쳐 51864127573으로 다시 시작) |

@@ -74,6 +74,8 @@ public:
     int stallMode{0};
     unsigned stallQueued{0};  // modes 1 and 2: callbacks that come at once first
     unsigned atOnce_{0};
+    unsigned burst{0};  // so many callbacks come at once, always (a host with a larger buffer)
+    U gapUs{0}, lastTick_{0};  // callbacks at least this far apart: it catches up only so fast
     U reanchors{}, skippedFrames{}, behindFrames{};  // behindFrames: of mode 1, output and input behind the global axis
 
     std::vector<std::string> outputs() override { return {"manual"}; }
@@ -113,6 +115,8 @@ public:
     U next() const {
         if (!sink_) return ~U(0);
         U at = U(exact_);
+        if (burst) at = U(exact_ + double(burst - 1 - j_ % burst) * sizes[0] * 1e6 / rate);
+        if (gapUs) at = std::max(at, lastTick_ + gapUs);
         if (jitterUs) {
             U z = (j_ + 1) * 0x9E3779B97F4A7C15ull ^ seed;
             z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
@@ -141,6 +145,7 @@ public:
     }
     double usPerFrame() const { return sched_.empty() ? 1e6 / 48000.0 : sched_.back().usPerFrame; }
     void tick() {
+        lastTick_ = vnow;
         const unsigned n = sizes[j_ % sizes.size()];
         const double upf = 1e6 / (rate * (1 + ppmAt(exact_) * 1e-6));
         if (sched_.empty() || std::fabs(sched_.back().usPerFrame - upf) > 1e-12 ||
@@ -169,7 +174,7 @@ public:
         ++j_;
         exact_ += double(n) * upf;
         if (after) after();
-        if (stallMode && double(vnow) > exact_ + 20000 && ++atOnce_ > stallQueued) {
+        if (stallMode && double(vnow) > exact_ + 20000 + double(burst) * sizes[0] * 1e6 / rate && ++atOnce_ > stallQueued) {
             atOnce_ = 0;
             if (stallMode == 1) {  // SimDevice: re-anchor, the frames continue from where they were
                 behindFrames += U((double(vnow) - exact_) / upf);
@@ -457,6 +462,7 @@ struct Sim {
 
 static std::unique_ptr<Sim> build(unsigned n, unsigned extra = 0) {
     auto s = std::make_unique<Sim>();
+    vnow = 1000000000;  // as run() begins: the engines are made right before it
     s->p.resize(n + extra);
     return s;
 }
@@ -541,8 +547,7 @@ static void mesh(Sim& s, unsigned n) {
 
 // The scenarios run in virtual time, but the datagrams go through the system:
 // on a busy machine it may hand them over later, and a millisecond then is much
-// virtual time (suspected of life-closed-64 in CI 51872422636: one of its runs
-// silent on both sides). What `i` sent is waited for, and it is said if that was needed.
+// virtual time. What `i` sent is waited for, and it is said if that was needed.
 struct Handover {
     U late{}, missing{};
     void after(const Sim& s, std::size_t i, unsigned sent) {
@@ -6919,7 +6924,7 @@ int main(int argc, char** argv) {
     // late, or participant 1's TX worker is held up for `txLate` ms, twice a second.
     struct Life { unsigned block, before, after; double closed{}, late{}, txLate{}; bool reopen{true}; U gapUs{667}; };
     struct LifeSide { PerSource quiet{}; U gaps{}, ends{}, missing{}; };
-    struct LifeRun { LifeSide side[2]; U nonZeroLocked{}, slackTicks{}, slackExpired{}, txLate{}, over{}; };
+    struct LifeRun { LifeSide side[2]; U discarded{}, nonZeroLocked{}, slackTicks{}, slackExpired{}, txLate{}, over{}; };
     const auto lifeRun = [](const Life& c) {
         auto s = build(2);
         s->block = c.block;
@@ -6970,6 +6975,7 @@ int main(int argc, char** argv) {
         r.slackTicks = s->p[0].eng->stats().rxSlackTicks - r.slackTicks;
         r.slackExpired = s->p[0].eng->stats().rxSlackExpired - r.slackExpired;
         r.txLate = s->p[0].eng->stats().txLateSent + s->p[0].eng->stats().txLate - r.txLate;
+        r.discarded = s->p[0].eng->rxPort().discarded;
         for (U f = locked; f < opened && f < q.dev->left.size(); ++f) r.nonZeroLocked += q.dev->left[f] != 0.f;
         return r;
     };
@@ -7090,6 +7096,10 @@ int main(int argc, char** argv) {
         bool recover{};               // Recover 1 s after it
         bool cut{};                   // no data for 300 ms at 15 s
         unsigned queued{};            // so many callbacks come at once first, the rest is lost
+        unsigned burst{}, lead{2};    // ManualDevice::burst
+        U gapUs{};                    // ManualDevice::gapUs
+        unsigned times{1};            // so many stalls, 0.4 s apart
+        double lastMs{};              // the last of them (0: as the others)
     };
     struct ShortRun {
         U gaps{}, ends{}, silent{}, old{}, over{}, skips{}, skipped{}, otherFailed{}, late{};
@@ -7104,6 +7114,7 @@ int main(int argc, char** argv) {
         s->block = c.block;
         s->aooMs = c.block == 256 ? 10 : 5;
         s->seconds = 19;
+        s->lead = c.lead;
         s->sizes.assign(c.n, {c.block});
         if (!c.sizes.empty()) s->sizes[0] = c.sizes;
         auto& q = s->p[0];
@@ -7124,6 +7135,7 @@ int main(int argc, char** argv) {
         std::vector<double> at;
         if (c.ms > 0) at.push_back(12);
         if (c.again > 0) at.push_back(12 + c.again);
+        for (unsigned k = 1; k < c.times; ++k) at.push_back(12 + 0.4 * k);
         if (c.workers)
             for (const double t : at) q.rxStalls.push_back({t, t + c.ms / 1000}), q.txStalls.push_back({t, t + c.ms / 1000});
         make(*s, c.n - 1);
@@ -7131,8 +7143,11 @@ int main(int argc, char** argv) {
         q.dev->stallMode = c.mode;
         q.dev->stallQueued = c.queued;
         q.dev->jitterUs = c.jitterUs;
-        for (const double t : at) q.dev->stalls.push_back({t, c.ms});
-        const double back = 12 + c.again + c.ms / 1000;
+        q.dev->burst = c.burst;
+        q.dev->gapUs = c.gapUs;
+        const double lastMs = c.lastMs > 0 ? c.lastMs : c.ms;
+        for (const double t : at) q.dev->stalls.push_back({t, t == at.back() ? lastMs : c.ms});
+        const double back = (at.empty() ? 12 : at.back()) + lastMs / 1000;
         if (c.recover) s->event = [&, done = false](double t, Sim& m) mutable { if (!done && t >= back + 1) { done = true; m.p[0].own.recover(); } };
         std::vector<std::size_t> everyone;
         for (std::size_t i = 0; i < c.n; ++i) everyone.push_back(i);
@@ -7154,7 +7169,7 @@ int main(int argc, char** argv) {
         r.before = a.lag;
         for (std::size_t i = 1; i < c.n; ++i) s->p[i].dev->inOffset -= q.dev->behindFrames;  // its frames after the stall are of a later time
         const auto w = others(c.n, 0);
-        const auto b = analyse(*s, 0, w, sec(back + 2.5) - q.dev->behindFrames, sec(18.5) - q.dev->behindFrames);
+        const auto b = analyse(*s, 0, w, sec(back + 2.5) - q.dev->behindFrames, sec(18.8) - q.dev->behindFrames);
         r.after = b.src[0].lag;
         r.heard = clean(b.src[0]);
         for (std::size_t i = 1; i < b.src.size(); ++i) r.otherFailed += !clean(b.src[i]);
@@ -7181,11 +7196,12 @@ int main(int argc, char** argv) {
                     (unsigned long long)r.skipped, (unsigned long long)r.skips, r.backAt);
         return r;
     };
-    // Sound goes on at once, at most one callback of it from before the stall,
+    // Sound goes on at once. How much of it is old: until it is clear that the
+    // device does not catch up (6 ms or two callbacks), and one callback more.
     // with the delay it had (the phase of the device is another one: a block).
     const auto shortJudge = [](const std::string& n, const Short& c, const ShortRun& r) {
         const long size = c.sizes.empty() ? long(c.block) : long(c.sizes[0]);
-        expect(r.ends == 0 && r.open && r.gaps == 0 && r.silent == 0 && r.old <= U(size) + 127, n + "goes on at once, never locked, no more than one callback of old sound");
+        expect(r.ends == 0 && r.open && r.gaps == 0 && r.silent == 0 && r.old <= std::max<U>(288, U(size) * 2) + U(size) + 384, n + "goes on at once, never locked, no more old sound than it takes to be sure");
         expect(r.heard && r.otherFailed == 0 && std::labs(r.after - r.before) <= std::max(long(c.block), size) + 2 && r.over == 0, n + "then heard whole, with the delay it had");
         expect(r.skips == 1 + (c.again > 0), n + "skipped once per stall");
     };
@@ -7218,7 +7234,6 @@ int main(int argc, char** argv) {
             same({block, 0, 2, true, 500, 2, 0, {}, true, false, 3000, 0.03}, "every option, jitter and loss");
             same({block, 0, 2, true, 0, 2, 0, {64, 448, 32, 480}}, "uneven callbacks");
             same({block, 0, 2, true, 0, 2, 0, {1024}}, "large callbacks");
-            same({block, block == 64 ? 15. : 30., 0}, "a device that catches up");
         };
         // Longer than a hold may last: locked, nothing old, and a Recover is heard at once.
         tests["life-short-long-" + b] = [shortRun, block, b] {
@@ -7252,6 +7267,44 @@ int main(int argc, char** argv) {
             go(c, "callbacks of two blocks");
             c.sizes = {block / 2};
             go(c, "callbacks of half a block");
+        };
+        // Devices that are not regular, or catch up slowly: never worse than off.
+        tests["life-short-rough-" + b] = [shortRun, block, b] {
+            const auto go = [&](Short c, const std::string& n) {
+                c.skip = false;
+                const auto off = shortRun(c);
+                c.skip = true;
+                const auto on = shortRun(c);
+                expect(on.ends <= off.ends && on.gaps <= off.gaps && (!off.open || on.silent <= off.silent + 128) && (on.heard || !off.heard) && (!off.open || !on.open || on.after <= off.after + long(block) + 2) &&
+                           (!on.open || on.after >= on.before - long(block) - 2), "life-short-rough " + b + ", " + n + ": no worse than without the option");
+                return on;
+            };
+            for (const unsigned hold : {0u, 500u}) {
+                const std::string h = ", hold " + std::to_string(hold);
+                for (const double speed : {1.1, 1.3, 1.67, 3.}) {
+                    Short c{block, block == 64 ? 15. : 24., 0, true, hold};
+                    c.gapUs = U(block / 48.0 * 1000 / speed);
+                    const auto r = go(c, "catches up at " + std::to_string(int(speed * 100)) + " %" + h);
+                    expect(r.skips == 0, "life-short-rough " + b + ": it caught up, nothing skipped");
+                }
+                for (const unsigned burst : {2u, 4u}) {
+                    Short c{block, 60, 2, true, hold};
+                    c.burst = burst;
+                    c.lead = 2 * burst;
+                    (void)go(c, std::to_string(burst) + " callbacks at once, always" + h);
+                }
+                for (const U jitter : {3000u, 5000u}) {
+                    Short c{block, 14, 0, true, hold};
+                    c.jitterUs = jitter;
+                    c.times = 10;
+                    (void)go(c, "late now and then, jitter " + std::to_string(jitter) + h);
+                }
+                Short c{block, 30, 2, true, hold};
+                c.times = 2;
+                c.lastMs = 600;
+                const auto r = shortRun(c);
+                expect(!r.open && r.ends == 1 && r.old == 0, "life-short-rough " + b + h + ": the long one locks");
+            }
         };
         // An interruption after a skip is logged as long as without one.
         tests["life-short-log-" + b] = [shortRun, block, b] {
@@ -7341,6 +7394,8 @@ int main(int argc, char** argv) {
                 if (closed == 20) first = both;
                 if (closed > 20) expect(both <= first + long(block), n + "no more than after 20 ms: nothing piled up");
                 expect(r.nonZeroLocked == 0 && r.over == 0, n + "silent until Recover");
+                // Else it depends on the system's buffers whether that is heard (CI 51872422636).
+                expect((r.discarded > 0) == (closed > 100), n + "what the peer sent meanwhile is thrown away");
             }
         };
     // Many times, with other sizes and rates: how the last one plays.

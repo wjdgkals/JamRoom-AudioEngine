@@ -167,6 +167,14 @@ public:
         return ::poll(&p, 1, ms) > 0;
 #endif
     }
+    // Owner, no worker: throws away what came while nobody read it.
+    void discard() noexcept {
+        for (unsigned before = received + 1, i = 0; before != received && i < 1024; ++i) {
+            before = received;
+            drain([this](char*, int, const sockaddr_in&) { ++discarded; });
+        }
+    }
+    U discarded{};
     // AOO endpoint: this port, sending to one peer address.
     struct Endpoint {
         Port* port{};
@@ -727,8 +735,8 @@ struct P2Config {
         // two callbacks) and goes on. Off, it is first given what was queued
         // meanwhile, that much late: the delay stays, or the queue runs out
         // and the output locks. On, it goes on with the sound of now: the
-        // frames whose time went by are skipped, once two callbacks in a row are
-        // as late: until then the device may still catch up. After more than 500 ms the output
+        // frames whose time went by are skipped, once it is clear (6 ms or
+        // two callbacks) that the device does not catch up. After more than 500 ms the output
         // locks (no ready source) and a Recover is heard at once.
         bool skipStall{false};
     } recovery{};
@@ -1284,6 +1292,7 @@ public:
         for (auto& sl : *slots_) sl.queue.reset(cfg_.block, adaptive_ ? FrameQueue::slots : FrameQueue::normal, cfg_.recovery.skipStall);
         input_.setInputOpen(true);
         session_.setTimeline(&timeline_);
+        readUs_ = clock_.now(clock_.data);
         ports_ = tx_.open(cfg_.net.anyInterface, cfg_.net.txPort) && rx_.open(cfg_.net.anyInterface, cfg_.net.rxPort);
     }
     ~P2Engine() { close(); }
@@ -1430,6 +1439,13 @@ public:
             session_.close();
             freeAoo();
             return OpenError::prepare;
+        }
+        // BL-022: the system kept what the peers sent while the device was closed
+        // (seconds of it, by its buffer size). Read at once it would be old sound
+        // and break the stream just begun. What is recent begins it sooner.
+        if (const U now = clock_.now(clock_.data), last = std::max(readUs_, lookUs_); now > last + 100000) {
+            rx_.discard();
+            tx_.discard();
         }
         open_ = true;
         resetWorkers();
@@ -3283,10 +3299,11 @@ private:
     // BL-022, skipStall, device thread: where in the participants' queues this
     // callback reads. `due_` is when it should have come, as the callbacks
     // before it came (slowly corrected: any rate, any jitter).
-    // A late callback opens a stall; it is over once two callbacks in a row are
-    // equally late. Until then the device may still catch up, by some or by all
-    // of what it missed: it goes on with the old sound (the oldest there is),
-    // and the RX worker is not told of any move.
+    // A late callback opens a stall. How much of it is lost for good is the
+    // least any callback is late from then on, once that has not become less for
+    // `calm`: a device may catch up, by some or by all of it, at any speed.
+    // Until then the old sound goes on (the oldest there is), and the RX worker
+    // is not told of any move. A device whose callbacks are never regular is left alone.
     enum class Skip { none, jump, wait, cut };
     U playAtNow(U first, std::size_t n, Skip& how) noexcept {
         DeviceTimeline::Point p{};
@@ -3296,11 +3313,12 @@ private:
             skipped_.begin(p.generation, p.nominal);
             due_ = now;
         }
-        const double step = std::max(StreamClock::stepUs, 2 * double(biggest_.load(std::memory_order_relaxed)) * us);
-        double late = now - due_;
-        // Whole callbacks: they go on beginning where slackLimit() takes them to.
+        const double biggest = double(biggest_.load(std::memory_order_relaxed)) * us;
+        const double step = std::max(StreamClock::stepUs, 2 * biggest), calm = std::max(6000.0, 2 * biggest) - 500;
+        const double late = now - due_;  // against the RX worker's axis, whatever was moved since
+        const double callback = double(callbackBefore_) * us;
         const U g = std::gcd(std::max<U>(1, callbackGcd_.load(std::memory_order_relaxed)), U(cfg_.block));
-        const U by = late > 0 ? U(std::llround(late / us / double(g))) * g : 0, at = first + skip_;
+        const U was = skip_, at = first + skip_;
         const auto sound = [&](U frame) {
             for (unsigned i = 0; i < cfg_.peers; ++i) {
                 auto& sl = (*slots_)[i];
@@ -3308,47 +3326,54 @@ private:
             }
             return false;
         };
-        const auto move = [&](U frames) {
-            skip_ += frames;
-            late -= double(frames) * us;
-            stats_.stallFrames.fetch_add(frames, std::memory_order_relaxed);
-            how = Skip::jump;
-        };
-        const bool begins = !stalled_ && late >= step;
-        stalled_ |= begins;
+        if (late - lateBefore_ >= step && swing_ < step / 4) {
+            stalled_ = true;
+            least_ = mark_ = late;
+            leastAt_ = now;
+            if (late - lateBefore_ > double(maxStallUs)) how = Skip::cut;
+        }
+        double gone = 0;  // the part of `late` that is lost for good
         if (stalled_) {
-            const double callback = double(callbackBefore_) * us;
-            if (begins && late > double(maxStallUs)) {
-                move(by);  // locks; how far exactly shows below
-                how = Skip::cut;
-            } else if (!begins && std::fabs(late - lateBefore_) < callback / 2) {
-                if (!by || sound(at + by) || !sound(at)) {  // else: the RX worker is late as well, look again
-                    if (by) move(by);
+            if (late < mark_ - callback / 16 - 2 * swing_) {
+                mark_ = late;
+                leastAt_ = now;
+            }
+            least_ = std::min(least_, late);
+            const double ahead = double(skip_ - told_) * us - late;
+            if (now - leastAt_ >= calm) {
+                // Whole callbacks: they go on beginning where slackLimit() takes them to.
+                const U lost = least_ > std::max(callback / 2, 2 * swing_) ? U(std::llround(least_ / us / double(g))) * g : 0;
+                // Not there yet: the RX worker is late as well; look again.
+                if (const U to = first + told_ + lost; lost == skip_ - told_ || sound(to) || !sound(at) || now - leastAt_ > calm + 100000) {
+                    skip_ = told_ + lost;
+                    gone = double(lost) * us;
                     stalled_ = false;
                 }
-            } else if (late <= -callback / 2 && skip_ >= n + told_) {
+            } else if (how != Skip::cut && ahead >= callback / 2 && skip_ >= told_ + n) {
                 // It catches up with more than there still is: nothing for this
                 // one, and the next reads here.
                 skip_ -= n;
-                late += double(n) * us;
-                stats_.stallFrames.fetch_sub(n, std::memory_order_relaxed);
                 how = Skip::wait;
-            } else if (by >= cfg_.block && !sound(at) && sound(at + by)) {
+            } else if (const U by = ahead < 0 ? U(-ahead / us) : 0; by >= cfg_.block && !sound(at) && sound(at + by)) {
                 // Overwritten: from the oldest on that stays long enough to be read.
                 U back = 0;
                 while (back + cfg_.block <= by && back < U(FrameQueue::slots - 4) * cfg_.block && sound(at + by - back - cfg_.block)) back += cfg_.block;
-                back -= std::min<U>(back, 2 * cfg_.block);
-                if (const U to = (by - back) / g * g) move(to);
+                back -= std::min<U>(back, 4 * cfg_.block);
+                skip_ += (by - back) / g * g;
             }
+        } else {
+            swing_ = std::max(std::fabs(late), swing_ * (1 - double(n) * us / 5e6));  // forgotten over 5 s
         }
-        lateBefore_ = late;
+        if (how == Skip::none && skip_ != was) how = Skip::jump;
+        lateBefore_ = late - gone;
         callbackBefore_ = n;
-        due_ = now - late + std::clamp(late, -step, step) * 0.002 + double(n) * us;
-        if (!stalled_ || skip_ == told_) {
+        due_ += gone + (stalled_ ? 0 : std::clamp(late - gone, -step, step) * 0.002) + double(n) * us;
+        if (!stalled_) {
             if (skip_ != told_) {
+                stats_.stallSkips.fetch_add(1, std::memory_order_relaxed);
+                stats_.stallFrames.fetch_add(skip_ - told_, std::memory_order_relaxed);
                 told_ = skip_;
                 skipAt_.store(skipped_.count() + 1, std::memory_order_release);
-                stats_.stallSkips.fetch_add(1, std::memory_order_relaxed);
             }
             skipped_.publish(first + skip_, p.us);
         }
@@ -3373,7 +3398,7 @@ private:
             std::fill_n(marks_.begin(), n, std::uint8_t(0));
             for (unsigned i = 0; i < cfg_.peers; ++i) {
                 auto& sl = (*slots_)[i];
-                if (const U c = sl.ctl.load(std::memory_order_acquire); PeerState(c & 3) == PeerState::active) sl.queue.mark(pos, n, c >> 2, marks_.data());
+                if (const U c = sl.ctl.load(std::memory_order_acquire); PeerState(c & 3) == PeerState::active && skip != Skip::cut && skip != Skip::wait) sl.queue.mark(pos, n, c >> 2, marks_.data());
             }
             U left = cfg_.recovery.supplyHoldMs ? session_.supplyLeft() : 0, trailing = 0;
             for (std::size_t f = 0; f < n; ++f) {
@@ -3517,6 +3542,7 @@ private:
         skip_ = told_ = callbackBefore_ = 0;
         lateBefore_ = 0;
         stalled_ = false;
+        swing_ = 0;
         skipAt_.store(0, std::memory_order_relaxed);
         input_.reset();
         captured_.store(0, std::memory_order_release);
@@ -3560,7 +3586,8 @@ private:
     static constexpr U maxStallUs = 500000;  // the longest supply hold
     U skip_{}, callbackBefore_{};
     U told_{};  // skip_ as the RX worker knows it
-    double due_{}, lateBefore_{};
+    double due_{}, lateBefore_{}, swing_{};  // swing_: how late or early callbacks are without a stall
+    double least_{}, mark_{}, leastAt_{};  // mark_: at leastAt_
     bool stalled_{};  // see playAtNow
     std::atomic<U> skipAt_{0};  // skipped_.count() of the last change of skip_
     // owner / workers (workers own their part while running)
@@ -3576,6 +3603,7 @@ private:
     U txSent_{}, rxK_{};
     U skipSeen_{};    // RX worker: skipAt_ when last seen
     U playedTo_{};    // RX worker: ticks before this are counted in rxPlaying
+    U readUs_{};  // the ports are open since
     U lookUs_{}, lastLookUs_{};  // BL-013 C1 RX worker: this look at the socket, the one before
     U slackSince_{};  // BL-001 RX worker: tick rxK_ has waited for data since (0: not)
     bool rxStarted_{};
