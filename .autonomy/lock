@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261226-0457 2026-12-26T05:48:16Z BL-015 stereo (off by default) and BL-032 done; Windows bridge bench F (BL-002), msvc running; Linux CI to start
+state=held
+holder=run-20261226-0557
+started=2026-12-26T05:57:47Z
+heartbeat=2026-12-26T05:57:47Z
+note=-
