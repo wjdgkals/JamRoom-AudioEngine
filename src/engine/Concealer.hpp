@@ -6,7 +6,7 @@
 // stream that stopped. The last cycle of the sender's own sound goes on and
 // fades out; the caller cross-fades from it into the first original frames that
 // follow. Device thread: fixed memory, no allocation, bounded work (one search
-// and one filter, about 70 000 additions at most, when a hole begins; twice that in stereo).
+// and one filter, about 70 000 additions at most, for each hole that begins; twice that in stereo).
 //
 // Below and above about 2 kHz (at 48 kHz), each is repeated only as far as it did repeat:
 // a string goes on whole, of a drum its tone goes on and its noise does not.

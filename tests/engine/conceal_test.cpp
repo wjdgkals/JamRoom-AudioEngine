@@ -475,6 +475,28 @@ void stereo() {
         const auto until = [&](const std::vector<float>& v) { return std::vector<float>(v.begin(), v.end() - 2048); };
         expect(until(cut.left) == until(whole.left) && until(cut.right) == until(whole.right), n + "whatever the callbacks");
     }
+    // APR-006: where the hold's budget is gone (mute), neither side goes on; and
+    // after forget() (Stop, fault, another participant) nothing of either is left.
+    for (const bool muted : {false, true}) {
+        auto q = std::make_unique<FrameQueue>();
+        q->reset(64);
+        auto tail = std::make_unique<FrameQueue::Tail>();
+        std::vector<float> l(64), r(64);
+        std::vector<std::uint8_t> marks(64);
+        double fill[2]{}, after[2]{};
+        for (U b = 0; b < 60; ++b) {
+            const std::size_t at = 48000 + std::size_t(b) * 64;
+            (void)q->write(b, one.data() + at, b < 50, 0, nullptr, Shortage::data, false, Holes{}, 1, b < 50 ? other.data() + at : nullptr);
+            std::fill(marks.begin(), marks.end(), std::uint8_t(b == 51 && muted ? FrameQueue::mute : 0));
+            if (b == 52 && !muted) tail->forget();
+            (void)q->read(b * 64, 64, l.data(), 0, tail.get(), {64, 480, marks.data()}, r.data());
+            for (std::size_t i = 0; i < 64; ++i) {
+                if (b == 50) { fill[0] += std::fabs(l[i]); fill[1] += std::fabs(r[i]); }
+                if (b >= (muted ? 51u : 52u)) { after[0] += std::fabs(l[i]); after[1] += std::fabs(r[i]); }
+            }
+        }
+        expect(fill[0] > 0 && fill[1] > 0 && after[0] == 0 && after[1] == 0, muted ? "stereo: a muted fill ends on both sides" : "stereo: a forgotten one, too");
+    }
     // A stream of one kind after one of the other, within one callback, a hole
     // in each: the right side is that of the frame it stands beside.
     for (const bool first : {false, true})

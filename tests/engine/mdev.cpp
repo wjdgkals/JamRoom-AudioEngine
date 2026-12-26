@@ -8039,14 +8039,19 @@ int main(int argc, char** argv) {
             s->p[2].channels = 1;
             s->p[0].fault = std::make_unique<FaultPlan>();
             s->p[0].fault->rules.push_back({0, 11.0, 11.2, 1, 0});
+            s->p[0].fault->rules.push_back({0, 13.0, 13.2, 1, 0});
             make(*s, 2);
-            s->p[1].dev->gen = s->p[1].dev->genRight = [](U at) { return float(0.1 * std::sin(2 * 3.14159265358979323846 * 200 * double(at % 48000) / 48000)); };
+            // After the Stop the right side is silent: what is heard there would be old.
+            s->p[1].dev->genRight = [](U at) { return at > sec(11.3) ? 0.f : float(0.1 * std::sin(2 * 3.14159265358979323846 * 200 * double(at % 48000) / 48000)); };
+            s->p[1].dev->gen = [](U at) { return float(0.1 * std::sin(2 * 3.14159265358979323846 * 200 * double(at % 48000) / 48000)); };
             mesh(*s, 2);
             const char* const names[]{"Stop", "device fault", "participant leaves"};
             const std::string n = std::string("stereo-stop, ") + names[how] + ": ";
-            U at = 0;
+            U at = 0, again = 0;
             s->fine = [&](double t, Sim& m) {
                 auto& e = *m.p[0].eng;
+                // Stop, the peer still out: Recover while the stream is silent, then it plays and is lost again.
+                if (at && how == 0 && !again && t >= 11.5) { again = m.p[0].dev->left.size(); m.p[0].own.recover(); }
                 if (at || t < 11 || e.session().supplyFilledFrames() == 0) return;
                 at = m.p[0].dev->left.size();
                 if (how == 0) (void)e.emergencyStop();
@@ -8056,10 +8061,15 @@ int main(int argc, char** argv) {
             run(*s, {0, 1});
             U after = 0, before = 0;
             const auto& d = *s->p[0].dev;
-            for (U f = at; f < d.left.size(); ++f) after += d.left[f] != 0 || d.right[f] != 0;
+            for (U f = at; f < (again ? again : d.left.size()); ++f) after += d.left[f] != 0 || d.right[f] != 0;
+            if (how == 0) {
+                U left = 0, right = 0;
+                for (U f = again; f < d.left.size(); ++f) { left += d.left[f] != 0; right += d.right[f] != 0; }
+                expect(again && left > 48000 && right == 0, n + "after a Recover and another gap, nothing of what the right side was before");
+            }
             for (U f = at ? at - 256 : 0; f < at; ++f) before += d.left[f] != 0 && d.right[f] != 0;
             std::printf("INFO %sfilled frames heard before %llu, frames not silent after %llu\n", n.c_str(), (unsigned long long)before, (unsigned long long)after);
-            expect(at && before > 100 && after == 0, n + "both sides silent at once and for good");
+            expect(at && before > 100 && after == 0, n + "both sides silent at once, until a Recover");
         }
     };
     // One datagram for each block, as in mono: the receiver's rules count them.

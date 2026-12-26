@@ -4,11 +4,15 @@
 // audio device. The second one starts later, goes away and comes back as a new
 // engine on the same ports, while the first goes on.
 //
-//   remote_test late|restart|strangers|ports|clock|messages
+//   remote_test late|restart|strangers|ports|clock|messages|hostile
 #include "PairSession.hpp"
 
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -355,6 +359,100 @@ static void messages() {
     expect(k.longest().valid() && std::fabs(k.longest().perMinute() + 0.5) < 0.01 && k.longest().span() == 540 && k.longest().high < 20, "queue: the longest unbroken time alone, without its first minute");
 }
 
+// BL-032: formats and packets that cannot be right, given to the sink itself.
+// None may end the process, write outside a buffer (ASan) or be heard, and the
+// stream that was there goes on.
+struct Osc {
+    std::string types = ",", args, address;
+    static std::string be(std::uint64_t v, int n) { std::string s; for (int i = n - 1; i >= 0; --i) s += char(v >> (8 * i)); return s; }
+    static std::string padded(std::string s) { do s += '\0'; while (s.size() % 4); return s; }
+    Osc& i(std::int32_t v) { types += 'i'; args += be(std::uint32_t(v), 4); return *this; }
+    Osc& d(double v) { std::uint64_t b; std::memcpy(&b, &v, 8); types += 'd'; args += be(b, 8); return *this; }
+    Osc& s(const char* v) { types += 's'; args += padded(v); return *this; }
+    Osc& b(std::string v) { types += 'b'; args += be(v.size(), 4); while (v.size() % 4) v += '\0'; args += v; return *this; }
+    std::string text() const { return padded(address) + padded(types) + args; }
+};
+static void hostile() {
+    static int endpoint = 0;
+    const auto reply = [](void*, const char*, std::int32_t n) -> std::int32_t { return n; };
+    struct Format { int channels, rate, block; const char* codec; int depth; };
+    struct Data { int seq; double rate; int channel, total, parts, part, size; };
+    const auto format = [](const Format& f, int salt) {
+        Osc m;
+        m.address = "/aoo/sink/1/format";
+        return m.i(7).i(0x02000000).i(salt).i(f.channels).i(f.rate).i(f.block).s(f.codec).b(Osc::be(std::uint32_t(f.depth), 4)).text();
+    };
+    const auto data = [](const Data& d, int salt, char fill) {
+        Osc m;
+        m.address = "/aoo/sink/1/data";
+        return m.i(7).i(salt).i(d.seq).d(d.rate).i(d.channel).i(d.total).i(d.parts).i(d.part).b(std::string(std::size_t(d.size), fill)).text();
+    };
+    constexpr int B = 256;
+    struct Sink {
+        aoo_sink* s = aoo_sink_new(1);
+        U tag = U(1000) << 32;
+        std::vector<float> l = std::vector<float>(B), r = std::vector<float>(B);
+        Sink() { aoo_sink_setup(s, 48000, B, 2); aoo_sink_set_buffersize(s, 10); }
+        ~Sink() { aoo_sink_free(s); }
+        float peak() {
+            float* out[]{l.data(), r.data()};
+            tag += U(double(B) / 48000 * 4294967296.0);
+            float p = 0;
+            if (aoo_sink_process(s, out, B, tag) > 0) for (int i = 0; i < B; ++i) p = std::max({p, std::fabs(l[std::size_t(i)]), std::fabs(r[std::size_t(i)])});
+            return p;
+        }
+    };
+    const auto give = [&](Sink& k, const std::string& m) { return aoo_sink_handle_message(k.s, m.data(), std::int32_t(m.size()), &endpoint, reply); };
+    const Format good{2, 48000, B, "pcm", 0};
+    const int whole = 2 * B * 2;
+    const Format formats[]{{0, 48000, B, "pcm", 0}, {-5, 48000, B, "pcm", 0}, {9, 48000, B, "pcm", 0}, {20000, 48000, B, "pcm", 0}, {INT32_MAX, 48000, B, "pcm", 0}, {2, 0, B, "pcm", 0}, {2, INT32_MAX, B, "pcm", 0},
+                           {2, 48000, 0, "pcm", 0}, {2, 48000, -4, "pcm", 0}, {2, 48000, INT32_MAX, "pcm", 0}, {2, 48000, B, "pcm", 4}, {2, 48000, B, "pcm", -1}, {2, 48000, B, "none", 0}};
+    bool refused = true, silent = true, goesOn = true;
+    for (const auto& f : formats) {
+        Sink fresh, playing;  // as the first message, and in the middle of a stream
+        refused &= !give(fresh, format(f, 9));
+        (void)give(playing, format(good, 5));
+        for (int q = 1; q <= 12; ++q) {
+            (void)give(fresh, data({q, 48000, 0, whole, 1, 0, whole}, 9, 0x20));
+            silent &= fresh.peak() == 0;
+            if (q == 6) refused &= !give(playing, format(f, 9));
+            (void)give(playing, data({q, 48000, 0, whole, 1, 0, whole}, 5, 0x20));
+            const float p = playing.peak();
+            if (q > 6) goesOn &= p > 0.2f && p < 0.3f;
+        }
+    }
+    expect(refused && silent, "hostile: a format that cannot be right is refused, and nothing of it is heard");
+    expect(goesOn, "hostile: the stream that was there goes on");
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const Data packets[]{{0, 48000, 0, whole, 1, 0, 4}, {0, 48000, 0, 4, 1, 0, 4}, {0, 48000, 0, 4 * whole, 1, 0, 4 * whole}, {0, 48000, 0, -8, 1, 0, 4}, {0, 48000, 0, whole, 0, 0, whole}, {0, 48000, 0, whole, 2, 5, 512},
+                         {0, 48000, 0, whole, 40, 30, 512}, {0, 48000, 0, whole, 2, -1, 512}, {0, 48000, 0, whole, 100, 70, 8}, {0, 48000, 0, whole, 2, 1, 2 * whole}, {0, 48000, 0, 0, 0, 0, 4},
+                         {0, 1e300, 0, whole, 1, 0, whole}, {0, 1e-300, 0, whole, 1, 0, whole}, {0, nan, 0, whole, 1, 0, whole}, {-3, 48000, 0, whole, 1, 0, whole}};
+    bool dropped = true, whole_ = true;
+    for (const auto& bad : packets) {
+        Sink k;
+        (void)give(k, format(good, 5));
+        for (int q = 1; q <= 24; ++q) {
+            auto b = bad;
+            if (b.seq >= 0) b.seq = q;
+            dropped &= !give(k, data(b, 5, 0x60));  // louder: it would be heard
+            (void)give(k, data({q, 48000, 0, whole, 1, 0, whole}, 5, 0x20));
+            const float p = k.peak();
+            whole_ &= p < 0.3f && (q < 6 || p > 0.2f);
+        }
+    }
+    expect(dropped, "hostile: a packet that cannot be right is dropped");
+    expect(whole_, "hostile: and the right one in its place is heard");
+    Sink k;  // what senders do send: parts, any place for the channels, no rate
+    (void)give(k, format(good, 5));
+    bool taken = true;
+    for (int q = 1; q <= 8; ++q) {
+        taken &= give(k, data({q, 47990, 0, whole, 2, 0, 600}, 5, 0x20)) && give(k, data({q, 47990, 0, whole, 2, 1, whole - 600}, 5, 0x20));
+        const float p = k.peak();
+        taken &= q < 6 || p > 0.2f;
+    }
+    expect(taken, "hostile: a block in two parts is played");
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     WSADATA wsa{};
@@ -369,6 +467,7 @@ int main(int argc, char** argv) {
     else if (s == "ports") ports();
     else if (s == "clock") clockDifference();
     else if (s == "messages") messages();
+    else if (s == "hostile") hostile();
     else return 2;
     std::printf("SUMMARY failures=%d\n", failures);
     return failures ? 1 : 0;
