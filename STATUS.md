@@ -26,8 +26,8 @@
 ```
 id: BL-022(Level 3) 장치를 다시 열 때의 동작, 코드 = fd0dca0
 done: 버퍼 축소 뒤 예전 마감 결함 수정(기본 경로), deviceStallMs 옵션(기본 꺼짐), 도구 기록 수정, 시험 15개, 독립 리뷰 1명과 지적 반영
-checkpoint: 새 시험과 관련 시험 20/20. 최종 코드의 로컬 전체 회귀와 새니타이저는 진행 중
-next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51869799128/jobs
+checkpoint: 로컬 결정적 414/414, 실시간 14/14, 고른 새니타이저 12회 보고 0. Windows 51869799128은 bridge 성공, msvc·multi 진행 중. Linux 51872422636 진행 중
+next_command: gh api repos/wjdgkals/JamRoom-AudioEngine/actions/runs/51869799128/jobs 와 51872422636/jobs
 baseline: 1b20a70 유지. fd0dca0의 Windows와 Linux CI가 모두 성공하면 승격을 판단
 open: 리뷰 뒤 고친 부분은 다시 독립 리뷰하지 않았다. APR-007·APR-008·APR-009 승인 대기
 next_task: CI 확인 → BL-022 남은 것(짧은 멈춤 뒤의 옛 소리, 브릿지 크기 변경) → BL-025
@@ -38,12 +38,13 @@ next_task: CI 확인 → BL-022 남은 것(짧은 멈춤 뒤의 옛 소리, 브�
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
 | Windows | 51869799128 | `fd0dca0` | bridge, multi, bench `30\|256 128\|direct bridge` | BL-022, 다자 회귀 | 2026-12-26 |
-| Linux | 51863990251 | `bf33641`(코드 `04cd87b`) | sanitizers(3분할), bridge, 같은 bench | BL-024, BL-017, TSan 시간 | 2026-12-25 |
+| Linux | 51872422636 | `0c4268f`(코드 `fd0dca0`) | sanitizers, bridge, multi, 같은 bench | BL-022, 다자 회귀 | 2026-12-26 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-26 | Linux | 51863990251 | `bf33641`(코드 `04cd87b`) | sanitizers(3분할), bridge, bench 30 s | bridge, ASan/UBSan, TSan 성공(보고 0, 시간 초과 해소). build-test **F**: 결정적 400/400, 실시간 11/12(`engine_pair_reopen`, 상태 줄과 결함이 같은 순간에 겹친 시험의 시점 경합, `fd0dca0`에서 수정) |
 | 2026-12-26 | Windows | 51864127573 | `618af38`(코드 `04cd87b`) | bridge, asio, bench 30 s 256·128 direct·bridge | **전체 성공**(msvc 결정적 399·JUCE 3·실시간 12, ASIO 빌드·시험 약 25분, bridge). Windows 포트 수정 확인 |
 | 2026-12-25 | Windows | 51863988084 | `bf33641` | bridge, asio, bench 30 s | **취소**(시작 약 2분 뒤. ASIO 작업의 시간 초과 원인을 고쳐 51864127573으로 다시 시작) |
 | 2026-12-25 | Windows | 51856754570 | `680d73a`(엔진 `433d291`) | bridge, asio, bench 30 s | bridge 성공. msvc **F**: `engine_remote_ports` 1/383(쓰는 중인 포트를 여는 결함, 수정). asio **취소**(빌드 성공, 시험이 60분 제한 초과) |
