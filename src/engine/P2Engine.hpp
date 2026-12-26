@@ -1691,7 +1691,9 @@ public:
     // time (us) of the next tick (1: no device time yet).
     U rxStep() {
         if (!open_) return 1;  // closed: no AOO objects
-        jamroom_aoo_room(adaptive_ ? int(FrameQueue::normal) : 0);
+        // APR-008: with a goal as well. AOO's own room is 10 blocks (27 ms at 128):
+        // a burst on top of the goal did not fit, and all that was queued was dropped.
+        jamroom_aoo_room(adaptive_ || goalMode() ? int(FrameQueue::normal) : 0);
         jamroom_aoo_sinc(cfg_.sincResampler);
         if (const int p = policy_.load(std::memory_order_relaxed); p != policyIn_) {
             policyIn_ = p;
@@ -1898,6 +1900,7 @@ private:
         double headUs{}, headBest{-1e18};
         std::array<double, 4> head{};
         double headGoal{}, headStop{};
+        unsigned headExtra{};  // `extra` when the goal was taken
         int32_t headSeq{};
         U headSteps{}, headTicks{};
         unsigned headN{};
@@ -3047,6 +3050,7 @@ private:
         // little than a refill without need.
         if (!sl.headKnown && double(sl.headN) >= cfg_.occupancy.headSettleSec + double(sl.head.size())) {
             sl.headGoal = *std::min_element(sl.head.begin(), sl.head.end());
+            sl.headExtra = sl.extra;
             sl.headKnown = true;
         }
     }
@@ -3181,7 +3185,7 @@ private:
             }
             if (sl.occDir > 0 && !sl.occMeasure && (queued <= sl.occStop || (known && head <= sl.headStop))) sl.occDir = 0;
             // What `adaptive` has put aside for late data counts: not twice.
-            const double all = head + double(sl.extra - std::min(sl.extra, floorExtra())) * B;
+            const double all = head + (double(sl.extra) - double(sl.headExtra)) * B;
             if (known && !sl.occDir && all < sl.headGoal - std::max(O.lowFrames, B / 2)) {
                 sl.occDir = -1;
                 sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed);

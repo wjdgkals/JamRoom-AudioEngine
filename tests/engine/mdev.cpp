@@ -6460,7 +6460,8 @@ int main(int argc, char** argv) {
                 expect(b.ends == 0, n + "never locked");
                 end[occ - 4] = b.end; most[occ - 4] = b.most;
             }
-            expect(most[1] <= most[0] + 960, "headroom-adapt, " + std::to_string(int(ppm)) + " ppm: at most the 20 ms more than mode 4");
+            // What the reserve holds is not refilled once more: that would be 300 frames on top.
+            expect(most[1] <= most[0] + 700, "headroom-adapt, " + std::to_string(int(ppm)) + " ppm: at most the slower path more than mode 4");
             (void)end;
         }
     };
@@ -6493,7 +6494,7 @@ int main(int argc, char** argv) {
                 HostRun r[2];
                 for (const int occ : {3, 5}) {
                     int step = 0;
-                    r[occ == 5] = hostRun(block, occ, block == 256 ? -100 : -60, 230, all || o == "conceal" ? 500 : 0, 0, 0, [&](Sim& s) {
+                    r[occ == 5] = hostRun(block, occ, block == 256 ? -100 : -60, 230, all || o == "conceal" || o == "adapt" ? 500 : 0, 0, 0, [&](Sim& s) {
                         auto& e = s.p[0];
                         e.fault = std::make_unique<FaultPlan>();
                         e.fault->eng = e.eng.get();
@@ -6501,6 +6502,7 @@ int main(int argc, char** argv) {
                         e.fault->rules = {{0, 60, 64, 1, 0.05}};
                         e.eng->setRxFault({e.fault.get(), &FaultPlan::verdict, &FaultPlan::isBehind, &FaultPlan::release});
                     }, [&](double t, Sim& m) {
+                        if (o == "adapt") m.p[0].fault->delayUs = t > 70 ? 10000 : 0;  // for good: the reserve is used
                         if (!reopen) return;
                         if (step == 0 && t >= 100) { step = 1; m.p[0].eng->close(); }
                         if (step == 1 && t >= 101) { step = 2; if (!m.open(0)) expect(false, "drift: opened again"); }
@@ -6518,13 +6520,75 @@ int main(int argc, char** argv) {
                 long lo = std::numeric_limits<long>::max(), hi = 0;
                 U lost = 0;
                 // The goal of a stream that began anew is taken after 14 s.
-                for (const auto& [t, x] : b.lag) if (t > (reopen ? 118 : 66)) { lo = std::min(lo, x); hi = std::max(hi, x); lost += x < 0; }
+                for (const auto& [t, x] : b.lag) if (t > (o == "adapt" ? 190 : reopen ? 118 : 66)) { lo = std::min(lo, x); hi = std::max(hi, x); lost += x < 0; }
                 std::printf("INFO %s, mode 5: %ld to %ld frames in the end\n", n.c_str(), lo, hi);
                 expect(b.ends == 0 && lost == 0, n + ": never locked, heard to the end");
+                if (o == "adapt" && block != 256) expect(b.s->p[0].eng->peerStats(0).extraMax > 0, n + ": the reserve was used");
                 expect(b.gaps <= r[0].gaps, n + ": no more interruptions than before");
                 expect(hi - lo <= std::max(64l, long(block) / 2) + 76, n + ": the delay stays");
             }
         };
+    // Found by review (APR-008): each block 0 to 25 ms late at random, the queue on
+    // the rise. AOO's queue had no room for a burst on top of the goal and dropped
+    // everything in it: up to 6 interruptions in 500 s, none with mode 3.
+    for (const unsigned block : {128u, 64u})
+        tests["drift-bursts-" + std::to_string(block)] = [hostRun, hostLine, block] {
+            struct Way {
+                std::deque<U> due;
+                U n{};
+                double most{};
+                static int verdict(void* d, unsigned, U now) {
+                    auto& w = *static_cast<Way*>(d);
+                    U z = ++w.n * 0x9E3779B97F4A7C15ull;  // splitmix64
+                    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+                    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+                    const U at = now + 1000 + U(w.most * 1000 * double((z ^ (z >> 31)) % 1000000) / 1e6);
+                    w.due.push_back(w.due.empty() ? at : std::max(at, w.due.back()));  // in order
+                    return 2;
+                }
+                static bool release(void* d, unsigned, U now) {
+                    auto& w = *static_cast<Way*>(d);
+                    if (w.due.empty()) return true;
+                    if (now < w.due.front()) return false;
+                    w.due.pop_front();
+                    return true;
+                }
+            } way[2];
+            const double most = block == 128 ? 25 : 13;
+            U gaps[2]{};
+            for (const int occ : {3, 5}) {
+                auto& w = way[occ == 5];
+                w.most = most;
+                const auto b = hostRun(block, occ, 30, 400, 500, 0, 0, [&w](Sim& s) { s.p[0].eng->setRxFault({&w, &Way::verdict, nullptr, &Way::release}); },
+                                       [&, o = occ == 5](double t, Sim& m) { if (t < 9) gaps[o] = m.p[0].eng->peerStats(0).gaps; });  // before Recover: not heard
+                const std::string n = "drift-bursts " + std::to_string(block) + ", mode " + std::to_string(occ) + ": ";
+                hostLine(n, b);
+                std::printf("INFO %slost %llu blocks\n", n.c_str(), (unsigned long long)b.s->p[0].eng->peerStats(0).aooLost.load());
+                gaps[occ == 5] = b.gaps - gaps[occ == 5];
+                if (occ == 5) expect(b.s->p[0].eng->peerStats(0).aooLost == 0 && b.ends == 0, n + "nothing that came was dropped, never locked");
+            }
+            expect(gaps[1] <= gaps[0], "drift-bursts " + std::to_string(block) + ": no more interruptions than with mode 3");
+        };
+    // Found by review (APR-008): another policy while the reserve is in use. Its
+    // floor is no reason to refill the same once more (8 ms that stayed).
+    tests["headroom-policy"] = [hostRun, hostLine] {
+        long end[2]{};
+        for (const bool change : {false, true}) {
+            bool done = false;
+            const auto b = hostRun(128, 5, 0, 240, 500, 0, 0, [](Sim& s) {
+                s.p[0].fault = std::make_unique<FaultPlan>();
+                s.p[0].fault->eng = s.p[0].eng.get();
+                s.p[0].eng->setRxFault({s.p[0].fault.get(), &FaultPlan::verdict, &FaultPlan::isBehind, &FaultPlan::release});
+            }, [&](double t, Sim& m) {
+                m.p[0].fault->delayUs = t > 40 ? 20000 : 0;
+                if (change && !done && t > 60) { done = true; m.p[0].eng->setAdaptivePolicy(P2Config::Adaptive::Policy::stability); }
+            }, true);
+            hostLine(std::string("headroom-policy, ") + (change ? "stability from 60 s on: " : "balanced: "), b);
+            expect(b.ends == 0 && b.s->p[0].eng->peerStats(0).extraMax > 0, "headroom-policy: the reserve is used, never locked");
+            end[change] = b.end;
+        }
+        expect(end[1] <= end[0] + 128 + 8, "headroom-policy: the change adds no more than its floor");
+    };
     // The refill at its fastest: the bounds of `quality`.
     // Research: Q = clock difference (ppm), no control at work. Not in CTest.
     tests["quality-look"] = [] {
