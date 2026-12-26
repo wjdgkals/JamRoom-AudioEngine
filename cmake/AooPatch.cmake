@@ -84,7 +84,8 @@
 # jamroom_aoo_room(): blocks the queue of a source set up on this thread holds
 # beyond nbuffers + 8 (default 0). All that came late at once must fit, and
 # fewer lost blocks than that keep their place in time: AOO does not empty the
-# queue and pad it anew.
+# queue and pad it anew. BL-037: blocks of the listener; of a sender's shorter
+# ones as many as last that long (at most 256).
 #
 # BL-013 C4, sink.cpp: (a) jamroom_aoo_hold() on the thread (off by default)
 # makes such an attempt return at a missing block that others wait behind,
@@ -258,11 +259,11 @@ function(jae_aoo_patched_sink aoo_dir out_var)
                     "        LOG_WARNING(\"bad ID for \" << AOO_MSG_FORMAT << \" message\");\n        return 0;\n    }\n    if (!jamroomFormatOk(f, (const char *)settings, size)) return 0; // JamRoom BL-032\n")
     jae_aoo_replace("    if (next_ < 0){\n        next_ = d.sequence;" "    if (!jamroomPacketOk(*decoder_, d)) return 0; // JamRoom BL-032\n\n    if (next_ < 0){\n        next_ = d.sequence;")
     jae_aoo_replace("decoder_->samplerate(), s.samplerate(), decoder_->nchannels());" "decoder_->samplerate(), s.samplerate(), decoder_->nchannels(), jamroomSinc); // JamRoom BL-016")
-    jae_aoo_replace("blockqueue_.resize(nbuffers + 8);" "blockqueue_.resize(nbuffers + 8 + jamroomRoom); // JamRoom BL-013:")
+    jae_aoo_replace("blockqueue_.resize(nbuffers + 8);" "blockqueue_.resize(nbuffers + 8 + jamroomRoomOf((double)s.blocksize() * decoder_->samplerate() / s.samplerate() / decoder_->blocksize())); // JamRoom BL-013:")
     # The switches: before the function that uses them, outside any namespace.
     string(PREPEND text "static thread_local bool jamroomSinc = false; // JamRoom BL-016\nvoid jamroom_aoo_sinc(bool on) noexcept { jamroomSinc = on; }\n")
     string(PREPEND text "#include \"JamroomAoo.hpp\"\nstatic constexpr int32_t jamroomMark = 1 << 20; // JamRoom APR-005\nstatic thread_local int jamroomHoles = 0; // BL-014\nstatic thread_local JamroomHole jamroomHole[jamroomHolesMax];\nstatic int32_t jamroomTake(int32_t channel, int32_t at, double frames) noexcept { if (channel < jamroomMark) return channel; if (jamroomHoles < jamroomHolesMax) jamroomHole[jamroomHoles++] = { at, (int32_t)(frames + 0.5) }; return channel - jamroomMark; }\nint jamroom_aoo_holes(const JamroomHole** first) noexcept { const int n = jamroomHoles; *first = jamroomHole; jamroomHoles = 0; return n; }\nstatic thread_local const JamroomResend* jamroomHooks = nullptr;\nvoid jamroom_aoo_resend(const JamroomResend* h) noexcept { jamroomHooks = h; }\nstatic bool jamroomMayAsk(int32_t seq) noexcept { return !jamroomHooks || jamroomHooks->may(jamroomHooks->data, seq); }\nstatic void jamroomAsked(int32_t seq) noexcept { if (jamroomHooks) jamroomHooks->asked(jamroomHooks->data, seq); }\n")
-    string(PREPEND text "#include <cstdint>\nstatic thread_local bool jamroomAttempt = false, jamroomAgain = false; // JamRoom BL-013\nvoid jamroom_aoo_attempt(bool on, bool again) noexcept { jamroomAttempt = on; jamroomAgain = again; }\nstatic thread_local bool jamroomHold = false;\nstatic thread_local int32_t jamroomHeld = -1;\nint32_t jamroom_aoo_hold(bool on) noexcept { const int32_t seq = jamroomHeld; jamroomHeld = -1; jamroomHold = on; return seq; }\nstatic thread_local int jamroomRoom = 0;\nvoid jamroom_aoo_room(int blocks) noexcept { jamroomRoom = blocks; }\n")
+    string(PREPEND text "#include <cstdint>\nstatic thread_local bool jamroomAttempt = false, jamroomAgain = false; // JamRoom BL-013\nvoid jamroom_aoo_attempt(bool on, bool again) noexcept { jamroomAttempt = on; jamroomAgain = again; }\nstatic thread_local bool jamroomHold = false;\nstatic thread_local int32_t jamroomHeld = -1;\nint32_t jamroom_aoo_hold(bool on) noexcept { const int32_t seq = jamroomHeld; jamroomHeld = -1; jamroomHold = on; return seq; }\nstatic thread_local int jamroomRoom = 0;\nvoid jamroom_aoo_room(int blocks) noexcept { jamroomRoom = blocks; }\nstatic int32_t jamroomRoomOf(double each) noexcept { const double n = jamroomRoom * (each > 1 ? each : 1); return n < 256 ? (int32_t)(n + 0.999) : 256; } // BL-037\n")
     jae_aoo_replace("#include \"aoo/aoo_utils.hpp\"\n" "#include \"aoo/aoo_utils.hpp\"\n#include \"JamroomAooCheck.hpp\" // JamRoom BL-032\n")
     string(PREPEND text "static thread_local bool jamroomDiscard = false; // JamRoom BL-012\nbool jamroom_aoo_discard(bool on) noexcept { const bool was = jamroomDiscard; jamroomDiscard = on; return was; }\n")
     string(PREPEND text "static thread_local bool jamroomRatioRefill = false, jamroomRefilled = false; // JamRoom APR-002\nbool jamroom_aoo_ratio_refill(bool on) noexcept { const bool did = jamroomRefilled; jamroomRefilled = false; jamroomRatioRefill = on; return did; }\n")

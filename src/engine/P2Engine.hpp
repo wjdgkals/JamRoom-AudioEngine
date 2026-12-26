@@ -1156,6 +1156,7 @@ struct PeerStats {
     // 4.5.5f occupancy control (RX worker): correction now (ppm x 1000,
     // signed), its reference queue (samples), ticks at the bound.
     std::atomic<std::int64_t> corrMilliPpm{}, corrMaxMilliPpm{};
+    std::atomic<U> bufferFrames{};  // BL-037: AOO's buffer for this sender's stream, in frames here (0: none yet)
     std::atomic<U> occRef{}, corrTicks{}, guardActs{}, excessDrops{};
     std::atomic<U> startTrims{};  // BL-012 B3: blocks removed while the output was locked
     std::atomic<U> refills{};     // BL-027: ticks saved from a false underrun by taking the next block
@@ -1175,6 +1176,7 @@ struct PeerStats {
         corrMilliPpm.store(0);
         corrMaxMilliPpm.store(0);
         occRef.store(0);
+        bufferFrames.store(0);
         corrTicks.store(0);
         guardActs.store(0);
         excessDrops.store(0);
@@ -1612,8 +1614,12 @@ public:
     // participant's measured margin asks for with everything else unchanged,
     // and the one in use. Advice only: nothing applies it.
     unsigned bufferBlocks() const noexcept { return unsigned(aooCapacity_.load(std::memory_order_relaxed) / cfg_.block); }
+    // BL-037: from the buffer AOO made of the sender's blocks, once it has.
     unsigned advisedBlocks(unsigned slot, U allow = 0) const noexcept {
-        return unsigned(std::max(1, int(bufferBlocks()) + peerStats(slot).margin.advise(double(periodUs()), allow)));
+        const auto& p = peerStats(slot);
+        const U made = p.bufferFrames.load(std::memory_order_relaxed);
+        const int now = made ? int((made + cfg_.block - 1) / cfg_.block) : int(bufferBlocks());
+        return unsigned(std::max(1, now + p.margin.advise(double(periodUs()), allow)));
     }
 
     // ---- step API (workers call these; the deterministic test calls them
@@ -1881,8 +1887,11 @@ private:
         // the one before (a block still missing lowers it for a moment); blocks
         // of delay outages left on top (until the occupancy guard has drained
         // them): not counted as margin.
-        std::int64_t shift{}, shiftBefore{}, marginExtra{};
-        std::int64_t plays{}, playsBefore{};  // APR-005: the same for playAt()
+        // BL-037: sequences count as `each` ticks. needAt: how far into needUs's
+        // tick what was queued lasts (ticks).
+        double shift{}, shiftBefore{}, marginExtra{};
+        double plays{}, playsBefore{};  // APR-005: the same for playAt()
+        double needAt{};
         bool marginOut{};  // an outage since the last playing tick
         bool guarding{};   // the occupancy guard was at work (or resting after it) at the last tick
         // 4.5.5f occupancy control: tag axis of this participant's sink, queue
@@ -2069,12 +2078,12 @@ private:
             sl.stats.waitBlocks.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    // C4: can the block tick k plays be one that is missing? Its sequence is at
-    // least that of playAt(). Not in a wait for late data: what is lost then is
+    // C4: can the block tick k plays be one that is missing? Not when all of
+    // them were due before (playAt()). Not in a wait for late data: what is lost then is
     // part of that interruption (endWait).
     bool mayMiss(const Slot& sl) const noexcept {
         return adaptive_ && toDeadline_ && sl.rxOn && sl.st == StreamState::playing && !sl.waiting && sl.needSet &&
-               std::int64_t(sl.k) - std::max(sl.plays, sl.playsBefore) <= std::int64_t(sl.missTo);
+               playsIn(sl, sl.missTo) >= double(sl.k);
     }
     // How long tick k waits for a lost block: for the reserve, not into the lead.
     double resendLimit(const Slot& sl, U k) const noexcept { return tickDue(k + sl.extra); }
@@ -2458,7 +2467,13 @@ private:
         // frames of this device: the sender's rate and block can be others.
         const double theirs = std::max(8000, int(f.header.samplerate)), size = std::max(1, int(f.header.blocksize));
         sl.capacity = std::max(1.0, std::ceil(std::max(std::floor(std::max(0, cfg_.aooBufferMs) * theirs / 1000), double(cfg_.block)) / size)) * size * (rate_ > 0 ? rate_ : 48000.0) / theirs;
-        sl.each = size * (rate_ > 0 ? rate_ : 48000.0) / theirs / double(cfg_.block);
+        sl.stats.bufferFrames.store(U(std::ceil(sl.capacity - 1e-6)), std::memory_order_relaxed);
+        const double each = size * (rate_ > 0 ? rate_ : 48000.0) / theirs / double(cfg_.block);
+        if (std::exchange(sl.each, each) != each) {  // BL-037: what was counted in blocks of the other length
+            sl.needSet = sl.marginOut = false;
+            sl.shift = nothing;
+            sl.bursts = 0;
+        }
         sl.steady = U(std::ceil(1.5 * double(cfg_.block) * theirs / (size * (rate_ > 0 ? rate_ : 48000.0))));
         // Those 14 are the sender's frames (more of a much faster one, BL-036); one
         // more, as the ratio moves.
@@ -2644,10 +2659,11 @@ private:
     // The time (us) the tick runs, at the latest, that plays block `seq`, from the margin
     // measurement; < 0: unknown. A queue of whole blocks lasts for as many
     // ticks here; the margin takes one less (a sample can be short).
+    static double playsIn(const Slot& sl, int32_t seq) noexcept { return std::floor(std::max(sl.plays, sl.playsBefore) + double(seq) * sl.each); }
     double playAt(const Slot& sl, int32_t seq) const noexcept {
-        const auto shift = std::max(sl.plays, sl.playsBefore);
-        if (!sl.needSet || std::int64_t(seq) + shift <= 0) return -1;
-        const U k = U(std::int64_t(seq) + shift);
+        const double at = playsIn(sl, seq);
+        if (!sl.needSet || at <= 0) return -1;
+        const U k = U(at);
         return adaptive_ ? resendLimit(sl, k) : tickDue(k);
     }
     // The time left until a block plays decides, against what the answers
@@ -2724,7 +2740,8 @@ private:
         }
         if (sl.marginSkip) return;
         if (rxClock_.steps() != sl.needSteps) return;  // another time axis: known again at the next playing tick
-        const double left = sl.needUs + double(seq - sl.needSeq) * period * sl.each - double(lookUs_);
+        // The tick in which what was queued ends and this block begins.
+        const double left = sl.needUs + std::floor(sl.needAt + double(seq - sl.needSeq) * sl.each) * period - double(lookUs_);
         m.blocks.fetch_add(1, std::memory_order_relaxed);
         // Against the configured buffer, without what adaptive has added: what
         // the C1 report means stays the same, and a wait is a late block.
@@ -2734,10 +2751,11 @@ private:
             sl.secondLeft = sl.secondSeen ? std::min(sl.secondLeft, left) : left;
             sl.secondSeen = true;
         }
-        const double us = left - added - double(sl.marginExtra) * period;
+        const double us = left - added - sl.marginExtra * period;
         sl.marginMin = sl.marginSeen ? std::min(sl.marginMin, us) : us;
         sl.marginSeen = true;
     }
+    static constexpr double nothing = -1e18;  // nothing played yet
     // After tick sl.k: what is queued (as in dry()) lasts for so many more ticks.
     void needNext(Slot& sl, bool plays, float fill) noexcept {
         if (sl.needSet && !plays) sl.marginOut = true;
@@ -2745,19 +2763,21 @@ private:
         if (std::exchange(sl.guarding, guarding) && !guarding) sl.marginExtra = 0;
         if (plays && fill >= 0.f && sl.newest >= 0) {
             const double queued = double(fill) * sl.capacity;
-            const U k = sl.k + 1 + U(std::max(0.0, std::floor((queued - 1) / double(cfg_.block))));
+            const double lasts = std::max(0.0, (queued - 1) / double(cfg_.block));
+            const U k = sl.k + 1 + U(lasts);
+            sl.needAt = lasts - std::floor(lasts);
             sl.needUs = cfg_.leadSlack ? slackLimit(k + sl.extra) : tickDue(k);
             sl.needSeq = sl.newest + 1;
-            const auto shift = std::int64_t(k) - std::int64_t(sl.needSeq);
+            const double begins = double(sl.needSeq) * sl.each, shift = double(k) - begins;
             if (std::exchange(sl.marginOut, false)) {
-                sl.marginExtra = std::max<std::int64_t>(0, sl.marginExtra + shift - std::max(sl.shift, sl.shiftBefore));
+                sl.marginExtra = std::max(0.0, sl.marginExtra + shift - std::max(sl.shift, sl.shiftBefore));
                 sl.shift = sl.shiftBefore = shift;
-                sl.plays = sl.playsBefore = INT64_MIN;
+                sl.plays = sl.playsBefore = nothing;
             } else {
                 sl.shift = sl.needSet ? std::max(sl.shift, shift) : shift;
                 if (!sl.needSet) sl.shiftBefore = shift;
             }
-            const auto playShift = std::int64_t(sl.k + 1 + U(queued + 2) / cfg_.block) - std::int64_t(sl.needSeq);  // APR-005
+            const double playShift = double(sl.k + 1) + (queued + 2) / double(cfg_.block) - begins;  // APR-005
             if (!sl.needSet) sl.plays = sl.playsBefore = playShift;
             sl.plays = std::max(sl.plays, playShift);
             sl.needSteps = rxClock_.steps();
@@ -2768,10 +2788,10 @@ private:
         if (adaptive_ && std::exchange(sl.secondSeen, false) && !sl.marginSkip) calmSecond(sl, sl.secondLeft);
         sl.marginSeen = sl.marginSkip = false;
         sl.marginTicks = 0;
-        if (sl.shift == INT64_MIN) return;  // nothing played in this second: the last one that did stays
+        if (sl.shift == nothing) return;  // nothing played in this second: the last one that did stays
         sl.shiftBefore = sl.shift;
-        sl.shift = INT64_MIN;
-        sl.playsBefore = std::exchange(sl.plays, INT64_MIN);
+        sl.shift = nothing;
+        sl.playsBefore = std::exchange(sl.plays, nothing);
     }
     void hold(unsigned i, Slot& sl, const char* x, int l) noexcept {
         for (auto& h : held_) {
@@ -3005,8 +3025,11 @@ private:
     // than that is a backlog for it, too.
     void burstRhythm(Slot& sl, U arrived) noexcept {
         const U since = sl.k - std::min(sl.k, std::exchange(sl.arrivedAt, sl.k));
-        if (arrived >= 3) {  // as in excessAfterBurst
-            sl.bursts = arrived <= since + 1 && arrived <= 2 * sl.burstSize ? sl.bursts + 1 : 1;
+        // As in excessAfterBurst; or BL-037, fewer that last as long: one of 256
+        // frames is a burst to a listener of 64.
+        const double lasts = double(arrived) * sl.each;
+        if (arrived >= 3 || lasts >= 3) {
+            sl.bursts = lasts <= double(since + 1) && arrived <= 2 * sl.burstSize ? sl.bursts + 1 : 1;
             sl.burstSize = arrived;
             sl.between = 0;
             if (sl.bursts == 1 || sl.leastOf == 32) {  // of the last 32 whole ones, or those so far
@@ -3021,15 +3044,16 @@ private:
         }
     }
     bool rhythmic(const Slot& sl, U arrived) const noexcept { return sl.bursts >= 3 && arrived <= sl.burstSize + 1; }
-    // Half of what always comes at once (frames): the mean queue has that much on top.
-    double halfBurst(const Slot& sl) const noexcept { return rhythmic(sl, 0) ? double((sl.burstSize - 1) * cfg_.block) / 2 : 0; }
+    // Half of what always comes at once (frames): the mean queue has that much on
+    // top. Beyond what one tick takes: that many come in every one (BL-037).
+    double onTop(const Slot& sl, U n) const noexcept { return std::max(0.0, double(n) * sl.each - 1) * double(cfg_.block) / 2; }
+    double halfBurst(const Slot& sl) const noexcept { return rhythmic(sl, 0) ? onTop(sl, sl.burstSize) : 0; }
     // The same for the goal, which stays: what came at once in each of the last 16 or more. An uneven
     // path delivers in bursts as well, each of another size: the largest of
     // them raised the goal until the next burst found no room in AOO's queue (APR-008 review).
     double steadyBurst(const Slot& sl) const noexcept {
         if (!rhythmic(sl, 0) || (!sl.leastWas && sl.leastOf < 16)) return 0;
-        const unsigned n = sl.leastWas ? std::min(sl.leastWas, sl.least) : sl.least;
-        return double((n - 1) * cfg_.block) / 2;
+        return onTop(sl, sl.leastWas ? std::min(sl.leastWas, sl.least) : sl.least);
     }
     bool excessAfterBurst(const Slot& sl, float fill) const noexcept {
         const auto& O = cfg_.occupancy;

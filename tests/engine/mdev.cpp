@@ -2494,6 +2494,140 @@ int main(int argc, char** argv) {
         }
     };
 
+    // BL-037: participants whose blocks are not of one length. What is counted in
+    // blocks of the sender and what in blocks of the listener must meet in time.
+    struct Pair {
+        unsigned mine{}, theirs{};  // blocks (48 kHz)
+        double rttMs{}, loss{}, stallMs{};
+        int resend{-2}, aooMs{10};
+        double seconds{21}, ppm{};
+        bool adapt{};
+        std::vector<Rule> late{};
+        unsigned callback{};  // the sender's (0: its block)
+    };
+    struct PairHeard {
+        std::unique_ptr<Sim> s;
+        U lost{}, asked{}, used{}, gaps{}, blocks{};  // from 11 s on
+        double before{}, after{};                     // delay (ms) at 10 s and at the end
+        const PeerStats& st() const { return s->p[0].eng->peerStats(0); }
+    };
+    const auto pairRun = [](const Pair& c) {
+        PairHeard r;
+        r.s = build(2);
+        auto& s = *r.s;
+        s.lead = 3; s.aooMs = c.aooMs; s.resend = c.resend; s.noRef = true; s.wakeTimes = true; s.seconds = c.seconds; s.adapt = c.adapt;
+        s.p[0].block = c.mine; s.p[1].block = c.theirs;
+        s.sizes = {{c.mine}, {c.callback ? c.callback : c.theirs}};
+        s.p[0].rec.supplyHoldMs = 500;
+        s.p[0].fault = std::make_unique<FaultPlan>();
+        auto& f = *s.p[0].fault;
+        f.lossByTime = true;
+        f.answerUs = U(c.rttMs * 1000);
+        f.rules = c.late;
+        if (c.loss > 0) f.rules.push_back({0, 11.0, c.seconds, 1, c.loss});
+        if (c.stallMs > 0) { f.stallAt = 12000000; f.stallTo = 12000000 + U(c.stallMs * 1000); f.apartUs = 20; }
+        make(s, 1);
+        s.p[1].dev->ppm = c.ppm;
+        s.p[1].dev->gen = [](U k) {  // silent for the first 0.1 s of every second
+            const double t = std::fmod(double(k) / 48000, 1.0) - 0.1;
+            return t < 0 ? 0.f : float(0.15 * std::cos(6.283185307179586 * 440 * t));
+        };
+        mesh(s, 2);
+        std::array<U, 5> a{};
+        const auto read = [&] { const auto& p = s.p[0].eng->peerStats(0); return std::array<U, 5>{p.aooLost, p.resendAsked, p.aooResent, p.gaps, p.arrivals}; };
+        s.event = [&](double t, Sim&) { if (t < 11) a = read(); };
+        run(s, {0, 1});
+        const auto b = read();
+        r.lost = b[0] - a[0]; r.asked = b[1] - a[1]; r.used = b[2] - a[2]; r.gaps = b[3] - a[3]; r.blocks = b[4] - a[4];
+        const auto& out = s.p[0].dev->left;
+        const auto delay = [&](int sec) {
+            for (U k = U(sec) * 48000 + 4800; k < U(sec) * 48000 + 14400 && k < out.size(); ++k) if (std::fabs(out[k]) > 0.05) return double(k) / 48 - sec * 1000 - 100;
+            return -1.0;
+        };
+        r.before = delay(10);
+        r.after = delay(int(c.seconds) - 1);
+        return r;
+    };
+    static constexpr std::pair<unsigned, unsigned> unlike[]{{256, 64}, {256, 128}, {128, 64}, {128, 256}, {64, 128}, {64, 256}};
+    const auto pairLine = [](const std::string& n, const PairHeard& r) {
+        const auto& p = r.st();
+        std::printf("INFO %slost %llu, asked %llu, of use %llu, interruptions %llu (%llu in all), delay %.2f -> %.2f ms, worst margin %.2f ms, advised %u\n", n.c_str(), (unsigned long long)r.lost, (unsigned long long)r.asked,
+                    (unsigned long long)r.used, (unsigned long long)r.gaps, (unsigned long long)p.gaps, r.before, r.after, double(p.margin.worstUs) / 1000, r.s->p[0].eng->advisedBlocks(0));
+    };
+    const auto pairName = [](const char* what, const Pair& c) { return std::string(what) + " " + std::to_string(c.mine) + " hears " + std::to_string(c.theirs) + ": "; };
+    // A device callback of many of the sender's blocks. Of 64 frames eight at once
+    // are two ticks of a listener of 256: taken for a backlog and dropped, every
+    // time, it was never heard. (16 at once, 1024 of 64, fill AOO's queue: BL-030.)
+    for (const unsigned mine : {256u, 128u, 64u})
+        tests["pair-callbacks-" + std::to_string(mine)] = [pairRun, pairLine, pairName, mine] {
+            for (const auto& [m, t] : unlike)
+                for (const unsigned cb : {480u, 512u, 768u, 1024u}) {
+                    if (m != mine || cb / t > 12) continue;
+                    Pair c;
+                    c.mine = m; c.theirs = t; c.callback = cb; c.seconds = 26;
+                    const auto r = pairRun(c);
+                    const std::string n = pairName("pair-callbacks", c) + "callbacks of " + std::to_string(cb) + ": ";
+                    pairLine(n, r);
+                    expect(r.before > 0 && r.after > 0 && r.st().framesPlayed > U(25 * 48000) && r.st().gaps == 0 && r.lost == 0, n + "heard from the start, nothing interrupts it");
+                }
+        };
+    // Lost blocks: asked for when the answer can still be of use, and only then.
+    tests["pair-resend"] = [pairRun, pairLine, pairName] {
+        for (const auto& [m, t] : unlike)
+            for (const int aoo : {10, 20}) {
+                Pair c;
+                c.mine = m; c.theirs = t; c.aooMs = aoo; c.loss = 0.05; c.resend = 0;
+                const auto never = pairRun(c);
+                c.resend = -2;
+                c.rttMs = 0.5;
+                const auto fast = pairRun(c);
+                c.rttMs = 40;
+                const auto slow = pairRun(c);
+                const std::string n = pairName("pair-resend", c) + std::to_string(aoo) + " ms: ";
+                pairLine(n + "never: ", never); pairLine(n + "fast: ", fast); pairLine(n + "slow: ", slow);
+                expect(fast.gaps <= never.gaps && slow.gaps <= never.gaps && fast.lost <= never.lost && slow.lost <= never.lost, n + "no worse than without asking");
+                // Enough blocks of the sender behind it to ask, and time left.
+                if (t < m && (aoo == 20 || (m == 128 && t == 64))) expect(fast.lost * 4 < never.lost, n + "most blocks are repaired");
+                expect(slow.asked <= slow.blocks / 16 / 4 + 20, n + "hopeless requests are not made");
+            }
+    };
+    // A sender of long blocks: more is queued on average, and that is no excess.
+    // It was drained, and what the line's delays needed with it.
+    tests["pair-rough"] = [pairRun, pairLine, pairName] {
+        for (const unsigned cb : {256u, 512u}) for (const double most : {8.0, 14.0}) for (const unsigned seed : {1u, 2u}) {
+            Pair c;
+            c.mine = 64; c.theirs = 256; c.callback = cb; c.seconds = 60;
+            std::minstd_rand rnd{seed};
+            const auto u = [&] { return double(rnd() - 1) / double(std::minstd_rand::max()); };
+            for (double at = 11; at < 58; at += 0.1 + 0.9 * u()) c.late.push_back({0, at, at + most * u() / 1000, 2, 0});
+            const auto r = pairRun(c);
+            const std::string n = pairName("pair-rough", c) + "callbacks of " + std::to_string(cb) + ", up to " + std::to_string(int(most)) + " ms, " + std::to_string(seed) + ": ";
+            pairLine(n, r);
+            expect(r.gaps == 0 && r.lost == 0, n + "not interrupted");
+            expect(r.before > 0 && std::fabs(r.after - r.before) < 0.5, n + "the delay stays what it began with");
+        }
+    };
+    // Late data against what the margin says: as for a sender of the listener's
+    // own blocks. And the queue has room for the same time of shorter blocks.
+    tests["pair-late"] = [pairRun, pairLine, pairName] {
+        for (const auto& [m, t] : unlike) for (const bool adapt : {false, true}) for (const double ms : {25.0, 45.0}) {
+            Pair c;
+            c.mine = m; c.stallMs = ms; c.adapt = adapt; c.seconds = 26;
+            c.theirs = m;
+            const auto same = pairRun(c);
+            c.theirs = t;
+            const auto r = pairRun(c);
+            const std::string n = pairName("pair-late", c) + std::to_string(int(ms)) + " ms" + (adapt ? ", adapt: " : ": ");
+            pairLine(n, r);
+            const int a = int(r.s->p[0].eng->advisedBlocks(0)), b = int(same.s->p[0].eng->advisedBlocks(0));
+            const int one = int((std::max(m, t) + m - 1) / m);  // the longer block: its phase is another
+            // Interrupted, `adapt` measures no more: only alike runs compare.
+            if (r.gaps == same.gaps) expect(std::abs(a - b) <= one + 1, n + "advised " + std::to_string(a) + " blocks, for the same blocks " + std::to_string(b));
+            expect(r.gaps <= 1 && r.after > 0, n + "one interruption at most, heard again");
+            if (adapt) expect(r.lost == 0, n + "what came late at once is kept");
+        }
+    };
+
     // BL-016: the same signals with the better resampler: what the clocks'
     // difference takes from the treble with AOO's own (3 to 4 dB) stays.
     tests["sinc-quality"] = [] {
