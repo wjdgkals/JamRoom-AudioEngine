@@ -314,7 +314,7 @@ private:
             q.inputFrames = inputFrames_;
             q.hearsUs = hears >= 0 ? std::int32_t(hears * 1000) : Piece::unknown;
             for (std::size_t i = 0; i < Piece::part; ++i) q.x[i] = std::int16_t(std::lround(s.x[k * Piece::part + i] / peak * 32000));
-            std::vector<char> b(std::size_t(Piece::size));
+            std::vector<char> b(static_cast<std::size_t>(Piece::size));  // not a function to MSVC
             q.write(b.data());
             link_.post(std::move(b));
         }
