@@ -8198,14 +8198,23 @@ int main(int argc, char** argv) {
             }
         };
     };
-    againLost("again-lost-128", {{"defaults", {}}, {"blocks of 64", {.sent = 64, .size = 64}}});
-    againLost("again-lost-64", {{"blocks of 256", {.block = 64, .sent = 256, .size = 256, .lost = 0.005}}, {"twice", {.block = 64, .sent = 256, .size = 256, .at = {30, 95}, .lost = 0.005, .after = 65}}, {"clocks 20 ppm apart", {.block = 64, .sent = 256, .size = 256, .lost = 0.003, .after = 62, .hostPpm = 20}}});
-    againLost("again-lost-uneven", {{"an uneven line at first, Stability", {.policy = 2, .after = 120, .rough = 25}}});
+    const auto againCase = [](unsigned block, unsigned sent, double lost, auto&& more) {
+        AgainCase c;
+        c.block = block; c.sent = c.size = sent; c.lost = lost;
+        more(c);
+        return c;
+    };
+    againLost("again-lost-128", {{"defaults", {}}, {"blocks of 64", againCase(128, 64, 0.007, [](AgainCase&) {})}});
+    againLost("again-lost-64", {{"blocks of 256", againCase(64, 256, 0.005, [](AgainCase&) {})},
+                                {"twice", againCase(64, 256, 0.005, [](AgainCase& c) { c.at = {30, 95}; c.after = 65; })},
+                                {"clocks 20 ppm apart", againCase(64, 256, 0.003, [](AgainCase& c) { c.after = 62; c.hostPpm = 20; })}});
+    againLost("again-lost-uneven", {{"an uneven line at first, Stability", againCase(128, 128, 0.007, [](AgainCase& c) { c.policy = 2; c.after = 120; c.rough = 25; })}});
     // Found by review: `adapt` holds blocks back when the sender starts anew, and hands them
     // back later. The goal sank with each of them, for good. (Looked at once the drain is
     // over: while it lasts the margin is not to be relied on, BL-044.)
     tests["again-lost-extra"] = [againRun, againLine] {
-        AgainCase c{.policy = 1, .after = 200, .rough = 25, .roughFrom = 24, .roughTo = 29.5};
+        AgainCase c;
+        c.policy = 1; c.after = 200; c.rough = 25; c.roughFrom = 24; c.roughTo = 29.5;
         const auto lost = againRun(c);
         c.lost = 0;
         const auto calm = againRun(c);
