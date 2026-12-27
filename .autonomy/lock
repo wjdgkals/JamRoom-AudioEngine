@@ -1,5 +1,5 @@
-state=held
-holder=run-20261227-0157
-started=2026-12-27T01:57:56Z
-heartbeat=2026-12-27T02:45:00Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261227-0157 2026-12-27T02:45:25Z BL-023 status summary API done; CI 52046201738 and 52046203841 in progress
