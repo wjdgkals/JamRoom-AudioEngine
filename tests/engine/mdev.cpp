@@ -402,7 +402,8 @@ struct FaultPlan {
 // All of it follows from the seed and the times, so a run repeats exactly.
 struct Path {
     U seed{1};
-    double from{11}, to{21};
+    static inline double until{21};  // research only: a longer time of trouble
+    double from{11}, to{until};
     double jitterMs{};              // each datagram up to this late, order kept
     double loss{};                  // fraction lost, one by one
     double aside{}, asideMs{};      // fraction set aside for so long: later ones overtake it
@@ -8538,8 +8539,9 @@ int main(int argc, char** argv) {
         {"wireless", 6, 0.02, 0.03, 4, 0, 0, 1.5, 25, 0, 0, 0, 0, 4, 60, 60, 0},
         {"everything", 5, 0.02, 0.03, 5, 2, 40, 2, 30, 1.5, 15, 1.5, 15, 3, 60, 100, -60}};
     enum Part23 : unsigned { holds = 1, conceals = 2, adapts = 4, skips = 8, sincs = 16, stereos = 32, whole = 63 };
-    const auto candidateRun = [troubleRun](unsigned block, const Trouble& f, U seed, unsigned parts) {
-        return troubleRun(block, 2, f, seed, false, false, [parts](Sim& s, bool made) {
+    const auto candidateRun = [troubleRun](unsigned block, const Trouble& f, U seed, unsigned parts, unsigned n = 2, bool oneLine = false, double seconds = 25) {
+        return troubleRun(block, n, f, seed, false, oneLine, [parts, seconds](Sim& s, bool made) {
+            s.seconds = seconds;
             s.adapt = parts & adapts;
             if (parts & skips) s.stallMs = 5000;
             for (auto& q : s.p) {
@@ -8587,6 +8589,111 @@ int main(int argc, char** argv) {
                 expect(b.side[i].clean && b.side[i].times == 0 && b.side[i].played == b.side[i].all && b.side[i].lag1 == a.side[i].lag1 + jamroom::SincTable::delay, m + "heard whole, 7 frames later");
             }
         };
+    // BL-046: a calm line, the defaults, three participants. The listener's device stands
+    // still once; while that is drained the device of one sender does, too, and its sound
+    // breaks off. Nothing kept would have bridged that: the delay goes back to what it was
+    // and does not stay where the queue happened to be. Whose clock is faster must not matter.
+    struct GapRun { double before{}, after{}, other{}; U times{}, otherTimes{}; bool clean{}, locked{}; };
+    const auto goalGap = [](unsigned block, double ppm, double at, double seconds, double ownMs, bool hold) {
+        auto sp = build(3);
+        auto& s = *sp;
+        s.block = block; s.lead = block == 256 ? 2 : block == 128 ? 3 : 4; s.aooMs = block == 256 ? 10 : 5;
+        s.seconds = seconds;
+        s.wakeTimes = true;
+        s.sizes.assign(3, {block});
+        if (hold) for (auto& q : s.p) q.rec.supplyHoldMs = 500;
+        make(s, 2);
+        for (auto& q : s.p) q.dev->stallMode = 2;  // the frame axis goes on
+        s.p[0].dev->ppm = ppm;
+        s.p[0].dev->stalls.push_back({30, ownMs});
+        s.p[1].dev->stalls.push_back({at, 60});
+        mesh(s, 3);
+        run(s, {0, 1, 2});
+        GapRun r;
+        const std::vector<std::size_t> who{1, 2};
+        const auto was = analyse(s, 0, who, sec(26), sec(28)), now = analyse(s, 0, who, sec(seconds - 3), sec(seconds - 1));
+        const double apart = ppm * (seconds - 29) / 1000;  // ms by which the two frame axes moved apart: not delay
+        r.before = double(was.src[0].lag) / 48;
+        r.after = double(now.src[0].lag) / 48 - apart;
+        r.other = double(now.src[1].lag - was.src[1].lag) / 48 - apart;
+        r.clean = clean(was.src[0]) && clean(was.src[1]) && clean(now.src[0]) && clean(now.src[1]);
+        s.p[0].eng->close();
+        s.p[0].own.tick();
+        r.locked = s.p[0].eng->session().lastOutputEnd() != OutputEnd::none || s.p[0].eng->session().outputEndCount(OutputEnd::noReadySources);
+        for (const auto& o : s.p[0].own.outages) if (o.heard && o.from >= sec(29)) ++(int(o.slot) == s.slotOf[0][1] ? r.times : r.otherTimes);
+        return r;
+    };
+    // Conditions that kept up to 15.7 ms (256, the defaults), 3.4 (128) and 2.3 (64, both with
+    // the hold: two others falling silent at once would lock) before.
+    struct GoalGap { unsigned block; double ownMs, ppm; std::vector<double> at; };
+    for (const auto& c : {GoalGap{256, 40, 60, {33, 37, 40}}, GoalGap{128, 35, 60, {32}}, GoalGap{128, 35, -60, {33, 34}}, GoalGap{64, 30, 60, {33, 35}}, GoalGap{64, 30, -60, {32}}})
+        tests["goal-gap-" + std::to_string(c.block) + (c.ppm < 0 ? "-slow" : "")] = [goalGap, c] {
+            const std::string h = "goal-gap " + std::to_string(c.block) + ", " + std::to_string(int(c.ppm)) + " ppm: ";
+            const auto calm = goalGap(c.block, c.ppm, 1000, 130, c.ownMs, c.block != 256);  // the sender's never does
+            std::printf("INFO %sthe listener's own only: delay %.1f -> %.1f ms\n", h.c_str(), calm.before, calm.after);
+            for (const double at : c.at) {
+                const auto r = goalGap(c.block, c.ppm, at, 130, c.ownMs, c.block != 256);
+                const std::string n = h + "at " + std::to_string(int(at)) + ": ";
+                std::printf("INFO %sdelay %.1f -> %.1f ms, the other %+.1f; interrupted %llu and %llu times\n", n.c_str(), r.before, r.after, r.other, (unsigned long long)r.times, (unsigned long long)r.otherTimes);
+                expect(calm.clean && !calm.locked && r.clean && !r.locked && r.times == calm.times + 1 && r.otherTimes == calm.otherTimes, n + "one of them broke off once, both are heard whole again");
+                expect(r.after <= std::min(calm.after + 1, r.before + c.block / 48.0), n + "nothing of it stays as delay");
+            }
+        };
+    // BL-046: four participants, the product candidate, everything at once on every line and at
+    // every one; then all of it on one line only, and the others do not hear any of it.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["band-" + std::to_string(block)] = [candidateRun, troubleLine, troubleJudge, block] {
+            for (std::size_t k = 1; k < std::size(strikes); ++k) {
+                const auto r = candidateRun(block, strikes[k], 1, whole, 4);
+                U times = 0;
+                for (std::size_t i = 0; i < r.side.size(); ++i) {
+                    const std::string n = "band " + std::to_string(block) + ", " + strikes[k].name + ", p" + std::to_string(i / 3) + " hears the " + std::to_string(i % 3 + 1) + ". of three: ";
+                    troubleLine(n, r.side[i]);
+                    troubleJudge(n, strikes[k], block, r.side[i]);
+                    times += r.side[i].times;
+                }
+                expect(times >= 12, "band " + std::to_string(block) + ", " + strikes[k].name + ": the faults do interrupt the sound");
+            }
+            const auto r = candidateRun(block, strikes[2], 1, whole, 4, true), calm = candidateRun(block, strikes[0], 1, whole, 4);
+            const std::string n = "band " + std::to_string(block) + ", one line: ";
+            for (std::size_t i = 0; i < 3; ++i) troubleLine(n + "p0 hears the " + std::to_string(i + 1) + ". of three: ", r.side[i]);
+            troubleJudge(n, strikes[2], block, r.side[0]);
+            expect(r.side[0].times >= 2, n + "the one is interrupted");
+            for (std::size_t i = 1; i < 3; ++i) {
+                const auto& x = r.side[i];
+                expect(x.times == 0 && x.played == x.all && x.lost == 0 && x.clean && std::labs(x.lag1 - calm.side[i].lag1) <= 2, n + "the others are heard whole, at the delay they have without any trouble");
+            }
+        };
+    // Research, not in CTest: N participants, parts P, seeds S.
+    tests["band-look"] = [candidateRun, troubleLine] {
+        const auto env = [](const char* k, unsigned v) { const char* e = std::getenv(k); return e ? unsigned(std::atoi(e)) : v; };
+        const unsigned block = env("B", 128), n = env("N", 4), parts = env("P", whole), k = env("K", 1), one = env("ONE", 0), seconds = env("SEC", 25);
+        Path::until = env("UNTIL", 21);
+        const Trouble f = k < std::size(strikes) ? strikes[k] : mixes[k - std::size(strikes)];  // 3 to 6: wireless, lossy, busy, everything
+        U ends = 0, times = 0, out = 0, bad = 0, falseGaps = 0; double grew = 0, most = -1e9; std::size_t sides = 0;
+        for (U seed = env("S0", 1); seed <= env("S1", 3); ++seed) {
+            const auto r = candidateRun(block, f, seed, parts, n, one, seconds);
+            for (std::size_t i = 0; i < r.side.size(); ++i) {
+                const auto& x = r.side[i];
+                if (env("V", 0)) troubleLine("band-look seed " + std::to_string(seed) + " p" + std::to_string(i / (n - 1)) + " slot " + std::to_string(i % (n - 1)) + ": ", x);
+                ends += x.ends > 0; times += x.times; out += x.out; falseGaps += x.falseGaps; bad += !x.clean || !x.counted || x.lasting || x.over;
+                if (seconds > 25 && !x.ends) {
+                    std::printf("INFO band-look seed %llu p%zu slot %zu: delay %.1f before;", (unsigned long long)seed, i / (n - 1), i % (n - 1), double(x.lag0) / 48);
+                    const auto who = others(n, i / (n - 1));
+                    for (double t = 24.5; t < seconds; t += (seconds - 25) / 6) {
+                        const auto a = analyse(*r.s, i / (n - 1), who, sec(t - 2), sec(t));
+                        // Frames of one device against those of another: their clocks' difference is not delay.
+                        const double apart = (r.s->p[i / (n - 1)].dev->ppm - r.s->p[who[i % (n - 1)]].dev->ppm) * (t - 11) / 1000;
+                        std::printf(" %.0f s: %.1f%s", t, double(a.src[i % (n - 1)].lag) / 48 - apart, clean(a.src[i % (n - 1)]) ? "" : "!");
+                    }
+                    std::printf("; stalls of its own device %.0f ms\n", [&] { double ms = 0; for (const auto& w : r.s->p[i / (n - 1)].dev->stalls) ms += w.ms; return ms; }());
+                }
+                const double g = double(x.lag1 - x.lag0) / 48; grew += g; most = std::max(most, g); ++sides;
+            }
+        }
+        std::printf("INFO band-look %u, n %u, parts %u, %s%s: sides %zu locked %llu, times %llu, out %.0f ms, per side %.1f, false %llu, bad %llu, delay +%.1f mean %.1f most\n", block, n, parts, f.name ? f.name : "calm", one ? " one line" : "", sides,
+                    (unsigned long long)ends, (unsigned long long)times, double(out) / 48, double(out) / 48 / double(sides), (unsigned long long)falseGaps, (unsigned long long)bad, grew / double(sides), most);
+    };
     // BL-023: what the summary for the app says, at every owner tick (10 ms), and
     // whether what it says to do works.
     struct Told {

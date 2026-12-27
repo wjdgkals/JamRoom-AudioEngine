@@ -2148,6 +2148,7 @@ private:
         TagAxis axis{};
         TagShaper shaper{};  // mode 4
         double occGoal{-1};  // mode 4: queue mean to drain to; kept through outages (-1: not yet)
+        double occBefore{-1};  // BL-046: the goal before an almost empty queue raised it (-1: it stands)
         double occStop{};    // mode 4: where the drain going on ends (the goal, or what was queued before blocks were handed back)
         unsigned occStreams{};  // mode 4: the sender's stream the goal belongs to
         // Mode 5, the headroom (frames): when the last block queued after the
@@ -2468,7 +2469,7 @@ private:
         if (trim && !jamroom_aoo_discard(false)) {
             sl.stats.startTrims.fetch_add(1, std::memory_order_relaxed);
             sl.occN = 0;  // the guard's reference is taken again
-            sl.occRef = sl.occGoal = -1;
+            sl.occRef = sl.occGoal = sl.occBefore = -1;
             forgetHeadroom(sl);
         }
         const unsigned streams = sl.streams;
@@ -2837,7 +2838,7 @@ private:
             sl.marginTicks = 0;
             sl.marginExtra = 0;
             sl.marginOut = sl.guarding = sl.marginHolds = false;
-            sl.occRef = sl.occGoal = -1;
+            sl.occRef = sl.occGoal = sl.occBefore = -1;
             sl.occN = 0;
             sl.occDir = 0;
             sl.occWait = 0;
@@ -3559,6 +3560,9 @@ private:
                 sl.stats.corrMilliPpm.store(0, std::memory_order_relaxed);
                 sl.occWait = U(O.doseWaitSec * (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block));
             }
+            // BL-046: it was not the drain that emptied the queue; nothing came. As much as
+            // was queued did not bridge that: kept, it would be delay for good and no help.
+            if (const double was = std::exchange(sl.occBefore, -1); was >= 0) sl.occGoal = was;
             if (goalMode() && sl.u != 0) correct(sl, 0);  // no jump in the tags; what it still drains is seen after
             return;
         }
@@ -3568,7 +3572,7 @@ private:
         // interruption: how much it needs is not known yet.
         if (goalMode() && sl.occGoal >= 0 && sl.occStreams != sl.streams) {
             sl.occN = 0;
-            sl.occRef = sl.occGoal = -1;
+            sl.occRef = sl.occGoal = sl.occBefore = -1;
             sl.occDir = 0;
             measureHeadroom(sl);
         }
@@ -3633,8 +3637,10 @@ private:
             }
             // Whatever the reason, less than half a block left after a tick is
             // the end of the drain, and the goal was too low.
+            if (occ >= B / 2) sl.occBefore = -1;  // it went on: the goal stands
             if (sl.occDir > 0 && occ < B / 2) {
                 sl.occDir = 0;
+                if (sl.occBefore < 0) sl.occBefore = sl.occGoal;
                 sl.occGoal = std::max(sl.occGoal, sl.occF);
             }
             // The correction, slewing back from here, still drains u^2 / (2 slew).
