@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261227-0257 2026-12-27T04:06:26Z BL-040 full receive queue fixed; CI 52054521513 and 52054523401 in progress
+state=held
+holder=run-20261227-0457
+started=2026-12-27T04:57:41Z
+heartbeat=2026-12-27T04:57:41Z
+note=-
