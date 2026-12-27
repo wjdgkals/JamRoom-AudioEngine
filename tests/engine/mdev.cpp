@@ -8142,7 +8142,7 @@ int main(int argc, char** argv) {
         std::vector<double> at{30};
         double lost{0.007}, after{60}, hostPpm{}, rough{}, roughFrom{8.5}, roughTo{14};  // rough: up to so many ms late, then
     };
-    struct Again { double before{}, then{}, end{}; U out{}, ends{}, corrected{}; std::string line; };
+    struct Again { double before{}, then{}, end{}; U out{}, ends{}, corrected{}; std::string line; std::vector<double> margins; int advised{}; };  // margins, advised: BL-044
     const auto againRun = [lateRun](const AgainCase& a) {
         Again r;
         LateCase c;
@@ -8157,11 +8157,18 @@ int main(int argc, char** argv) {
         c.more = [&](Sim& s) { s.p[1].block = a.sent; s.sizes[1] = {a.size}; s.p[1].hostPpm = a.hostPpm; };
         std::size_t done = 0;
         double next = 6;
+        const auto all = std::make_unique<MarginStats>();
         c.fine = [&](double t, Sim& m) {
             const auto& p = m.p[0].eng->peerStats(0);
             if (t >= next) {
                 auto& g = const_cast<PeerStats&>(p).margin;
                 const double left = double(g.worstUs) / 1000 + double(p.extraNow * a.block) / 48;
+                if (next > a.at.back() + 4) {  // BL-044: as reported, and the seconds of all that time together
+                    r.margins.push_back(double(g.worstUs) / 1000);
+                    for (int i = 0; i < 2 * MarginStats::half; ++i) all->bins[i] += g.bins[i];
+                    all->seconds += g.seconds;
+                    r.advised = all->advise(1000.0 * a.block / 48);
+                }
                 g.reset();
                 if (next <= a.at[0] - 0.4) r.before = left;
                 if (next <= a.at.back() + 4) r.then = left;
@@ -8210,8 +8217,7 @@ int main(int argc, char** argv) {
                                 {"clocks 20 ppm apart", againCase(64, 256, 0.003, [](AgainCase& c) { c.after = 62; c.hostPpm = 20; })}});
     againLost("again-lost-uneven", {{"an uneven line at first, Stability", againCase(128, 128, 0.007, [](AgainCase& c) { c.policy = 2; c.after = 120; c.rough = 25; })}});
     // Found by review: `adapt` holds blocks back when the sender starts anew, and hands them
-    // back later. The goal sank with each of them, for good. (Looked at once the drain is
-    // over: while it lasts the margin is not to be relied on, BL-044.)
+    // back later. The goal sank with each of them, for good.
     tests["again-lost-extra"] = [againRun, againLine] {
         AgainCase c;
         c.policy = 1; c.after = 200; c.rough = 25; c.roughFrom = 24; c.roughTo = 29.5;
@@ -8223,6 +8229,31 @@ int main(int argc, char** argv) {
         expect(lost.out == calm.out && lost.ends == 0 && lost.then < calm.then - 1.4 * c.block / 48, "again-lost-extra: the reserve was used, nothing was heard of it");
         expect(std::fabs(lost.end - calm.end) <= 1.05 * c.block / 48, "again-lost-extra: it ends like one that lost nothing");
     };
+    // BL-044: what `adapt` handed back is drained for tens of seconds. All that time the
+    // margin is that of the line and the buffer: within a block of what it is once the drain
+    // is over, and so is what is advised from it. It sank by what had been drained.
+    struct DrainTest { unsigned block; int policy; double rough, ppm, after; };
+    const auto marginDrain = [&tests, againRun, againLine](const std::string& name, std::vector<DrainTest> cases) {
+        tests[name] = [againRun, againLine, name, cases] {
+            for (const auto& x : cases) {
+                AgainCase c;
+                c.block = c.sent = c.size = x.block; c.policy = x.policy; c.hostPpm = x.ppm;
+                c.lost = 0; c.after = x.after; c.rough = x.rough; c.roughFrom = 24; c.roughTo = 29.5;
+                const auto r = againRun(c);
+                const std::string n = name + ", policy " + std::to_string(x.policy) + ", " + std::to_string(int(x.ppm)) + " ppm: ";
+                againLine(n, r);
+                const auto [least, most] = std::minmax_element(r.margins.begin(), r.margins.end());
+                std::printf("INFO %sreported %.1f to %.1f ms, %.1f at the end; advised %+d blocks\n", n.c_str(), *least, *most, r.end, r.advised);
+                const double block = 1.05 * c.block / 48;
+                expect(r.corrected > 0 && r.ends == 0, n + "there was something to drain, nothing broke");
+                expect(*least >= r.end - block && *most <= r.end + block, n + "the margin is right while it is drained");
+                expect(r.advised <= 0, n + "no more is advised than is needed");
+            }
+        };
+    };
+    marginDrain("margin-drain-256", {{256, 1, 40, 0, 140}, {256, 1, 40, 20, 140}});
+    marginDrain("margin-drain-128", {{128, 1, 25, 0, 130}, {128, 1, 25, 20, 130}, {128, 1, 25, -20, 130}});
+    marginDrain("margin-drain-64", {{64, 1, 15, 0, 130}, {64, 0, 15, 0, 130}});
     // Nothing lost: the delay stays, not a tick is corrected.
     tests["again-calm"] = [againRun, againLine] {
         for (const auto& [block, sent, size] : {std::tuple<unsigned, unsigned, unsigned>{256, 256, 256}, {128, 128, 128}, {64, 64, 64}, {128, 256, 256}, {128, 128, 480}, {128, 128, 0}}) {

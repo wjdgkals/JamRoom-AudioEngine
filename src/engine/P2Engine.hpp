@@ -2134,6 +2134,10 @@ private:
         // BL-037: sequences count as `each` ticks. needAt: how far into needUs's
         // tick what was queued lasts (ticks).
         double shift{}, shiftBefore{}, marginExtra{};
+        // BL-044: `shift` without those blocks: how many of them are gone. While
+        // there are any, a second is reported after the next one (marginHeld).
+        double marginHome{}, marginHeld{}, marginGone{};
+        bool marginHolds{};
         double plays{}, playsBefore{};  // APR-005: the same for playAt()
         double needAt{};
         bool marginOut{};  // an outage since the last playing tick
@@ -2289,6 +2293,7 @@ private:
             --sl.back;
             handedBack(sl);
             setExtra(sl, sl.extra - 1);
+            if (sl.marginExtra <= 0) sl.marginHome = sl.needSet ? std::max(sl.shift, sl.shiftBefore) : nothing;
             ++sl.marginExtra;  // queued more, until the occupancy control is done
             sl.stats.extraBack.fetch_add(1, std::memory_order_relaxed);
             sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
@@ -2725,9 +2730,9 @@ private:
         sl.stats.bufferFrames.store(U(std::ceil(sl.capacity - 1e-6)), std::memory_order_relaxed);
         const double each = size * (rate_ > 0 ? rate_ : 48000.0) / theirs / double(cfg_.block);
         if (std::exchange(sl.each, each) != each) {  // BL-037: what was counted in blocks of the other length
+            endExtra(sl);
             sl.needSet = sl.marginOut = false;
             sl.shift = nothing;
-            sl.marginExtra = 0;
             sl.bursts = 0;
         }
         sl.steady = U(std::ceil(1.5 * double(cfg_.block) * theirs / (size * (rate_ > 0 ? rate_ : 48000.0))));
@@ -2831,7 +2836,7 @@ private:
             sl.needSet = sl.marginSeen = sl.marginSkip = false;
             sl.marginTicks = 0;
             sl.marginExtra = 0;
-            sl.marginOut = sl.guarding = false;
+            sl.marginOut = sl.guarding = sl.marginHolds = false;
             sl.occRef = sl.occGoal = -1;
             sl.occN = 0;
             sl.occDir = 0;
@@ -2889,13 +2894,13 @@ private:
     // (Told by the number alone, a stream begun soon after another was not
     // noticed until it had as many blocks, and one block of the old stream that
     // came late was taken for the newest.)
-    static void newStream(Slot& sl) noexcept {
+    void newStream(Slot& sl) noexcept {
         sl.newest = sl.missTo = -1;
         sl.asks.fill({});
         sl.headSet = sl.headNew = false;
+        endExtra(sl);
         sl.needSet = sl.marginOut = false;
         sl.shift = nothing;
-        sl.marginExtra = 0;
     }
     void deliver(Slot& sl, const char* x, int l) {
         const auto [seq, salt, format] = header(x, l);
@@ -3020,6 +3025,7 @@ private:
             sl.headSet = false;
             sl.asks.fill({});  // the old stream's
             sl.needSet = false;
+            sl.marginHome = nothing;
         }
         if (!sl.needSet) return;
         if (seq <= sl.newest) { m.behind.fetch_add(1, std::memory_order_relaxed); return; }
@@ -3052,11 +3058,36 @@ private:
         sl.marginSeen = true;
     }
     static constexpr double nothing = -1e18;  // nothing played yet
+    // BL-044: how many of the blocks left on top have been drained. Seen up to a
+    // second late (`shift` is the highest of a second).
+    static double goneExtra(const Slot& sl) noexcept {
+        const double top = sl.shift == nothing ? sl.shiftBefore : sl.shift;
+        return std::clamp(sl.marginHome + sl.marginExtra - top, 0.0, sl.marginExtra);
+    }
+    // From here on what is queued counts as margin. In what was measured before,
+    // what had been drained was taken off as well.
+    void endExtra(Slot& sl) noexcept {
+        if (sl.marginExtra <= 0) return;
+        const double gone = goneExtra(sl);
+        sl.marginMin += gone * double(periodUs());
+        sl.marginGone = std::max(sl.marginGone, gone);
+        sl.marginExtra = 0;
+    }
+    // The end of a second. What was drained in it shows in the next one.
+    void marginSecond(Slot& sl) noexcept {
+        const double gone = sl.marginExtra > 0 ? goneExtra(sl) : 0;
+        if (std::exchange(sl.marginHolds, false)) sl.stats.margin.second(sl.marginHeld + std::max(sl.marginGone, gone) * double(periodUs()));
+        if (!sl.marginSeen) return;
+        if (sl.marginExtra <= 0) { sl.stats.margin.second(sl.marginMin); return; }
+        sl.marginHeld = sl.marginMin;
+        sl.marginGone = gone;
+        sl.marginHolds = true;
+    }
     // After tick sl.k: what is queued (as in dry()) lasts for so many more ticks.
     void needNext(Slot& sl, bool plays, float fill) noexcept {
         if (sl.needSet && !plays) sl.marginOut = true;
         const bool guarding = draining(sl);
-        if (std::exchange(sl.guarding, guarding) && !guarding) sl.marginExtra = 0;
+        if (std::exchange(sl.guarding, guarding) && !guarding) endExtra(sl);
         if (plays && fill >= 0.f && sl.newest >= 0) {
             const double queued = double(fill) * sl.capacity;
             const double lasts = std::max(0.0, (queued - 1) / double(cfg_.block));
@@ -3066,7 +3097,10 @@ private:
             sl.needSeq = sl.newest + 1;
             const double begins = double(sl.needSeq) * sl.each, shift = double(k) - begins;
             if (std::exchange(sl.marginOut, false)) {
-                sl.marginExtra = std::max(0.0, sl.marginExtra + shift - std::max(sl.shift, sl.shiftBefore));
+                const double top = std::max(sl.shift, sl.shiftBefore), more = sl.marginExtra + shift - top;
+                if (more <= 0) sl.marginHome = shift;
+                else if (sl.marginExtra <= 0) sl.marginHome = top;
+                sl.marginExtra = std::max(0.0, more);
                 sl.shift = sl.shiftBefore = shift;
                 sl.plays = sl.playsBefore = nothing;
             } else {
@@ -3080,7 +3114,7 @@ private:
             sl.needSet = true;
         }
         if (!sl.needSet || double(++sl.marginTicks * cfg_.block) < rate_) return;
-        if (sl.marginSeen) sl.stats.margin.second(sl.marginMin);
+        marginSecond(sl);
         if (adaptive_ && std::exchange(sl.secondSeen, false) && !sl.marginSkip) calmSecond(sl, sl.secondLeft);
         sl.marginSeen = sl.marginSkip = false;
         sl.marginTicks = 0;
