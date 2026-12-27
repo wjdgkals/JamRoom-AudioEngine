@@ -83,7 +83,7 @@
 | 들어오는 중의 회선 멈춤 | C, D | `first-late-*`, `adapt-first` |
 | 상대가 스트림을 다시 시작(짧은 간격으로 여러 번, 늦은 옛 데이터) | C, D | `stream-again-*`, `engine_remote_formats`, 통계 `account-blocks` |
 | 수신 대기열이 넘침(몰려온 데이터, 장치 정지와 함께) | C, D | `overrun-*`, `engine_remote_overrun`·`stale`·`bursts` |
-| 내 장치의 큰 콜백(리드보다 긴 것) | F | `callback-long-*`, `engine_pair_large` |
+| 내 장치의 큰 콜백(리드보다 긴 것) | F | `callback-long-*`, `engine_pair_large`, `autolead-*`, `body_log_refused` |
 | 큰 콜백과 흔들리는 회선, 시계 차이가 함께 | C, F | `uneven-callbacks-*` |
 | 상대의 큰 장치 콜백 | D, F | `resync-bursts-*`, `resync-twice`, `recover-callbacks` |
 | 위 장애 여러 개가 동시에, 양방향으로 | A, C, D | `mixed-wireless-*`, `mixed-lossy-*`, `mixed-busy-*`, `mixed-everything-*`(`docs/MIXED_BL024.md`) |
