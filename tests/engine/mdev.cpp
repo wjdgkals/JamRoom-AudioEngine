@@ -8132,35 +8132,95 @@ int main(int argc, char** argv) {
             std::printf("INFO stream-again-rough %u: worst margin %.2f ms, advised at most %d blocks\n", block, worst, advised);
             expect(worst > -6, "stream-again-rough " + std::to_string(block) + ": the margin is that of the line");
         };
-    // Research, not in CTest (BL-043): the format of the new stream is lost, `lost` s. The
-    // wait for the next one is taken from the reserve, or the lead, for good.
-    tests["again-late"] = [lateRun] {
-        const unsigned block = unsigned(std::atoi(std::getenv("B")));
-        const int k = std::atoi(std::getenv("K"));
-        for (const double at : {11.0, 60.0}) for (const double lost : {0.002, 0.007, 0.012, 0.017}) {
-            LateCase c;
-            c.block = block; c.ppm = 0; c.seconds = at + 62;
-            if (k >= 0) c.policy = policies[k];
-            c.rules = {{0, at - 0.0005, at + lost, 1, 0}};  // its format, too
-            bool done = false;
-            std::string line;
-            double next = at - 0.5;
-            c.fine = [&](double t, Sim& m) {
-                if (t >= next) {
-                    auto& g = const_cast<PeerStats&>(m.p[0].eng->peerStats(0)).margin;
-                    char x[40];
-                    std::snprintf(x, sizeof x, " %.1f", double(g.worstUs) / 1000 + double(m.p[0].eng->peerStats(0).extraNow * block) / 48);
-                    line += x;
-                    g.reset();
-                    next += next < at ? 2.5 : 15;
-                }
-                if (done || t < at) return;
-                done = true;
-                if (m.p[1].eng->restart() != OpenError::none || !m.p[1].eng->enableSend()) std::printf("INFO not restarted\n");
-            };
-            const auto r = lateRun(c, k >= 0);
-            std::printf("INFO again-late %u %d at %.0f, %.0f ms: out %.1f ms, ends %llu, extra %llu; spare before, 2 s after, then every 15 s:%s\n", block, k, at, lost * 1000, double(r.out) / 48, (unsigned long long)r.ends, (unsigned long long)r.now, line.c_str());
+    // BL-043: the sender starts anew at each of `at`, and from then on nothing comes
+    // through for `lost` s, the format of its new stream neither. What is left before the
+    // deadline (the worst block of 2 s, with what `adapt` holds back; ms): before the first
+    // one, after the last one, and at the end.
+    struct AgainCase {
+        unsigned block{128}, sent{128}, size{128}, sizeAfter{0};
+        int policy{-1};  // -1: defaults
+        std::vector<double> at{30};
+        double lost{0.007}, after{60}, hostPpm{}, rough{};  // rough: up to so many ms late until 14 s
+    };
+    struct Again { double before{}, then{}, end{}; U out{}, ends{}, corrected{}; std::string line; };
+    const auto againRun = [lateRun](const AgainCase& a) {
+        Again r;
+        LateCase c;
+        c.block = a.block; c.ppm = 0; c.noise = false; c.seconds = a.at.back() + a.after;
+        if (a.policy >= 0) c.policy = P2Config::Adaptive::Policy(a.policy);
+        for (const double at : a.at) if (a.lost > 0) c.rules.push_back({0, at - 0.0005, at + a.lost, 1, 0});
+        if (a.rough > 0) {
+            U x = 104729;
+            const auto next = [&x] { x = x * 6364136223846793005ull + 1442695040888963407ull; return double((x >> 33) % 100000) / 100000; };
+            for (double t = 8.5; t < 14; t += 0.05 + 0.3 * next()) c.rules.push_back({0, t, t + a.rough / 1000 * next(), 2, 0});
         }
+        c.more = [&](Sim& s) { s.p[1].block = a.sent; s.sizes[1] = {a.size}; s.p[1].hostPpm = a.hostPpm; };
+        std::size_t done = 0;
+        double next = 6;
+        c.fine = [&](double t, Sim& m) {
+            const auto& p = m.p[0].eng->peerStats(0);
+            if (t >= next) {
+                auto& g = const_cast<PeerStats&>(p).margin;
+                const double left = double(g.worstUs) / 1000 + double(p.extraNow * a.block) / 48;
+                g.reset();
+                if (next <= a.at[0] - 0.4) r.before = left;
+                if (next <= a.at.back() + 4) r.then = left;
+                r.end = left;
+                char x[40];
+                std::snprintf(x, sizeof x, " %.1f", left);
+                if (next > a.at[0] - 3) r.line += x;
+                next = next < a.at[0] - 0.5 && next + 2 > a.at[0] - 0.5 ? a.at[0] - 0.5 : next + 2;
+            }
+            if (done == a.at.size() || t < a.at[done]) return;
+            ++done;
+            if (a.sizeAfter) m.p[1].dev->sizes = {a.sizeAfter};
+            if (m.p[1].eng->restart() != OpenError::none || !m.p[1].eng->enableSend()) expect(false, "again-lost: started anew");
+        };
+        const auto l = lateRun(c, a.policy >= 0);
+        r.out = l.out; r.ends = l.ends; r.corrected = l.s->p[0].eng->peerStats(0).corrTicks;
+        return r;
+    };
+    const auto againLine = [](const std::string& n, const Again& r) {
+        std::printf("INFO %sspare %.1f ms before, %.1f after, %.1f at the end; out %.1f ms, ends %llu, corrected for %llu ticks\n", n.c_str(), r.before, r.then, r.end, double(r.out) / 48, (unsigned long long)r.ends, (unsigned long long)r.corrected);
+        if (std::getenv("MDEV_WHERE")) std::printf("  every 2 s:%s\n", r.line.c_str());
+    };
+    // What was waited comes back within a minute, to a block less than before at most (more to
+    // come back with Stability: two minutes), also when the sender does it again and again.
+    struct AgainTest { const char* name; AgainCase c; };
+    const auto againLost = [&tests, againRun, againLine](const std::string& name, std::vector<AgainTest> cases) {
+        tests[name] = [againRun, againLine, name, cases] {
+            for (const auto& [what, c] : cases) {
+                const auto r = againRun(c);
+                const std::string n = name + ", " + what + ": ";
+                againLine(n, r);
+                expect(r.out == 0 && r.ends == 0 && r.then < r.before - 1.4 * c.block / 48, n + "the reserve was used, nothing was heard of it");
+                expect(r.end >= r.before - 1.05 * c.block / 48 && r.end <= r.before + 0.1, n + "it is back, and no more than that");
+            }
+        };
+    };
+    againLost("again-lost-128", {{"defaults", {}}, {"blocks of 64", {.sent = 64, .size = 64}}});
+    againLost("again-lost-64", {{"blocks of 256", {.block = 64, .sent = 256, .size = 256, .lost = 0.005}}, {"twice", {.block = 64, .sent = 256, .size = 256, .at = {30, 95}, .lost = 0.005, .after = 65}}});
+    againLost("again-lost-uneven", {{"an uneven line at first, Stability", {.policy = 2, .after = 120, .rough = 25}}});
+    // Nothing lost: the delay stays, not a tick is corrected.
+    tests["again-calm"] = [againRun, againLine] {
+        for (const auto& [block, sent, size] : {std::tuple<unsigned, unsigned, unsigned>{256, 256, 256}, {128, 128, 128}, {64, 64, 64}, {128, 256, 256}, {128, 128, 480}}) {
+            AgainCase c;
+            c.block = block; c.sent = sent; c.size = size; c.lost = 0; c.at = {25, 26}; c.after = 25;
+            const auto r = againRun(c);
+            const std::string n = "again-calm " + std::to_string(block) + ", blocks of " + std::to_string(sent) + ", callbacks of " + std::to_string(size) + ": ";
+            againLine(n, r);
+            expect(r.out == 0 && r.ends == 0 && r.corrected == 0 && std::fabs(r.end - r.then) < 0.1, n + "as before");
+        }
+    };
+    // Research, not in CTest: any of these conditions.
+    tests["again-look"] = [againRun, againLine] {
+        const auto env = [](const char* n, double v) { const char* e = std::getenv(n); return e ? std::atof(e) : v; };
+        AgainCase a;
+        a.block = unsigned(env("B", 128)); a.sent = unsigned(env("SENT", a.block)); a.size = unsigned(env("SIZE", a.sent)); a.sizeAfter = unsigned(env("SIZE2", 0));
+        a.policy = int(env("K", -1)); a.lost = env("LOST", 7) / 1000; a.after = env("AFTER", 60); a.hostPpm = env("PPM", 0); a.rough = env("ROUGH", 0);
+        a.at = {env("AT", 30)};
+        for (int i = 1; i < int(env("N", 1)); ++i) a.at.push_back(a.at.back() + env("APART", 60));
+        againLine("again-look: ", againRun(a));
     };
     // BL-042: losses, late data, any callbacks, a sender with blocks of another length.
     // Played, silent and filled frames fall short of the callbacks by half a block at most (and a

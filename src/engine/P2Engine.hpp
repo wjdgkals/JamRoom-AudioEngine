@@ -2156,6 +2156,12 @@ private:
         double headFirst{-1e18};        // the headroom the stream began with (-1e18: not known)
         double headGoal{}, headStop{};
         unsigned headExtra{};  // `extra` when the goal was taken
+        // BL-043: the goal of the stream before (-1e18: none), when the sender
+        // began another of the same format that was not interrupted; which
+        // stream that is, its format, and an interruption since it last played.
+        double headWas{-1e18}, headCapacity{}, headEach{};
+        unsigned headStream{};
+        bool headBroken{};
         int32_t headSeq{};
         U headSteps{}, headTicks{};
         unsigned headN{};
@@ -3391,7 +3397,7 @@ private:
         }
         sl.headBest = -1e18;
         // A backlog being drained is not the goal.
-        if (!sl.headKnown && draining(sl)) sl.headN = 0;
+        if (!sl.headKnown && draining(sl) && !(kept(sl) && sl.occDir <= 0 && sl.u <= 0)) sl.headN = 0;
         // Not from the first seconds: the clock fit and AOO's still settle, by
         // more than a millisecond. The least of the last ones: rather too
         // little than a refill without need.
@@ -3402,6 +3408,11 @@ private:
             // before a refill began. Up to what it began with, no more.
             const double few = leastAtGoal() - double(sl.extra * cfg_.block) - *std::min_element(sl.headLeast.begin(), sl.headLeast.end());
             if (few > 0) sl.headGoal = std::max(sl.headGoal, std::min(sl.headGoal + few, sl.headFirst));
+            if (kept(sl)) {  // BL-043; both counted with the `extra` of now
+                const double shift = (double(sl.headExtra) - double(sl.extra)) * double(cfg_.block);
+                sl.headGoal = std::max(sl.headGoal, leastKept(sl) + shift);
+                sl.headWas += shift;
+            }
             sl.headExtra = sl.extra;
             sl.headKnown = true;
         }
@@ -3420,9 +3431,37 @@ private:
     static double headroom(const Slot& sl) noexcept { return *std::max_element(sl.head.begin(), sl.head.end()); }
     bool headroomNow(const Slot& sl) const noexcept { return cfg_.occupancy.mode == 5 && sl.headKnown && sl.headN >= sl.head.size(); }
     static void forgetHeadroom(Slot& sl) noexcept {
+        measureHeadroom(sl);
+        sl.headWas = -1e18;
+    }
+    static void measureHeadroom(Slot& sl) noexcept {  // anew
         sl.headKnown = false;
         sl.headN = 0;
         sl.headFirst = -1e18;
+    }
+    // BL-043. The format that opens a new stream can be lost. The ticks wait for the
+    // next one, up to the lead and `extra`; if it comes in time nothing is heard of
+    // it, but what was waited is gone from the reserve for good: it must not become
+    // the goal. A stream that was interrupted begins with a full buffer again.
+    void nextStream(Slot& sl) noexcept {
+        const bool broken = std::exchange(sl.headBroken, false);
+        if (sl.headStream == sl.streams) return;
+        const bool same = !broken && sl.headEach == sl.each && sl.headCapacity == sl.capacity;
+        // The best of them: a block less each time would add up.
+        if (!same) sl.headWas = -1e18;
+        else if (sl.headKnown) sl.headWas = std::max(sl.headWas, sl.headGoal);
+        sl.headStream = sl.streams;
+        sl.headEach = sl.each;
+        sl.headCapacity = sl.capacity;
+    }
+    static bool kept(const Slot& sl) noexcept { return sl.headWas > -1e17; }
+    // The least the new stream's goal can be: a block (its phase) less than before,
+    // and no more than any stream begins with on a calm line (measured, blocks of 64
+    // to 256 either way: AOO's buffer, one block of the sender, and up to one of
+    // mine): what an uneven line needed may be needed no more.
+    double leastKept(const Slot& sl) const noexcept {
+        const double B = double(cfg_.block);
+        return std::min(sl.headWas - B, sl.capacity + B * sl.each);
     }
     // Mode 5: the least a tick should leave in the queue (frames) when the goal is
     // taken: what is missing until a refill begins, as much again for the clocks
@@ -3467,6 +3506,7 @@ private:
         if (!O.mode) return;
         if (O.mode == 5) nextHeadroom(sl, steady && fill >= 0.f, double(fill) * sl.capacity);
         if (!steady || fill < 0.f) {  // not playing: the reference is retaken after the resync
+            sl.headBroken = true;
             sl.occN = 0;
             sl.occRef = -1;
             sl.occDir = 0;
@@ -3481,13 +3521,14 @@ private:
             return;
         }
         const double tps = (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block);
+        if (O.mode == 5) nextStream(sl);
         // Mode 4: another stream of the sender, taken over without an
         // interruption: how much it needs is not known yet.
         if (goalMode() && sl.occGoal >= 0 && sl.occStreams != sl.streams) {
             sl.occN = 0;
             sl.occRef = sl.occGoal = -1;
             sl.occDir = 0;
-            forgetHeadroom(sl);
+            measureHeadroom(sl);
         }
         // BL-013 C2: after a wait several ticks run at once; what they will
         // take is no excess.
@@ -3503,7 +3544,7 @@ private:
             // came with a backlog) the reference.
             if (goalMode() && (sl.occGoal < 0 || sl.occStreams != sl.streams)) {
                 sl.occGoal = sl.occF > sl.occRef + (1 + O.marginBlocks) * double(cfg_.block) ? sl.occRef : sl.occF;
-                if (sl.occStreams != sl.streams) forgetHeadroom(sl);  // a new stream after an outage
+                if (sl.occStreams != sl.streams) measureHeadroom(sl);  // a new stream after an outage
                 sl.occStreams = sl.streams;
             }
         }
@@ -3558,24 +3599,27 @@ private:
             const double rest = sl.u * std::fabs(sl.u) / (2 * O.goalSlewPpmPerSec) * (rate_ > 0 ? rate_ : 48000.0) * 1e-6;
             const double queued = sl.occF - rest;
             // Mode 5: the headroom as well must say that there is too much.
-            const bool known = headroomNow(sl);
+            // BL-043: until it has a goal of its own, a new stream has the least of it.
+            const bool first = !sl.headKnown && kept(sl) && sl.headN >= sl.head.size();
+            const bool known = headroomNow(sl) || first;
             const double head = known ? headroom(sl) - rest : 0;
+            const double goal = first ? leastKept(sl) : sl.headGoal;
             // Half a block at least beyond the goal: not on and off at it.
-            if (!sl.occDir && queued > std::max(sl.occRef + (1 + O.marginBlocks) * B, sl.occGoal + B / 2) && (!known || head > sl.headGoal + B / 2)) {
+            if (!sl.occDir && queued > std::max(sl.occRef + (1 + O.marginBlocks) * B, sl.occGoal + B / 2) && (!known || head > goal + B / 2)) {
                 sl.occDir = 1;
                 sl.occStop = sl.occGoal;
-                sl.headStop = sl.headGoal;
+                sl.headStop = goal;
                 sl.occMeasure = 0;
                 sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed);
             }
             if (sl.occDir > 0 && !sl.occMeasure && (queued <= sl.occStop || (known && head <= sl.headStop))) sl.occDir = 0;
             // What `adaptive` has put aside for late data counts: not twice.
             const double all = head + (double(sl.extra) - double(sl.headExtra)) * B;
-            if (known && !sl.occDir && all < sl.headGoal - std::max(O.lowFrames, B / 2)) {
+            if (known && !sl.occDir && all < goal - (first ? 0 : std::max(O.lowFrames, B / 2))) {
                 sl.occDir = -1;
                 sl.stats.guardActs.fetch_add(1, std::memory_order_relaxed);
             }
-            if (sl.occDir < 0 && (!known || all >= sl.headGoal)) sl.occDir = 0;
+            if (sl.occDir < 0 && (!known || all >= goal)) sl.occDir = 0;
             want = sl.occDir < 0 ? -O.lowMaxPpm : sl.occDir * O.maxPpm;
         } else {
             // Excess: beyond the reference by more than the sawtooth band.
