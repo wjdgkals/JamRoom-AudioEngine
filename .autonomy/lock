@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261227-0657 2026-12-27T07:25:34Z BL-041 told by summary() and the tools (6901430), Windows CI 52072571289 in progress, Linux CI to start after 52067435680, APR-010 waits for the user
+state=held
+holder=run-20261227-0757
+started=2026-12-27T07:57:57Z
+heartbeat=2026-12-27T07:57:57Z
+note=-
