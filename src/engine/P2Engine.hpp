@@ -2066,6 +2066,7 @@ private:
         U lookAt{};      // slackPerPeer: when the waiting tick asked to be looked at again
         // BL-013 C2 (adaptive)
         unsigned extra{};     // blocks of lead beyond lead_.used
+        unsigned leadBack{};  // BL-048: blocks of silence in the wait going on that gave the lead back
         unsigned kept{};      // the extra when the wait going on (or the outage it became) began
         unsigned owed{};      // blocks waited for that may turn out to be lost ones
         unsigned back{};      // blocks being handed back to AOO's queue: ticks to leave out
@@ -2332,10 +2333,10 @@ private:
             // device stood still, or the line is longer now. Until the limit it
             // may be the first of a burst. Then a block of silence more, now
             // that there is silence anyway, instead of several later.
-            if (sl.waiting && sl.st == StreamState::playing && sl.extra < maxExtra(lead_.used) && leadSpent(sl)) {
+            if (sl.waiting && sl.st == StreamState::playing && sl.leadBack < lead_.used && leadSpent(sl)) {
                 if (double(now) < limit) return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(limit))));
-                blank(sl);
-                sl.stats.waitBlocks.fetch_add(1, std::memory_order_relaxed);
+                ++sl.leadBack;
+                giveLead(sl);
                 continue;
             }
             if (const U look = waitUntil(none, limit, now, sl.slackSince)) return look;
@@ -2345,6 +2346,7 @@ private:
             if (slotTick(i, sl, due, rate, now, wakeLate, none && adaptive_ && sl.extra < maxExtra())) return 0;
             if (!std::exchange(sl.waiting, true)) {
                 sl.kept = sl.extra;
+                sl.leadBack = 0;
                 sl.stats.waits.fetch_add(1, std::memory_order_relaxed);
             }
             blank(sl);
@@ -2376,6 +2378,17 @@ private:
         if (sl.each >= 1.5 || sl.needSteps != rxClock_.steps()) return false;
         const double due = sl.newest >= 0 ? playAt(sl, sl.newest) : -1;
         return due >= 0 && double(sl.newestUs) > due;
+    }
+    // That block of silence is no reserve: nothing may take it back later. The tick
+    // has its place, and every block still to come plays a tick later than its
+    // number said.
+    void giveLead(Slot& sl) noexcept {
+        blank(sl);
+        setExtra(sl, sl.extra - 1);
+        ++sl.k;
+        for (double* at : {&sl.plays, &sl.playsBefore, &sl.shift, &sl.shiftBefore, &sl.marginHome}) *at += 1;
+        sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
+        sl.stats.waitBlocks.fetch_add(1, std::memory_order_relaxed);
     }
     // The device gets a block without an original; the reserve is one larger.
     void blank(Slot& sl) noexcept {
@@ -2414,11 +2427,10 @@ private:
     }
     // What the frame queue holds beyond `lead`, with the device's largest
     // callback and one block of its lateness.
-    // `more`: BL-048, blocks that only give the lead back.
-    unsigned maxExtra(unsigned more = 0) const noexcept {
+    unsigned maxExtra() const noexcept {
         const U B = cfg_.block, callback = (std::max<U>(biggest_.load(std::memory_order_relaxed), 1) + B - 1) / B;
         const U holds = FrameQueue::slots - 2, used = lead_.used + callback;
-        return unsigned(std::min<U>(blocksOf(budget_.mostMs) + more, holds > used ? holds - used : 0));
+        return unsigned(std::min<U>(blocksOf(budget_.mostMs), holds > used ? holds - used : 0));
     }
     unsigned blocksOf(double ms) const noexcept { return (unsigned(ms * (rate_ > 0 ? rate_ : 48000.0) / 1000) + cfg_.block - 1) / cfg_.block; }
     unsigned floorExtra() const noexcept { return budget_.floorMs > 0 ? std::min(blocksOf(budget_.floorMs), maxExtra()) : 0; }

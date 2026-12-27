@@ -8830,9 +8830,9 @@ int main(int argc, char** argv) {
         run(s, {0, 1});
         Path::until = until;
         NeverRun r;
-        std::vector<double> near(1, -1);
+        std::vector<double> expUs(1, -1);
         for (const double t : look) {
-            const auto w = windowDelay(s, 0, {1}, sec(t - 1), sec(t), near)[0];
+            const auto w = windowDelay(s, 0, {1}, sec(t - 1), sec(t), expUs)[0];
             r.clean = r.clean && w.found && !w.failed;
             r.delay.push_back(w.found ? w.delayMs : -1);
         }
@@ -8913,10 +8913,10 @@ int main(int argc, char** argv) {
             for (std::size_t i = 0; i < r.side.size(); ++i) {
                 const auto& x = r.side[i];
                 const std::string n = "session " + std::to_string(block) + ", p" + std::to_string(i) + ": ";
-                std::vector<double> near(1, -1), delay;
+                std::vector<double> expUs(1, -1), delay;
                 bool whole = true;
                 for (const double t : {10.5, 60., 120., 180., 240., 300., 360., 420., 480., 540., 600., 660., 720., 780., 840., 900., 960., 1020., 1080., 1140., seconds - 0.5}) {
-                    const auto w = windowDelay(*r.s, i, others(2, i), sec(t - 2), sec(t), near)[0];
+                    const auto w = windowDelay(*r.s, i, others(2, i), sec(t - 2), sec(t), expUs)[0];
                     whole = whole && w.found && (t < 700 || w.failed == 0);
                     delay.push_back(w.delayMs);
                 }
@@ -8946,9 +8946,9 @@ int main(int argc, char** argv) {
                 const auto me = i / (n - 1), k = i % (n - 1);
                 const auto who = others(n, me);
                 std::printf("INFO session-look B %u n %u P %u seed %llu p%zu slot %zu: out %llu times, %.0f ms, longest %.1f, ends %llu, false %llu; delay", block, n, parts, (unsigned long long)seed, me, k, (unsigned long long)x.times, double(x.out) / 48, double(x.longest) / 48, (unsigned long long)x.ends, (unsigned long long)x.falseGaps);
-                std::vector<double> near(who.size(), -1);  // in time, not frames: the two clocks part by more than the search spans
+                std::vector<double> expUs(who.size(), -1);  // in time, not frames: the two clocks part by more than the search spans
                 for (double t = env("FROM", 10.5); t < seconds; t += step) {
-                    const auto w = windowDelay(*r.s, me, who, sec(t - 2), sec(t), near)[k];
+                    const auto w = windowDelay(*r.s, me, who, sec(t - 2), sec(t), expUs)[k];
                     if (w.found) std::printf(" %.1f%s", w.delayMs, w.failed ? "!" : "");
                     else std::printf(" none");
                 }
