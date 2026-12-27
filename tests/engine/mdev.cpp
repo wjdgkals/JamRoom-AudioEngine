@@ -49,6 +49,8 @@ static U hclock(void* c) noexcept {
     const double h = *static_cast<const double*>(c);
     return U(double(vnow) + (double(vnow) - 1e9) * h * 1e-6);
 }
+// Back to virtual time: when a clock that is `h` ppm fast shows `at`.
+static U ofClock(U at, double h) noexcept { return h == 0 ? at : U(std::ceil(1e9 + (double(at) - 1e9) / (1 + h * 1e-6))); }
 
 // ------------------------------------------------------------ manual device
 
@@ -703,7 +705,7 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
             if (held || (s.wakeTimes && vnow < q.rxNext)) continue;
             U next = 0;
             while ((next = q.eng->rxStep()) == 0) {}
-            q.rxNext = next == 1 ? vnow + 500 : std::min(next, vnow + 5000);
+            q.rxNext = next == 1 ? vnow + 500 : std::min(next == 2 ? next : ofClock(next, q.hostPpm), vnow + 5000);  // `next` is by its own clock
         }
         if (vnow >= nextOwner) {
             nextOwner += 10000;
@@ -6832,6 +6834,91 @@ int main(int argc, char** argv) {
             return true;
         }
     };
+    // Research, not in CTest: two devices at other rates (B block, O mode, Q ppm of the
+    // sender's clock, RA listener, RB sender, ZA ZB their callbacks, L lead, S s, HOLD ms, J ms of jitter).
+    tests["rate-drift-look"] = [] {
+        const auto env = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
+        auto s = build(2);
+        s->block = unsigned(env("B", 128));
+        s->lead = unsigned(env("L", s->block == 256 ? 2 : s->block == 128 ? 3 : 4));
+        s->aooMs = s->block == 256 ? 10 : 5;
+        s->seconds = env("S", 300);
+        s->occ = int(env("O", 5));
+        s->noRef = true;
+        s->wakeTimes = true;
+        s->sizes = {{unsigned(env("ZA", s->block))}, {unsigned(env("ZB", s->block))}};
+        for (auto& q : s->p) q.rec.supplyHoldMs = unsigned(env("HOLD", 0));
+        s->p[1].hostPpm = env("Q", -60);
+        make(*s, 1);
+        s->p[0].dev->rate = env("RA", 44100);
+        s->p[1].dev->rate = env("RB", 48000);
+        for (auto& q : s->p) q.dev->jitterUs = U(env("J", 0) * 1000);
+        mesh(*s, 2);
+        Way w[2];  // MS: each block up to so late, both ways; N: seed
+        for (unsigned i = 0; env("MS", 0) > 0 && i < 2; ++i) {
+            w[i].most = env("MS", 0);
+            w[i].n = U(env("N", 0) * 2 + i) * 1000003;
+            s->p[i].eng->setRxFault({&w[i], &Way::verdict, nullptr, &Way::release});
+        }
+        double next = 5;
+        U low[2]{~U(0), ~U(0)}, high[2]{};
+        s->fine = [&](double t, Sim& m) {
+            for (int i = 0; i < 2; ++i) { const U v = m.p[i].eng->peerStats(0).waitingFrames; low[i] = std::min(low[i], v); high[i] = std::max(high[i], v); }
+            if (t < next) return;
+            next += env("STEP", 15);
+            for (int i = 0; i < 2; ++i) {
+                const auto& q = m.p[i].eng->peerStats(0);
+                std::printf("t %3.0f %c waiting %4llu-%4llu corr %6.1f acts %llu gaps %llu false %llu lost %llu locks %llu refills %llu | ", t, "ab"[i], (unsigned long long)low[i], (unsigned long long)high[i], double(q.corrMilliPpm) / 1000, (unsigned long long)q.guardActs, (unsigned long long)q.gaps, (unsigned long long)q.falseGaps, (unsigned long long)q.aooLost,
+                            (unsigned long long)m.p[i].eng->session().outputEndCount(OutputEnd::noReadySources), (unsigned long long)q.refills);
+                low[i] = ~U(0); high[i] = 0;
+            }
+            std::printf("\n");
+        };
+        run(*s, {0, 1});
+    };
+    // BL-038: large callbacks (10 ms: what most devices give) leave next to nothing
+    // in the queue before each delivery, but its mean is high, all the more at
+    // 44.1 kHz. The occupancy control drained that mean before a goal was known, the
+    // clocks (60 ppm) took the rest, and with nothing wrong the output was locked
+    // within 70 to 90 s. Both ways; nothing holds the output.
+    for (const unsigned block : {256u, 128u})
+        tests["drift-callbacks-" + std::to_string(block)] = [block] {
+            struct { double hears, from; unsigned mine, theirs; double late; } const cases[]{
+                {44100, 48000, 441, 480, 0}, {44100, 48000, 448, 480, 0}, {44100, 48000, 512, 512, 0}, {44100, 48000, 441, 480, 3}, {48000, 48000, 480, 480, 3}};
+            for (const auto& c : cases) {
+                auto s = build(2);
+                s->block = block;
+                s->lead = block == 256 ? 2 : 5;  // the listener's callback takes up to 4 of these blocks
+                s->aooMs = block == 256 ? 10 : 5;
+                s->seconds = 200;
+                s->noRef = true;
+                s->wakeTimes = true;
+                s->sizes = {{c.mine}, {c.theirs}};
+                s->p[1].hostPpm = -60;
+                make(*s, 1);
+                s->p[0].dev->rate = c.hears;
+                s->p[1].dev->rate = c.from;
+                mesh(*s, 2);
+                Way w;
+                w.most = c.late;
+                if (c.late > 0) s->p[0].eng->setRxFault({&w, &Way::verdict, nullptr, &Way::release});
+                const auto& q = s->p[0].eng->peerStats(0);
+                double first = -1;
+                U began = 0, top[2]{};  // the most that waits to be played: early, and at the end
+                s->fine = [&](double t, Sim&) {
+                    if (t < 10) began = q.gaps;
+                    else if (first < 0 && q.gaps > began) first = t;
+                    if (t > 3 && t < 6) top[0] = std::max<U>(top[0], q.waitingFrames);
+                    if (t > 190) top[1] = std::max<U>(top[1], q.waitingFrames);
+                };
+                run(*s, {0, 1});
+                const U ends = s->p[0].eng->session().outputEndCount(OutputEnd::noReadySources);
+                const std::string n = "drift-callbacks " + std::to_string(block) + ", " + std::to_string(int(c.hears)) + " in " + std::to_string(c.mine) + " hears " + std::to_string(int(c.from)) + " in " + std::to_string(c.theirs) + ", up to " + std::to_string(int(c.late)) + " ms late: ";
+                std::printf("INFO %sinterrupted %llu times (first at %.0f s), locked %llu times, played %.1f s, waiting at most %llu frames early, %llu at the end\n", n.c_str(), (unsigned long long)(q.gaps - began), first, (unsigned long long)ends, double(q.framesPlayed) / c.hears, (unsigned long long)top[0], (unsigned long long)top[1]);
+                expect(q.gaps == began && ends == 0 && s->p[0].eng->session().outputOpen() && double(q.framesPlayed) > 195 * c.hears, n + "heard to the end");
+                expect(top[1] <= top[0] + block, n + "no more delay than it began with");
+            }
+        };
     // BL-040: a burst on an uneven path filled AOO's queue, and it dropped all of it,
     // 10 to 13 blocks: an interruption with the sound already there. The seeds are
     // some where that happened. With `stall` the listener's device stands still, too:

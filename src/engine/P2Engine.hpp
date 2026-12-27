@@ -2066,6 +2066,8 @@ private:
         // goal (first known: headKnown) and where a drain has to end.
         double headUs{}, headBest{-1e18};
         std::array<double, 4> head{};
+        std::array<double, 4> headLeast{};  // least frames queued after a tick, in the same seconds as `head`
+        double headFirst{-1e18};        // the headroom the stream began with (-1e18: not known)
         double headGoal{}, headStop{};
         unsigned headExtra{};  // `extra` when the goal was taken
         int32_t headSeq{};
@@ -3263,7 +3265,11 @@ private:
         sl.unusedBefore = std::exchange(sl.unused, 1e18);
         // Nothing seen in a whole second of playing: nothing is known.
         if (sl.headBest < -1e17) sl.headN = 0;
-        else sl.head[sl.headN++ % sl.head.size()] = sl.headBest;
+        else {
+            sl.headLeast[sl.headN % sl.headLeast.size()] = sl.unusedBefore;
+            sl.head[sl.headN++ % sl.head.size()] = sl.headBest;
+            if (!sl.headKnown && sl.headFirst < -1e17) sl.headFirst = sl.headBest;
+        }
         sl.headBest = -1e18;
         // A backlog being drained is not the goal.
         if (!sl.headKnown && draining(sl)) sl.headN = 0;
@@ -3272,6 +3278,10 @@ private:
         // little than a refill without need.
         if (!sl.headKnown && double(sl.headN) >= cfg_.occupancy.headSettleSec + double(sl.head.size())) {
             sl.headGoal = *std::min_element(sl.head.begin(), sl.head.end());
+            // So little left after some tick that the stream would break before a
+            // refill began: up to what it began with, no more.
+            const double few = keepUnknown() - double(sl.extra * cfg_.block) - *std::min_element(sl.headLeast.begin(), sl.headLeast.end());
+            if (few > 0) sl.headGoal = std::max(sl.headGoal, std::min(sl.headGoal + few, sl.headFirst));
             sl.headExtra = sl.extra;
             sl.headKnown = true;
         }
@@ -3291,6 +3301,15 @@ private:
     static void forgetHeadroom(Slot& sl) noexcept {
         sl.headKnown = false;
         sl.headN = 0;
+        sl.headFirst = -1e18;
+    }
+    // Mode 5, no goal for the headroom yet: the least a tick may leave in the queue
+    // (frames). What the clocks may take until the goal is known, and then until
+    // a refill begins, and half a block. Under AOO's nominal buffer: a normal
+    // start leaves more.
+    double keepUnknown() const noexcept {
+        const double half = double(cfg_.block) / 2;
+        return half + 2 * std::max(cfg_.occupancy.lowFrames, half);
     }
     // BL-040. AOO's queue is full, the newest block has just come: how many blocks can go.
     // Only what no tick has come near for a whole second at least, and only beyond the
@@ -3409,20 +3428,26 @@ private:
                 sl.occGoal = std::max(sl.occGoal, sl.capacity + burst);
                 sl.occStop = std::max(sl.occStop, sl.capacity + burst);
             }
-            // Whatever the reason, less than half a block left after a tick is
-            // the end of the drain, and the goal was too low.
-            if (sl.occDir > 0 && occ < B / 2) {
-                sl.occDir = 0;
-                sl.occGoal = std::max(sl.occGoal, sl.occF);
-            }
             // The correction, slewing back from here, still drains u^2 / (2 slew).
             const double rest = sl.u * std::fabs(sl.u) / (2 * O.goalSlewPpmPerSec) * (rate_ > 0 ? rate_ : 48000.0) * 1e-6;
             const double queued = sl.occF - rest;
             // Mode 5: the headroom as well must say that there is too much.
             const bool known = headroomNow(sl);
+            // Mode 5, no headroom to go by yet: the mean alone does not show what the
+            // ticks need. With large callbacks (or other rates) it was drained down to
+            // the last frames, the clocks took the rest before any goal was
+            // known, and the stream broke (docs/HEADROOM_BL004.md 10).
+            const double keep = O.mode == 5 && !known ? keepUnknown() : 0;
+            const bool spare = !keep || (sl.unusedBefore >= 0 && std::min(sl.unused, sl.unusedBefore) > keep + B / 2);
+            // Whatever the reason, less than half a block left after a tick is
+            // the end of the drain, and the goal was too low.
+            if (sl.occDir > 0 && (occ < B / 2 || (keep > 0 && occ - rest < keep))) {
+                sl.occDir = 0;
+                sl.occGoal = std::max(sl.occGoal, sl.occF);
+            }
             const double head = known ? headroom(sl) - rest : 0;
             // Half a block at least beyond the goal: not on and off at it.
-            if (!sl.occDir && queued > std::max(sl.occRef + (1 + O.marginBlocks) * B, sl.occGoal + B / 2) && (!known || head > sl.headGoal + B / 2)) {
+            if (!sl.occDir && spare && queued > std::max(sl.occRef + (1 + O.marginBlocks) * B, sl.occGoal + B / 2) && (!known || head > sl.headGoal + B / 2)) {
                 sl.occDir = 1;
                 sl.occStop = sl.occGoal;
                 sl.headStop = sl.headGoal;
