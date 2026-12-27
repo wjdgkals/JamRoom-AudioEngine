@@ -119,6 +119,12 @@
 # sent at once, ahead of the next block for everybody. The caller may say how many
 # more parts it answers on its thread (jamroom_aoo_requests, none by default: all).
 #
+# BL-032, sink.cpp: the format of a stream was asked for once. With that question or
+# its answer lost, the sender was never heard. Now it is asked for until it is there.
+# And a format that came again emptied the buffers of the stream that was playing:
+# with the same number (salt) it is the same stream, and nothing is done. How often a
+# source may begin a new one is bounded (src/engine/JamroomFormats.hpp).
+#
 # BL-016, sink.hpp and sink.cpp: the resampler of a source is
 # src/engine/JamroomResampler.hpp: AOO's arithmetic and straight lines, unless the
 # thread that sets the source up asked for the better one (jamroom_aoo_sinc, off
@@ -303,6 +309,10 @@ function(jae_aoo_patched_sink aoo_dir out_var)
                     "    if (!src){\n        if (!jamroomRoomForSource(sources_)) return 0; // JamRoom BL-032\n        // not found - add new source\n")
     jae_aoo_replace("    } else {\n        // discard data message, add source and request format!\n"
                     "    } else {\n        if (!jamroomRoomForSource(sources_)) return 0; // JamRoom BL-032\n        // discard data message, add source and request format!\n")
+    jae_aoo_replace("    if (!decoder_){\n        LOG_DEBUG(\"ignore data message\");\n"
+                    "    if (!decoder_){\n        if (jamroomFormats_.ask(s.elapsed_time())) streamstate_.request_format(); // JamRoom BL-032: until it is there\n        LOG_DEBUG(\"ignore data message\");\n")
+    jae_aoo_replace("    unique_lock lock(mutex_);\n\n    salt_ = salt;\n"
+                    "    unique_lock lock(mutex_);\n\n    if (decoder_ && salt == salt_) return 1; // JamRoom BL-032: this stream has begun\n    if (!jamroomFormats_.may(s.elapsed_time())) return 0;\n    salt_ = salt;\n")
     jae_aoo_replace("    if (next_ < 0){\n        next_ = d.sequence;" "    if (!jamroomPacketOk(*decoder_, d)) return 0; // JamRoom BL-032\n\n    if (next_ < 0){\n        next_ = d.sequence;")
     jae_aoo_replace("decoder_->samplerate(), s.samplerate(), decoder_->nchannels());" "decoder_->samplerate(), s.samplerate(), decoder_->nchannels(), jamroomSinc); // JamRoom BL-016")
     jae_aoo_replace("blockqueue_.resize(nbuffers + 8);" "blockqueue_.resize(nbuffers + 8 + jamroomRoomOf((double)s.blocksize() * decoder_->samplerate() / s.samplerate() / decoder_->blocksize())); // JamRoom BL-013:")
@@ -322,7 +332,9 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     # Its header, found first beside it; nothing else in AOO includes it.
     file(READ "${aoo_dir}/lib/src/sink.hpp" text)
     jae_aoo_replace("    dynamic_resampler resampler_;" "    jamroom::Resampler resampler_; // JamRoom BL-016")
-    jae_aoo_replace("#include \"common.hpp\"\n" "#include \"common.hpp\"\n#include \"JamroomResampler.hpp\" // JamRoom BL-016\n")
+    jae_aoo_replace("    int32_t protocol_flags_ = 0; // protocol flags sent from the remote source\n"
+                    "    int32_t protocol_flags_ = 0; // protocol flags sent from the remote source\n    JamroomFormats jamroomFormats_; // JamRoom BL-032\n")
+    jae_aoo_replace("#include \"common.hpp\"\n" "#include \"common.hpp\"\n#include \"JamroomFormats.hpp\" // JamRoom BL-032\n#include \"JamroomResampler.hpp\" // JamRoom BL-016\n")
     file(WRITE "${dir}/sink.hpp.new" "${text}")
     configure_file("${dir}/sink.hpp.new" "${dir}/sink.hpp" COPYONLY)
     set(${out_var} "${dir}/sink.cpp" PARENT_SCOPE)

@@ -4,13 +4,14 @@
 // audio device. The second one starts later, goes away and comes back as a new
 // engine on the same ports, while the first goes on.
 //
-//   remote_test late|restart|strangers|ports|clock|messages|hostile|cut|garbled|greedy|jump
+//   remote_test late|restart|strangers|ports|clock|messages|hostile|cut|garbled|greedy|jump|formats
 #include "PairSession.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <ctime>
 #include <functional>
 #include <limits>
@@ -558,13 +559,14 @@ static void garbled() {
             }
             if (q % 500 == 0) (void)k.peak();
         }
-        // It still listens: a new stream is heard.
-        (void)k.give(Listener::format(77));
+        // It still listens: a new stream is heard. So many new ones came that its
+        // format can be refused for up to 0.1 s: asked again, its sender answers.
         bool heard = true;
-        for (int q = 1; q <= 24; ++q) {
+        for (int q = 1; q <= 48; ++q) {
+            (void)k.give(Listener::format(77));
             (void)k.give(Listener::data(77, q, 0x20));
             const float p = k.peak();
-            heard &= q < 12 || (p > 0.2f && p < 0.3f);
+            heard &= q < 36 || (p > 0.2f && p < 0.3f);
         }
         expect(heard, "garbled: 80000 messages later the listener plays a right stream");
     }
@@ -726,6 +728,108 @@ static void jump() {
     }
 }
 
+// BL-032: the same format more than once, and formats without end. A listener that
+// has lost the format asks for it at every tick until it comes, so one comes back
+// for each of these, a round trip long, while the first has begun the stream.
+static void formats() {
+    {
+        Listener k;
+        (void)k.give(Listener::format(5));
+        bool goesOn = true;
+        for (int q = 1; q <= 60; ++q) {
+            if (q >= 20 && q % 4 == 0) (void)k.give(Listener::format(5));
+            (void)k.give(Listener::data(5, q, 0x20));
+            const float p = k.peak();
+            goesOn &= q < 6 || (p > 0.2f && p < 0.3f);
+        }
+        expect(goesOn, "formats: the one that is there already changes nothing");
+        bool begins = false;
+        (void)k.give(Listener::format(6));
+        for (int q = 0; q <= 12; ++q) {
+            (void)k.give(Listener::data(6, q, 0x20));
+            begins = k.peak() > 0.2f;
+        }
+        expect(begins, "formats: a new stream begins at once");
+    }
+    // A new stream with every message: each one makes the sink's memory anew, on the
+    // worker all participants share. Counted, not timed: sanitizers are slow.
+    {
+        Listener k;
+        (void)k.peak();  // its time begins
+        int salt = 100, atOnce = 0, later = 0;
+        for (int i = 0; i < 1000; ++i) atOnce += k.give(Listener::format(++salt)) != 0;
+        for (int tick = 0; tick < 375; ++tick) {  // 2 s
+            (void)k.peak();
+            for (int i = 0; i < 20; ++i) later += k.give(Listener::format(++salt)) != 0;
+        }
+        std::printf("INFO new streams taken: %d at once, %d in the 2 s after\n", atOnce, later);
+        expect(atOnce == 8, "formats: a few new streams at once are taken");
+        expect(later >= 18 && later <= 21, "formats: then ten in a second");
+        // The one after these is refused, too, and asked for by its data.
+        bool heard = false;
+        const int last = salt + 1;
+        int taken = 0;
+        for (int q = 0; q < 60; ++q) {
+            taken += k.give(Listener::format(last)) != 0 && !heard;
+            (void)k.give(Listener::data(last, q, 0x20));
+            heard = k.peak() > 0.2f;
+        }
+        expect(taken > 0 && heard, "formats: the stream that stays is heard");
+    }
+    // A participant by hand, round trip 60 ms, whose own first format is always lost
+    // (the listener was not there yet, or the network lost it). The listener asks for
+    // it; the first of these, or the first answers, are lost too. At 3 s it begins a new
+    // stream, as when its device is opened again.
+    struct Lost { int asks, answers; };
+    for (const Lost lost : {Lost{0, 0}, Lost{1, 0}, Lost{0, 1}, Lost{2, 2}}) {
+        const std::string n = "formats: " + std::to_string(lost.asks) + " asks and " + std::to_string(lost.answers) + " answers lost: ";
+        const auto p = freePorts();
+        Side a;
+        a.make(1001, 128, p[0], p[1], p[2], p[3], false);
+        Port in, out;
+        expect(in.open(false, p[3]) && out.open(false, p[2]), n + "its ports open");
+        Port::Endpoint to{&out, loopback(p[1])};
+        const auto send = [&](const std::string& m) { Port::reply(&to, m.data(), std::int32_t(m.size())); };
+        std::deque<U> answers;
+        for (const int salt : {5, 6}) {
+            const U began = vnow;
+            const std::size_t from = a.dev.out.size();
+            int asks = 0, answered = 0, seq = 0;
+            answers.clear();
+            a.asked = false;  // the operator presses again: the stream was alone and has ended
+            for (U next = vnow, owner = vnow; vnow < began + 3000000; vnow += 100) {
+                a.step();
+                if (vnow >= owner) { owner = vnow + 2000; a.owner(salt == 5 || vnow > began + 200000); }
+                const auto hear = [&](const char* x, int size, const sockaddr_in&) {
+                    if (std::string(x, strnlen(x, std::size_t(size))) == "/aoo/src/7/format" && ++asks > lost.asks) answers.push_back(vnow + 60000);
+                };
+                in.drain(hear);
+                out.drain(hear);
+                for (; !answers.empty() && vnow >= answers.front(); answers.pop_front()) {
+                    Osc f;
+                    f.address = "/aoo/sink/1/format";
+                    if (++answered > lost.answers) send(f.i(7).i(0x02000000).i(salt).i(1).i(48000).i(128).s("pcm").b(Osc::be(0, 4)).text());
+                }
+                if (vnow >= next) {
+                    next += 2667;
+                    Osc m;
+                    m.address = "/aoo/sink/1/data";
+                    send(m.i(7).i(salt).i(seq++).d(48000).i(0).i(256).i(1).i(0).b(std::string(256, 0x20)).text());
+                }
+            }
+            const auto quiet = [&](std::size_t i) { return std::fabs(a.dev.out[i]) < 0.2f; };
+            std::size_t first = from + (salt == 5 ? 0 : 9600), silent = 0;  // the end of the old stream is not the new one
+            while (first < a.dev.out.size() && quiet(first)) ++first;
+            for (std::size_t i = first + 480; i < a.dev.out.size(); ++i) silent += quiet(i);
+            const std::string k = n + (salt == 5 ? "joining: " : "begun again: ");
+            std::printf("INFO %sasked %d times, heard after %.0f ms, silent after that %.1f ms\n", k.c_str(), asks, double(first - from) / 48, double(silent) / 48);
+            expect(first < from + 14400, k + "it is heard soon");
+            expect(asks <= 30, k + "and not asked for without end");
+            expect(silent == 0, k + "and stays heard");
+        }
+    }
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     WSADATA wsa{};
@@ -745,6 +849,7 @@ int main(int argc, char** argv) {
     else if (s == "garbled") garbled();
     else if (s == "greedy") greedy();
     else if (s == "jump") jump();
+    else if (s == "formats") formats();
     else return 2;
     std::printf("SUMMARY failures=%d\n", failures);
     return failures ? 1 : 0;

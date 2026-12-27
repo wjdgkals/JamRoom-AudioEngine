@@ -19,7 +19,7 @@ on:
         default: '["ubuntu-24.04", "windows-2022"]'
       bench:  # 4.5.5j.1: groups SECONDS|DAW blocks|variants separated by ';'; a variant is mode[:key=value,...]
         type: string
-        default: "30|256 128 64|direct bridge bridge:axis=daw bridge:wake=hybrid bridge:wake=event"
+        default: "30|256 128|direct bridge"
 
 permissions:
   contents: read

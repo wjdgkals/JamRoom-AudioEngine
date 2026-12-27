@@ -16,7 +16,7 @@ build/p2multi --allow-loopback-and-recover 4 24 fault=gap fault_ms=100   # 4.5.5
 
 ## 2. 시험 목록
 
-2026-12-26 현재 전체 571개(결정적 553, 실시간 17, 장시간 1. Linux, `JAE_BRIDGE_PLUGIN=OFF`, 도구 켬). 표는 묶음별 설명이고, 정확한 목록과 개수는 `ctest --test-dir build -N`(라벨은 `-L`, `-LE`)이 기준이다.
+2026-12-26 현재 전체 572개(결정적 554, 실시간 17, 장시간 1. Linux, `JAE_BRIDGE_PLUGIN=OFF`, 도구 켬). 표는 묶음별 설명이고, 정확한 목록과 개수는 `ctest --test-dir build -N`(라벨은 `-L`, `-LE`)이 기준이다.
 
 | 묶음 | CTest 이름 | 개수 | 장치 | 내용 |
 |---|---|---|---|---|
@@ -31,8 +31,8 @@ build/p2multi --allow-loopback-and-recover 4 24 fault=gap fault_ms=100   # 4.5.5
 | P2 음질 | `engine_quality` | 1 | 없음 | 6종 신호, 5개 조건 |
 | P2 가상 장시간 | `engine_clock_hour` | 1 | 없음 | 별도 `long` 라벨, 기본·새니타이저 CI 제외 |
 | P2 실시간 | `engine_loopback_realtime` | 1 | 없음 | 스레드 가상 장치 2개, 실제 AOO 루프백, 합성 PCM, 명시 Recover, 18 s |
-| 두 컴퓨터용 연결 결정적(BL-017) | `engine_remote_*` | 11 | 없음 | 주소로만 연결한 두 엔진: 한쪽이 늦게 시작, 껐다 다시 켬(잠금 유지, 명시적 Recover), 모르는 주소의 패킷, 포트·기본 루프백, 시계 차이 측정, 측정용 메시지 검사 |
-| 상대 값의 검사(BL-032) | `engine_remote_hostile`, `_cut`, `_garbled`, `_greedy`, `_jump` | 위에 포함 | 없음 | 잘못된 형식과 패킷, 잘린 패킷, 무작위로 바꾼 메시지 10만 개, 지나친 요청(`docs/HOSTILE_BL032.md`) |
+| 두 컴퓨터용 연결 결정적(BL-017) | `engine_remote_*` | 12 | 없음 | 주소로만 연결한 두 엔진: 한쪽이 늦게 시작, 껐다 다시 켬(잠금 유지, 명시적 Recover), 모르는 주소의 패킷, 포트·기본 루프백, 시계 차이 측정, 측정용 메시지 검사 |
+| 상대 값의 검사(BL-032) | `engine_remote_hostile`, `_cut`, `_garbled`, `_greedy`, `_jump`, `_formats` | 위에 포함 | 없음 | 잘못된 형식과 패킷, 잘린 패킷, 무작위로 바꾼 메시지 10만 개, 지나친 요청(`docs/HOSTILE_BL032.md`) |
 | 두 컴퓨터 사이의 지연 측정(BL-017) | `path_latency` | 1 | 없음 | 소리 조각 찾기(손실·반전·현·일정한 음), 상대 값의 검사, 시계 차이의 오차, 출력 기록, 가상 시간에서 알려진 지연과의 일치 |
 | 외부 녹음 분석(BL-018) | `recording` | 1 | 없음 | WAV 읽기(형식, 잘린 파일, 잘못된 머리글), 지연을 아는 녹음, 잡음·누화·둔한 소리, 버퍼 변경, 늘어나는 지연, 끊김의 수와 길이, 채널 뒤바뀜, 돌아온 소리 없음 |
 | 두 컴퓨터용 세션 실시간(BL-017) | `engine_pair_*` | 9 | 없음 | `p2pair` 두 프로세스 45 s, 프로그램 멈춤 뒤 송신 꺼짐 표시, 장치 재열기 실패 뒤 복구, 자기 주소 거부, 상대의 종료 구분, 전체 지연을 장치 기록의 정답과 비교(`latency`), 케이블 되돌림(`echo`, 같은 합주의 외부 녹음과 대조 포함) |
