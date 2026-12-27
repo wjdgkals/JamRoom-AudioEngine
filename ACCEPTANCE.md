@@ -70,6 +70,7 @@
 | 적응형 버퍼 크기 변경 | C | `adapt-late-*`, `adapt-once-*`, `adapt-ramp`, `adapt-again`, `adapt-same`, `adapt-three` |
 | 클록 보정과 버퍼 변경 동시 | C | `adapt-mixed`(100 ppm), `adapt-once-*`(점유 보정으로 줄이기) |
 | 빼는 중에 상대가 끊김, 겨우 넘긴 멈춤 | A, C | `goal-gap-*`, `goal-lent*` |
+| 상대 장치의 멈춤 뒤 내 작업자의 지연 | A, C | `never-*` |
 | 점유 보정 과다 배출 | A, C | `guard-dose`, `goal-256/128/64`, `goal-rhythm` |
 | 장치를 연 직후(1 s) Recover | A | `early-recover`, 두 장치 동시 시작은 `refill-start` |
 | 짧은 통신 장애 | A, D | `pair-gap`, `pair-stall`, `hold-return`, `fill-return-*`, `fill-variable`, `fill-rate`, `recover-256/128/64`, `engine_recovery_*` |
@@ -90,7 +91,7 @@
 | 위 장애 여러 개가 동시에, 양방향으로 | A, C, D | `mixed-wireless-*`, `mixed-lossy-*`, `mixed-busy-*`, `mixed-everything-*`(`docs/MIXED_BL024.md`) |
 | 제품 후보 옵션을 모두 켠 조합(장애 동시, 내 장치 정지, 정상 회선) | A, C, D, H | `candidate-256/128/64`(`docs/OPTIONS_BL023.md`), 4명 `band-256/128/64`(`docs/BAND_BL046.md`) |
 | 앱에 알리는 상태와 할 일(정지, 회선 두절, 드라이버 멈춤, 결함, 소유자 멈춤) | A, H | `summary-*`(`docs/INTEGRATION.md`) |
-| 장시간 지연 누적 | C | `engine_clock_hour`(long), 120 s·600 s 벤치 |
+| 장시간 지연 누적 | C | `engine_clock_hour`(long), 드물게 흔들리는 20분 합주 `session-*`(long), 120 s·600 s 벤치 |
 | DAW의 버퍼·레이트 변경(플러그인, 본체, 엔진) | F | `life-daw-*`, `bridge_restart_epoch`, `bridge_restart_race`, `bridge_displaced` |
 | 장치를 다시 열기(크기·레이트 변경, 반복), 드라이버 멈춤 | A, F | `life-size-*`, `life-adapt`, `life-closed-*`, `life-often-*`, `life-hang-*`, `engine_pair_reopen`, `engine_pair_silent`, `engine_pair_stall` |
 
