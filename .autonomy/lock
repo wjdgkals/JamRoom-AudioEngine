@@ -1,5 +1,5 @@
-state=held
-holder=run-20261227-1657
-started=2026-12-27T16:57:49Z
-heartbeat=2026-12-27T17:25:01Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261227-1657 2026-12-27T17:25:03Z BL-045 EngineHost, CI 52143348757 (msvc) and 52134812018 (TSan) running
