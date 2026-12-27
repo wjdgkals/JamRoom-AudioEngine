@@ -8789,6 +8789,148 @@ int main(int argc, char** argv) {
         std::printf("INFO band-look %u, n %u, parts %u, %s%s: sides %zu locked %llu, times %llu, out %.0f ms, per side %.1f, false %llu, bad %llu, delay +%.1f mean %.1f most\n", block, n, parts, f.name ? f.name : "calm", one ? " one line" : "", sides,
                     (unsigned long long)ends, (unsigned long long)times, double(out) / 48, double(out) / 48 / double(sides), (unsigned long long)falseGaps, (unsigned long long)bad, grew / double(sides), most);
     };
+    // BL-048: the sender's device stands still at `at` for `ms`: that sound never was, nothing of it comes
+    // late. `before`: a pause of the line that made the listener's reserve grow.
+    struct NeverRun { std::vector<double> delay; U times{}, frames{}; bool clean{true}, locked{}; };
+    const auto neverRun = [](unsigned block, double ms, double at, double before, double jitterMs, double ppm, unsigned parts, double seconds, std::vector<double> look, bool show = false, U seed = 1, double workerMs = 0) {
+        auto sp = build(2);
+        auto& s = *sp;
+        s.block = block; s.lead = block == 256 ? 2 : block == 128 ? 3 : 4; s.aooMs = block == 256 ? 10 : 5;
+        s.seconds = seconds;
+        s.wakeTimes = true;
+        s.adapt = parts & adapts;
+        if (parts & skips) s.stallMs = 5000;
+        s.sizes.assign(2, {block});
+        const double until = std::exchange(Path::until, seconds);
+        for (auto& q : s.p) {
+            q.rec.supplyHoldMs = 500;
+            q.rec.conceal = parts & conceals;
+            q.rec.skipStall = parts & skips;
+            q.paths = std::make_unique<Paths>();
+            q.paths->at.resize(1);
+        }
+        auto& l = s.p[0].paths->at[0];
+        l.seed = seed;
+        l.jitterMs = jitterMs;
+        if (before > 0) l.paused.push_back({12, 12 + before / 1000});
+        if (workerMs > 0) for (double t = at + 1; t < seconds - 1; t += 1.0137) s.p[0].rxStalls.push_back({t, t + workerMs / 1000});
+        make(s, 1);
+        for (auto& q : s.p) q.dev->stallMode = 2;
+        s.p[1].dev->ppm = ppm;
+        s.p[1].dev->stalls.push_back({at, ms});
+        mesh(s, 2);
+        double next = 0;
+        if (show) s.event = [&](double t, Sim& m) {
+            if (t < at - 2 || t < next) return;
+            next = t + 1;
+            const auto& p = m.p[0].eng->peerStats(0);
+            std::printf("INFO   %.1f s: extra %llu, waits %llu of %llu blocks, lost %llu, dropped %llu, back %llu, late dropped %llu, gaps %llu, corr %.0f ppm, ref %llu\n", t, (unsigned long long)p.extraNow, (unsigned long long)p.waits, (unsigned long long)p.waitBlocks, (unsigned long long)p.waitLost,
+                        (unsigned long long)p.waitDropped, (unsigned long long)p.extraBack, (unsigned long long)p.lateDropped, (unsigned long long)p.gaps, double(p.corrMilliPpm) / 1000, (unsigned long long)p.occRef);
+        };
+        run(s, {0, 1});
+        Path::until = until;
+        NeverRun r;
+        std::vector<double> near(1, -1);
+        for (const double t : look) {
+            const auto w = windowDelay(s, 0, {1}, sec(t - 1), sec(t), near)[0];
+            r.clean = r.clean && w.found && !w.failed;
+            r.delay.push_back(w.found ? w.delayMs : -1);
+        }
+        s.p[0].eng->close();
+        s.p[0].own.tick();
+        r.locked = s.p[0].eng->session().outputEndCount(OutputEnd::noReadySources) > 0;
+        for (const auto& o : s.p[0].own.outages) if (o.heard && o.from >= sec(at - 1)) { ++r.times; r.frames += o.frames; if (show) std::printf("INFO   out at %.3f s for %.1f ms, %s\n", double(o.from) / 48000, double(o.frames) / 48, shortageName(o.why)); }
+        return r;
+    };
+    // What the lead is for: the listener's own worker is late for a moment, again and again. That is
+    // never heard, before such a stall or after it.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["never-" + std::to_string(block)] = [neverRun, block] {
+            const double worker = 1.5 * block / 48;
+            for (const double before : {0.0, 20.0})
+                for (const double ms : {20.0, 25.0, 30.0, 35.0, 60.0}) {
+                    const auto r = neverRun(block, ms, 30, before, 0, 0, whole & ~unsigned(stereos | sincs), 60, {29, 32, 59}, false, 1, worker);
+                    const std::string n = "never " + std::to_string(block) + ", " + std::to_string(int(ms)) + " ms" + (before > 0 ? ", with some reserve: " : ": ");
+                    std::printf("INFO %sout %llu times, %.1f ms; delay %.1f -> %.1f, %.1f ms\n", n.c_str(), (unsigned long long)r.times, double(r.frames) / 48, r.delay[0], r.delay[1], r.delay[2]);
+                    expect(r.clean && !r.locked && r.times <= 1, n + "the stall itself at most, not this worker's delays after it");
+                }
+        };
+    // Research, not in CTest.
+    tests["never-look"] = [neverRun] {
+        const auto env = [](const char* k, double v) { const char* e = std::getenv(k); return e ? std::atof(e) : v; };
+        const double at = env("AT", 30), end = env("SEC", 90);
+        std::vector<double> look;
+        for (double t = at - 1; t < end; t += env("STEP", 4)) look.push_back(t);
+        const auto r = neverRun(unsigned(env("B", 128)), env("MS", 40), at, env("BEFORE", 0), env("J", 3), env("PPM", 0), unsigned(env("P", 15)), end, look, env("V", 0) != 0, U(env("SEED", 1)), env("W", 0));
+        std::printf("INFO never-look B %g ms %g before %g J %g ppm %g P %g seed %g: out %llu times, %.1f ms%s; delay", env("B", 128), env("MS", 40), env("BEFORE", 0), env("J", 3), env("PPM", 0), env("P", 15), env("SEED", 1), (unsigned long long)r.times, double(r.frames) / 48, r.locked ? ", LOCKED" : "");
+        for (const double d : r.delay) std::printf(" %.1f", d);
+        std::printf(" ms\n");
+    };
+    // BL-048: ten minutes of playing with a line and devices that fail now and then, not all the
+    // time, then ten that are calm. The product candidate never locks, and what the bad moments
+    // left of delay is gone in the end, whoever's clock is faster.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["session-" + std::to_string(block)] = [candidateRun, block] {
+            constexpr double seconds = 1200;
+            const double until = std::exchange(Path::until, 600.0);
+            const Trouble f{"session", 3, 0.001, 0, 0, 0, 0, 100, 40, 0, 0, 0, 0, 250, 40, 40, -20};
+            const auto r = candidateRun(block, f, 1, whole & ~unsigned(stereos | sincs), 2, false, seconds);
+            Path::until = until;
+            U times = 0;
+            for (std::size_t i = 0; i < r.side.size(); ++i) {
+                const auto& x = r.side[i];
+                const std::string n = "session " + std::to_string(block) + ", p" + std::to_string(i) + ": ";
+                std::vector<double> near(1, -1), delay;
+                bool whole = true;
+                for (const double t : {10.5, 60., 120., 180., 240., 300., 360., 420., 480., 540., 600., 660., 720., 780., 840., 900., 960., 1020., 1080., 1140., seconds - 0.5}) {
+                    const auto w = windowDelay(*r.s, i, others(2, i), sec(t - 2), sec(t), near)[0];
+                    whole = whole && w.found && (t < 700 || w.failed == 0);
+                    delay.push_back(w.delayMs);
+                }
+                std::printf("INFO %sout %llu times, %.0f ms, longest %.1f; delay", n.c_str(), (unsigned long long)x.times, double(x.out) / 48, double(x.longest) / 48);
+                for (const double d : delay) std::printf(" %.1f", d);
+                std::printf(" ms\n");
+                times += x.times;
+                expect(x.ends == 0 && x.lasting == 0 && x.falseGaps == 0 && x.over == 0, n + "never locked, no interruption with data at hand, within the ceiling");
+                expect(whole, n + "heard all the time, and whole once the line is calm");
+                expect(delay.back() <= delay.front() + block / 48.0, n + "nothing of it stays as delay: within a block of the start");
+            }
+            expect(times >= 2, "session " + std::to_string(block) + ": the faults do interrupt the sound");
+        };
+    // BL-048: a whole session. Research, not in CTest: B block, N participants, P parts, SEC s; a line that
+    // is good most of the time (J ms of jitter, LOSS) and holds everything up every PE s for up to PM ms;
+    // a device stands still every DE s for up to DM ms. The delay over the time.
+    tests["session-look"] = [candidateRun] {
+        const auto env = [](const char* k, double v) { const char* e = std::getenv(k); return e ? std::atof(e) : v; };
+        const unsigned block = unsigned(env("B", 256)), n = unsigned(env("N", 2)), parts = unsigned(env("P", 15));
+        const double seconds = env("SEC", 600), step = env("STEP", 60);
+        Trouble f{"session", env("J", 3), env("LOSS", 0.001), 0, 0, 0, 0, env("PE", 60), env("PM", 40), 0, 0, 0, 0, env("DE", 300), env("DM", 40), env("PPM", 40), env("HOST", -20)};
+        const double until = std::exchange(Path::until, env("UNTIL", seconds - 4));
+        for (U seed = U(env("S0", 1)); seed <= U(env("S1", 1)); ++seed) {
+            const auto r = candidateRun(block, f, seed, parts, n, false, seconds);
+            for (std::size_t i = 0; i < r.side.size(); ++i) {
+                const auto& x = r.side[i];
+                const auto me = i / (n - 1), k = i % (n - 1);
+                const auto who = others(n, me);
+                std::printf("INFO session-look B %u n %u P %u seed %llu p%zu slot %zu: out %llu times, %.0f ms, longest %.1f, ends %llu, false %llu; delay", block, n, parts, (unsigned long long)seed, me, k, (unsigned long long)x.times, double(x.out) / 48, double(x.longest) / 48, (unsigned long long)x.ends, (unsigned long long)x.falseGaps);
+                std::vector<double> near(who.size(), -1);  // in time, not frames: the two clocks part by more than the search spans
+                for (double t = env("FROM", 10.5); t < seconds; t += step) {
+                    const auto w = windowDelay(*r.s, me, who, sec(t - 2), sec(t), near)[k];
+                    if (w.found) std::printf(" %.1f%s", w.delayMs, w.failed ? "!" : "");
+                    else std::printf(" none");
+                }
+                std::printf(" ms\n");
+                if (env("V", 0)) {
+                    for (const auto& o : r.s->p[me].own.outages)
+                        if (o.slot == k && o.heard) std::printf("INFO   out at %.3f s for %.1f ms, %s\n", double(o.from) / 48000, double(o.frames) / 48, shortageName(o.why));
+                    for (const auto& w : r.s->p[me].dev->stalls) std::printf("INFO   device stands still at %.3f s for %.1f ms\n", w.at, w.ms);
+                    for (const auto& w : r.s->p[who[k]].dev->stalls) std::printf("INFO   the other's device stands still at %.3f s for %.1f ms\n", w.at, w.ms);
+                    for (const auto& w : r.s->p[me].paths->at[k].paused) std::printf("INFO   line holds up at %.3f s for %.1f ms\n", w.first, (w.second - w.first) * 1000);
+                }
+            }
+        }
+        Path::until = until;
+    };
     // BL-023: what the summary for the app says, at every owner tick (10 ms), and
     // whether what it says to do works.
     struct Told {

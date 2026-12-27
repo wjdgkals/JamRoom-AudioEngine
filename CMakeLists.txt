@@ -303,7 +303,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               again-lost-128 again-lost-64 again-lost-uneven again-lost-extra again-calm  # BL-043
               margin-drain-256 margin-drain-128 margin-drain-64  # BL-044
               goal-gap-256 goal-gap-128 goal-gap-128-slow goal-gap-64 band-256 band-128 band-64  # BL-046
-              goal-lent goal-lent-used goal-lent-again goal-lent-backlog)  # BL-047
+              goal-lent goal-lent-used goal-lent-again goal-lent-backlog  # BL-047
+              never-256 never-128 never-64)  # BL-048
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()
@@ -335,6 +336,10 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     set_tests_properties(engine_quality PROPERTIES TIMEOUT 1800 LABELS engine)
     add_test(NAME engine_clock_hour COMMAND mdev clock-hour)  # one hour of virtual time (~20 min)
     set_tests_properties(engine_clock_hour PROPERTIES TIMEOUT 7200 LABELS "engine;long")
+    foreach(s 256 128 64)  # BL-048: 20 minutes of virtual time each (~1 min)
+        add_test(NAME engine_session_${s} COMMAND mdev session-${s})
+        set_tests_properties(engine_session_${s} PROPERTIES TIMEOUT 7200 LABELS "engine;long")
+    endforeach()
 endif()
 
 if(JAE_BUILD_TOOLS)

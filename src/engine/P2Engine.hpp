@@ -2091,7 +2091,7 @@ private:
         // 4.5.5e RX worker: stream state machine of the current participant
         StreamState st{StreamState::absent};
         U arrived{};       // datagrams since the last tick
-        U lastArrivalUs{}; // BL-001 log only: newest datagram (engine clock)
+        U lastArrivalUs{}; // log, and `adaptive` (BL-048): newest datagram (engine clock)
         U downSince{};     // first unplayable tick of the current outage
         bool wasOut{};     // APR-002: an outage since the participant (or its sink) began
         bool down{};       // an outage of a stream that has played is open
@@ -2327,6 +2327,16 @@ private:
                     return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(until))));
                 }
             }
+            // BL-048: what came shows that the rest never will: the sender's
+            // device stood still, or the line is longer now. Until the limit it
+            // may be the first of a burst. Then a block of silence more, now
+            // that there is silence anyway, instead of several later.
+            if (sl.waiting && sl.st == StreamState::playing && sl.extra < maxExtra(lead_.used) && leadSpent(sl)) {
+                if (double(now) < limit) return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(limit))));
+                blank(sl);
+                sl.stats.waitBlocks.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
             if (const U look = waitUntil(none, limit, now, sl.slackSince)) return look;
             sl.slackSince = 0;
             // Also while it comes back after an outage (dry): silent anyway, and
@@ -2353,6 +2363,13 @@ private:
     bool worthWaiting(const Slot& sl, int32_t seq) const noexcept {
         for (const auto& a : sl.asks) if (a.seq == seq && !a.done) return true;
         return mayAsk(sl, seq);
+    }
+    // BL-048, in a wait: even the newest block came after the tick that plays it was
+    // due. All that comes after it will, too, and be played from the lead, which is
+    // there for this worker's own delays.
+    bool leadSpent(Slot& sl) const noexcept {
+        const double blocks = std::floor(queued(sl) / double(cfg_.block) + 0.5);  // the resampler may hold a little of it
+        return blocks >= 1 && double(sl.lastArrivalUs) > tickDue(sl.k + sl.extra + U(blocks) - 1);
     }
     // The device gets a block without an original; the reserve is one larger.
     void blank(Slot& sl) noexcept {
@@ -2391,10 +2408,11 @@ private:
     }
     // What the frame queue holds beyond `lead`, with the device's largest
     // callback and one block of its lateness.
-    unsigned maxExtra() const noexcept {
+    // `more`: BL-048, blocks that only give the lead back.
+    unsigned maxExtra(unsigned more = 0) const noexcept {
         const U B = cfg_.block, callback = (std::max<U>(biggest_.load(std::memory_order_relaxed), 1) + B - 1) / B;
         const U holds = FrameQueue::slots - 2, used = lead_.used + callback;
-        return unsigned(std::min<U>(blocksOf(budget_.mostMs), holds > used ? holds - used : 0));
+        return unsigned(std::min<U>(blocksOf(budget_.mostMs) + more, holds > used ? holds - used : 0));
     }
     unsigned blocksOf(double ms) const noexcept { return (unsigned(ms * (rate_ > 0 ? rate_ : 48000.0) / 1000) + cfg_.block - 1) / cfg_.block; }
     unsigned floorExtra() const noexcept { return budget_.floorMs > 0 ? std::min(blocksOf(budget_.floorMs), maxExtra()) : 0; }
@@ -2957,7 +2975,7 @@ private:
         }
         if (behind) answered(sl, seq, taken);
         ++sl.arrived;
-        if (streamLog_) sl.lastArrivalUs = clock_.now(clock_.data);
+        if (streamLog_ || adaptive_) sl.lastArrivalUs = clock_.now(clock_.data);
         sl.stats.arrivals.fetch_add(1, std::memory_order_relaxed);
     }
     // ---- APR-005 (docs/RESEND_BL029.md 6): when to ask for a missing block
