@@ -128,6 +128,7 @@ struct Script {
     std::string name;
     Side a, b;
     U offsetUs{2667};  // B's device starts half a 256-frame period later
+    bool autoLead{true};  // P2Config::autoLead
     double seconds{18};
     std::function<void(double t, P2Engine& a, P2Engine& b, ManualDevice& da, ManualDevice& db)> event;
     std::function<void(ManualDevice& da, ManualDevice& db)> post;
@@ -240,6 +241,7 @@ static Run simulate(const Script& sc, bool verbose) {
     P2Config ca{}, cb{};
     ca.input = sc.a.input; ca.seed = 1001; ca.amp = sc.a.amp; ca.lead = sc.a.lead; ca.nominalTags = sc.a.nominalTags; ca.aooBufferMs = sc.a.aooMs;
     cb.input = sc.b.input; cb.seed = 2002; cb.amp = sc.b.amp; cb.lead = sc.b.lead; cb.nominalTags = sc.b.nominalTags; cb.aooBufferMs = sc.b.aooMs;
+    ca.autoLead = cb.autoLead = sc.autoLead;
     ca.recovery.resyncBlocks = sc.a.resync; cb.recovery.resyncBlocks = sc.b.resync;
     ca.recovery.resetOnResume = sc.a.resetOnResume; cb.recovery.resetOnResume = sc.b.resetOnResume;
     P2Engine a(da, ca, {nullptr, vclock}, {nullptr, vsleep});
@@ -437,8 +439,13 @@ int main(int argc, char** argv) {
     tests["wasapi480"] = [] {
         Script s = mk("wasapi480-lead2");
         s.a.sizes = s.b.sizes = {480};
+        s.autoLead = false;  // APR-010
         auto o = simulate(s, true);
         expect(o.missA > 1024 || o.missB > 1024, "wasapi480: lead 2 (448 frames ahead) cannot cover 480-frame callbacks (missing > 0, documented)");
+        Script u = mk("wasapi480-auto");
+        u.a.sizes = u.b.sizes = {480};
+        const auto q = simulate(u, true);
+        expect(clean(q.ab) && clean(q.ba) && q.missA <= 1024 && q.missB <= 1024, "wasapi480: opened with lead 3 by itself (missing only at start)");
         Script t = mk("wasapi480-lead3");
         t.a.sizes = t.b.sizes = {480};
         t.a.lead = t.b.lead = 3;

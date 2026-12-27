@@ -232,7 +232,7 @@ static void refused(const std::string& dir) {
     o.cfg.lead = 4;
     o.cfg.aooBufferMs = 5;
     std::atomic<char> key{0};
-    std::atomic<bool> told{false}, stayed{false}, served{false};
+    std::atomic<bool> told{false}, again{false}, silent{true}, served{false}, fitted{false};
     body::Host host;
     host.command = [&] { return key.exchange(0); };
     std::thread daw([&] {
@@ -240,8 +240,8 @@ static void refused(const std::string& dir) {
         br::SharedRegion map;
         if (map.open(o.shared)) {
             br::BridgeClient plugin(map.get(), 0xDA18);
-            const auto play = [&](int n, auto until, int most) {
-                if (!plugin.activate(48000, n, 2, true)) return false;
+            const auto play = [&](int n, auto until, int most, int announced = 0) {
+                if (!plugin.activate(48000, announced ? announced : n, 2, true)) return false;
                 std::vector<float> l(1024), rr(1024);
                 float* io[2]{l.data(), rr.data()};
                 U next = br::nowUs();
@@ -255,11 +255,22 @@ static void refused(const std::string& dir) {
                 return ok;
             };
             told = play(1024, [&] { return plugin.status().hostRefusal == std::uint32_t(br::Refusal::block); }, 250);
-            stayed = !play(1024, [&] { return plugin.status().serving; }, 50);  // activated again: tried again, once
+            bool tried = false;
+            again = play(1024, [&] {  // activated again, and Recover pressed all the time
+                plugin.requestRecover();
+                silent = silent && map.get()->hostOutputOn.load() == 0;
+                const auto st = plugin.status();  // the refusal before stays until it is tried again
+                tried |= st.serving;
+                return tried && !st.serving && st.hostRefusal == std::uint32_t(br::Refusal::block);
+            }, 250);
             plugin.deactivate();
             wait();
             served = play(256, [&] { return plugin.status().serving; }, 900);
-            for (int i = 0; i < 10; ++i) wait();
+            plugin.deactivate();
+            wait();
+            // Announces 1024 and sends 128, as some do: served, and with the lead for 128.
+            int whole = 0;
+            fitted = play(128, [&] { return plugin.status().serving && ++whole > 700; }, 3000, 1024);
             plugin.deactivate();
         }
         key = 'q';
@@ -275,11 +286,13 @@ static void refused(const std::string& dir) {
     std::ifstream in(file);
     const std::string all{std::istreambuf_iterator<char>(in), {}};
     std::size_t times = 0;
-    for (std::size_t at = all.find("NOT OPENED"); at != std::string::npos; at = all.find("NOT OPENED", at + 1)) ++times;
-    expect(told && stayed, "a block of 1024 is refused, and the plugin is told");
-    expect(times >= 1 && times <= 2, "tried once for each setting, not again and again");
+    for (std::size_t at = all.find("NOT SERVED"); at != std::string::npos; at = all.find("NOT SERVED", at + 1)) ++times;
+    expect(told && again, "a block of 1024 is refused, and the plugin is told");
+    expect(silent, "a Recover does not open the output before that");
+    expect(times == 2, "tried once for each setting, not again and again");
     expect(all.find("too many for block=64") != std::string::npos, "the log says what to change");
     expect(served && all.find("used=4 added_ms=0.00 reason=as_set device_buffer=256") != std::string::npos, "a smaller block is served");
+    expect(fitted && all.rfind("NOT SERVED") < all.rfind("lead set=4 used=4 added_ms=0.00 reason=as_set device_buffer=1024"), "a block that is only announced is no reason to refuse");
     if (failures) std::printf("%s\n", all.c_str());
     else std::remove(file.c_str());
 }

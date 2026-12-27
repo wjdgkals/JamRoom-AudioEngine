@@ -46,6 +46,7 @@ struct Negotiated {
     bool inputsClosed{};    // No input channel is active.
     int inputs{};           // 4.5.4b: active input channels.
     bool exactInputs{};     // 4.5.4b: exactly the requested input channels are active.
+    bool bufferIsMost{};    // APR-010: callbacks are at most `buffer` long, perhaps never as long (a DAW).
 };
 
 enum class FormatCheck { ok, inputs, channels, rate, buffer, rateMismatch, bufferMismatch };

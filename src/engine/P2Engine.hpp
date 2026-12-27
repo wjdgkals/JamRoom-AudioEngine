@@ -1335,7 +1335,7 @@ struct LeadInfo {
     enum class Why : std::uint8_t {
         asSet,     // P2Config::lead, which is enough (or P2Config::autoLead is off)
         callback,  // more, for the size of the device's callbacks
-        varying,   // more, since they came in several sizes when this device was open before
+        varying,   // more, for the callbacks this device made when it was open last (not all of its buffer's size)
         tooLong    // none is enough: not opened. A smaller device buffer or a larger P2Config::block
     };
     unsigned set{};       // P2Config::lead
@@ -1343,6 +1343,11 @@ struct LeadInfo {
     double addedMs{};     // of delay, by used - set
     Why why{Why::asSet};
     U callback{};         // the device's buffer (frames), 0: no device yet
+    // summary() only, 0: not called yet, or none is. What the callbacks since
+    // open ask for, at least `set`. Not `used`: restart() would use it. Before the
+    // first Recover an app can do that unheard (a DAW announces its largest block,
+    // not the one it sends).
+    unsigned enough{};
 };
 inline const char* leadWhyName(LeadInfo::Why w) noexcept {
     static const char* n[]{"as_set", "callback", "varying_callback", "too_long"};
@@ -1685,7 +1690,18 @@ public:
         c.id = id;
         c.explicitRecovery = true;
         c.safetyRevision = session_.revision();
+        if (unservable()) {  // APR-010: not opened over sound that has to go missing
+            Result r{};
+            r.command = c;
+            r.reason = Reason::outputUnavailable;
+            return r;
+        }
         return session_.submit(c);
+    }
+    // APR-010, owner: no lead is enough for the callbacks that came since open().
+    bool unservable() const noexcept {
+        const U largest = biggest_.load(std::memory_order_relaxed);
+        return cfg_.autoLead && largest && session_.state() == DeviceState::open && !leadFor(cfg_.block, largest, callbackGcd_.load(std::memory_order_relaxed), rate_, cfg_.rxPhase);
     }
     bool poll(Result& r) noexcept { return session_.poll(r); }
     bool enableSend() noexcept { return input_.enable(); }
@@ -1730,8 +1746,9 @@ public:
     // that are all multiples of `step` (one size: that size), or 0: none. Can
     // be asked before a device is open. A callback at p needs block b, which
     // begins at most largest - g after p, and tick b - lead makes it rxPhase of
-    // a block after its time. The rest has to cover what a worker wakes late:
-    // at least 1 ms, the least slackLimit() leaves as well.
+    // a block after its time. The rest covers what a worker wakes late: at
+    // least 1 ms, the least slackLimit() leaves as well. Whether that is enough
+    // on a real computer is not known (BL-201); blocks of 64 get no more.
     static unsigned leadFor(unsigned block, U largest, U step, double rate, double rxPhase = P2Config{}.rxPhase) noexcept {
         if (!block || !largest) return 1;
         const U g = std::gcd(step ? step : largest, U(block));
@@ -1781,6 +1798,7 @@ public:
             const unsigned lead = leadFor(cfg_.block, largest, callbackGcd_.load(std::memory_order_relaxed), rate_, cfg_.rxPhase);
             r.callbackTooLong = !lead || lead_.used < lead;
             r.leadNeeded = r.callbackTooLong ? lead : 0;
+            r.lead.enough = lead ? std::max(lead, cfg_.lead) : 0;
         }
         r.why = session_.endSinceOpen();
         if (state == DeviceState::faulted || r.fault != DeviceFault::none) {
@@ -1804,7 +1822,7 @@ public:
         // long as it was (docs/LIFECYCLE_BL022.md 6), unless opened again.
         const auto gap = session_.longGap();
         const bool behind = !cfg_.recovery.skipStall && anyone && gap.us > stuckUs && gap.agoUs < gap.us + stuckUs;
-        r.action = r.ownerLost ? Act::reopen : ready ? Act::recover : behind ? Act::reopen : Act::wait;
+        r.action = r.ownerLost || unservable() ? Act::reopen : ready ? Act::recover : behind ? Act::reopen : Act::wait;
         return r;
     }
 
@@ -4033,30 +4051,36 @@ private:
     // APR-010, owner, between the device's answer and its start: the lead for
     // it. False: none is enough. Callbacks are taken to have the size of the
     // buffer, as those of a sound card; what the same device (name, rate, buffer)
-    // did when it was open last is known better.
+    // did when it was open last is known better. Where the buffer is only an upper
+    // bound (a DAW), one too long for any lead is judged by what comes.
     static bool acceptThunk(void* p, const Negotiated& n) { return static_cast<P2Engine*>(p)->accept(n); }
     bool accept(const Negotiated& n) {
+        // How the device open last was called, that time only: one odd callback
+        // is forgotten after a session without. Another device: all of it.
+        if (const U largest = biggest_.load(std::memory_order_relaxed)) seen_.largest = largest, seen_.step = callbackGcd_.load(std::memory_order_relaxed);
+        biggest_.store(0, std::memory_order_relaxed);
+        callbackGcd_.store(0, std::memory_order_relaxed);
         const U buffer = U(n.buffer);
-        const bool same = seen_.buffer == n.buffer && seen_.rate == n.rate && seen_.output == request_.output;
-        if (!same) seen_.step = 0;
-        else if (const U g = callbackGcd_.load(std::memory_order_relaxed)) seen_.step = std::gcd(seen_.step, g);
-        callbackGcd_.store(0, std::memory_order_relaxed);  // told: not for another device, too
-        seen_.buffer = n.buffer;
-        seen_.rate = n.rate;
-        seen_.output = request_.output;
         lead_.callback = buffer;
-        if (!cfg_.autoLead) return true;
-        const unsigned plain = leadFor(cfg_.block, buffer, buffer, n.rate, cfg_.rxPhase);
-        const unsigned need = leadFor(cfg_.block, buffer, std::gcd(buffer, seen_.step), n.rate, cfg_.rxPhase);
-        if (!need) {
-            lead_.used = 0;
-            lead_.why = LeadInfo::Why::tooLong;
-            return false;
+        const bool known = seen_.largest && seen_.buffer == n.buffer && seen_.rate == n.rate && seen_.output == request_.output;
+        if (cfg_.autoLead) {
+            const unsigned plain = leadFor(cfg_.block, buffer, buffer, n.rate, cfg_.rxPhase);
+            unsigned need = known ? leadFor(cfg_.block, seen_.largest, seen_.step, n.rate, cfg_.rxPhase) : plain;
+            if (!need && !plain && !n.bufferIsMost) {
+                lead_.used = 0;
+                lead_.why = LeadInfo::Why::tooLong;
+                return false;  // what is known of the last device stays
+            }
+            // Perhaps not as bad as announced, or as last time: opened, and its
+            // callbacks decide whether there can be a Recover (submitRecover).
+            if (!need) need = std::max(plain, 1u);
+            if (need > cfg_.lead) {
+                lead_.used = need;
+                lead_.why = known && need != plain ? LeadInfo::Why::varying : LeadInfo::Why::callback;
+                lead_.addedMs = double((need - cfg_.lead) * cfg_.block) * 1000 / n.rate;
+            }
         }
-        if (need <= cfg_.lead) return true;
-        lead_.used = need;
-        lead_.why = plain < need ? LeadInfo::Why::varying : LeadInfo::Why::callback;
-        lead_.addedMs = double((need - cfg_.lead) * cfg_.block) * 1000 / n.rate;
+        if (!known) seen_ = {request_.output, n.buffer, n.rate, 0, 0};
         return true;
     }
     static void resetThunk(void* p) noexcept { static_cast<P2Engine*>(p)->resetDevice(); }
@@ -4112,7 +4136,7 @@ private:
     // reset: the deadlines would stay those of a larger buffer used before.
     std::atomic<U> biggest_{0};
     LeadInfo lead_{};  // owner, written while nothing runs
-    struct { std::string output; int buffer{}; double rate{}; U step{}; } seen_{};  // APR-010: the device open last
+    struct { std::string output; int buffer{}; double rate{}; U step{}, largest{}; } seen_{};  // APR-010: the device open last
     U synthFrame_{};
     // APR-006: frames at the end of the last callback in which nobody played,
     // after somebody did; frames of it that were concealment alone (a hold).

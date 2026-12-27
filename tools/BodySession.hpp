@@ -157,6 +157,7 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
     float statusPeak = 0;
     std::string tooLong;  // BL-041: as told
     U refusedEpoch = 0;   // APR-010: the DAW's setting that is too long for any lead. Not tried again until it changes
+    U resizedEpoch = 0;   // the one that was opened again for its real blocks
     const auto counters = [&] {
         const auto& d = bridge.dawCalls();
         Counters c;
@@ -294,6 +295,31 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
             }
         } else {
             a.heartbeat();
+            const auto say = a.summary();
+            // APR-010: what the DAW announces need not be what it sends. Before the
+            // first Recover its real blocks can still be taken into account.
+            const U epoch = region.pluginEpoch.load(std::memory_order_acquire);
+            const bool never = a.unservable();
+            const bool other = epoch != resizedEpoch && say.lead.enough && say.lead.enough != say.lead.used && say.why == OutputEnd::none && !recoverId;
+            if (o.cfg.autoLead && say.output == EngineSummary::Output::locked && t - sessionSince > 0.5 && (never || other)) {
+                resizedEpoch = epoch;  // once for each setting
+                log.line("BODY t=%.1f the DAW sends %llu frames at once at most, announced %llu: %s\n", t, ull(a.largestCallback()), ull(say.lead.callback),
+                         !never ? "opened again for that" : ("NOT SERVED, too many for block=" + std::to_string(o.cfg.block) + ". Use a smaller DAW block or a larger block").c_str());
+                a.close();
+                account(double(steadyUs(nullptr) - t0) / 1e6);
+                sessionEnded(t, never ? "not_served" : "resized");
+                aOpen = aHears = false;
+                bApplied = false;
+                seen = {};
+                aAppliedSeen = false;
+                recoverId = 0;
+                if (never) {
+                    refusedEpoch = epoch;
+                    bridge.refuseBlock();
+                    ++now.refused;
+                }
+                continue;
+            }
             if (const auto w = silence::callbackText(a, a.summary()); !w.empty() && w != tooLong) log.line("BODY t=%.1f %s\n", t, (tooLong = w).c_str());
             if (a.service() == DeviceState::faulted) {
                 const auto f = a.session().fault();

@@ -281,7 +281,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               drift-plain drift-adapt drift-conceal drift-stereo drift-sinc drift-all drift-reopen drift-bursts-128 drift-bursts-64 drift-callbacks-256 drift-callbacks-128 uneven-callbacks-256 uneven-callbacks-128 drift-calms headroom-policy
               drift-blocks-64-256 drift-blocks-128-256 drift-blocks-64-128 drift-blocks-256-128  # APR-008
               overrun-late-128 overrun-late-64 overrun-stall-128 overrun-stall-64  # BL-040
-              autolead-same-256 autolead-same-128 autolead-same-64 autolead-long-256 autolead-long-128 autolead-long-64 autolead-vary-256 autolead-vary-128 autolead-vary-64 autolead-reopen-256 autolead-reopen-128 autolead-reopen-64 autolead-daw-256 autolead-daw-128 autolead-daw-64 autolead-refused  # APR-010
+              autolead-same-256 autolead-same-128 autolead-same-64 autolead-long-256 autolead-long-128 autolead-long-64 autolead-vary-256 autolead-vary-128 autolead-vary-64 autolead-reopen-256 autolead-reopen-128 autolead-reopen-64 autolead-daw-256 autolead-daw-128 autolead-daw-64 autolead-announced-256 autolead-announced-128 autolead-announced-64 autolead-odd-256 autolead-odd-128 autolead-odd-64 autolead-rough-256 autolead-rough-128 autolead-rough-64 autolead-queue autolead-refused  # APR-010
               callback-long-256 callback-long-128 callback-long-64  # BL-041
               life-stall-policy-256 life-stall-policy-128 life-stall-policy-64  # APR-009
               summary-256 summary-128 summary-64 summary-device-256 summary-device-128 summary-device-64

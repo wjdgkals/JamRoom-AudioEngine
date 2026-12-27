@@ -252,6 +252,7 @@ public:
         actual = {double(rate), int(maxBlock), 2, true, req.inputs == 0};
         actual.inputs = req.inputs;
         actual.exactInputs = true;
+        actual.bufferIsMost = true;  // what the DAW announces
         first_ = true;
         nextDueUs_ = 0;
         pastN_ = 0;
