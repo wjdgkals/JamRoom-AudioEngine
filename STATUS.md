@@ -16,7 +16,7 @@
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | Development Strategy V3(D-029) + **2026-12-25 우선순위 조정(D-040, D-041)**: Phase C·D 연계, 예방과 복구의 분리, BL-010 앞당김. 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md` 3.2–3.3절, 순서 `ROADMAP.md` 3절 |
 | 진행 단계 | **Phase C·D 연계 개발 중.** Phase A의 BL-028은 분류 완료. Phase B 구현 완료. 완료: BL-010 R1, BL-013 C1, BL-029(APR-005로 기본 적용). 128·64 브릿지 언더런은 미해결이고 최적화는 실제 장치 측정 뒤로 보류(BL-002) |
-| 현재 작업 | BL-044(지연을 빼는 동안의 여유 보고, 측정 결함, Level 2). 구현·로컬 검증 완료, CI 나머지 확인 중. BL-043은 완료 |
+| 현재 작업 | BL-045(앱이 쓸 Windows 작업자 설정, Level 2) 진행. BL-044는 CI 나머지 확인 중 |
 | 다음 작업 | CI 반영(BL-044 완료 처리) → `BACKLOG.md`에서 선정. 남은 자율 항목은 대부분 실제 장치·회선(BL-201–203)이나 승인을 기다린다. 기준선 승격은 BL-038의 미해결 조건을 적은 채 할 수 있는지 사용자 판단을 받는다. 다른 기본값 변경은 두 컴퓨터 비교(`docs/OPTIONS_BL023.md` 5절) 뒤 |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032·D-037·D-046, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 **모드 5**(APR-008, D-074. 되돌리기 `occ=3`), `txLateBlocks`=리드, `steadyRefill` 켬, `aooResendLimit=-2`, **`autoLead` 켬**(APR-010, D-093. 되돌리기 `autolead=0`). `supplyHoldMs` 0, `trimStart`·`slackPerPeer` 꺼짐 |
 | 미해결 문제 | 두 컴퓨터의 시계 차이로 인한 끊김(BL-004)은 기본값에서 해결(가상, 실제 두 컴퓨터 확인 전), **실제 데이터 부족 한 번이 Recover까지의 무음이 되는 문제**(2명 128에서 불규칙 지각 최대 16 ms면 8/8 잠김. BL-013, BL-010), 공유 실행기에서 콜백이 마감을 넘기면 잠김(BL-028, 분류 완료·회귀 근거 없음, 선점 원인은 실제 장치에서 확인), 128·64 브릿지 언더런(BL-002, 보류·미해결), 128 장시간 지연 변화(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
@@ -24,12 +24,12 @@
 ## 현재 작업
 
 ```
-id: BL-044 남는 지연을 빼는 동안 여유 보고가 틀림(Level 2, 측정 결함, 소리 불변)
-why: 이미 빠져나간 지연까지 계속 빼서 여유가 최대 21 ms 낮게, 권장 버퍼가 최대 4블록 크게 나옴(가상)
-done_when: 빼는 동안 보고된 여유가 1블록 이내, 권장값 확인, 소리 불변, 회귀·새니타이저, CI
-checkpoint: a66e9a7에서 구현, margin-drain-* 3개(수정 전 실패, 후 통과). CI의 build-test를 둘로 나눔(70668df, 각 17·24분에 성공)
-verified: 로컬 결정적 623/623(장시간 clock-hour 제외), 실시간 19/19. 수정 전 엔진과 시험 77개(adapt, policy, candidate, drift, mixed 등)의 출력이 모두 같음. 관련 시험 6개 ASan/UBSan·TSan 보고 0
-next_command: 아래 진행 중 CI의 나머지 결과 확인. 성공이면 BL-044 완료 처리
+id: BL-045 앱이 엔진을 쓸 때 Windows 작업자 설정이 빠짐(Level 2, 통합 결함, 엔진 소리 불변)
+why: 1 ms 타이머, 정밀 대기, MMCSS가 시험 도구(tools/)에만 있고 docs/INTEGRATION.md에 없다. 안내대로 만든 앱은 Windows에서 작업자가 최대 한 타이머 틱(약 15.6 ms) 늦게 깰 수 있다(코드로 확인, Windows에서 잴 것)
+class: 수신·송신 작업자 지연(장치·네트워크 문제 아님)
+done_when: 제품용 한 곳(platform/windows)에 모음, 도구도 같은 것을 씀, 안내 문서, Windows 시험이 기본 대기와 비교해 늦음을 잼, 회귀, CI
+checkpoint: 선정(run-20261227-1657). BL-044의 CI 나머지는 아래 표
+next_command: platform/windows/EngineHost.hpp 작성
 baseline: b640865 유지
 open: 실제 장치·DAW·인터넷 미확인(BL-201–203). BL-104, APR-009, BL-038의 미해결 ②③④는 그대로
 ```
