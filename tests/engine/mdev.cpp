@@ -6832,6 +6832,44 @@ int main(int argc, char** argv) {
             return true;
         }
     };
+    // BL-040: a burst on an uneven path filled AOO's queue, and it dropped all of it,
+    // 10 to 13 blocks: an interruption with the sound already there. The seeds are
+    // some where that happened. With `stall` the listener's device stands still, too:
+    // then what nobody needs any more has to go, but not the rest.
+    for (const auto& [block, stall] : {std::pair<unsigned, bool>{128, false}, {64, false}, {128, true}, {64, true}})
+        tests[std::string("overrun-") + (stall ? "stall-" : "late-") + std::to_string(block)] = [hostRun, hostLine, block = block, stall = stall] {
+            Way w;
+            w.most = stall ? 14 : block == 128 ? 25 : 20;
+            w.n = !stall && block == 128 ? 2000006 : 0;
+            U gaps = 0, lost = 0;
+            const auto b = hostRun(block, 5, stall ? 30 : 60, stall ? 70 : block == 128 ? 300 : 200, 500, 0, 0, [&](Sim& s) {
+                s.p[0].eng->setRxFault({&w, &Way::verdict, nullptr, &Way::release});
+                if (stall) { s.p[0].dev->stallMode = 2; for (const double at : {30.0, 40.0}) s.p[0].dev->stalls.push_back({at, block == 128 ? 45.0 : 22.0}); }
+            }, [&](double t, Sim& m) { if (t < 9) { gaps = m.p[0].eng->peerStats(0).gaps; lost = m.p[0].eng->peerStats(0).aooLost; } });  // before Recover: not heard
+            const std::string n = std::string("overrun-") + (stall ? "stall " : "late ") + std::to_string(block) + ": ";
+            hostLine(n, b);
+            const auto& p = b.s->p[0].eng->peerStats(0);
+            std::printf("INFO %slost %llu blocks, %llu of them cut out\n", n.c_str(), (unsigned long long)(p.aooLost - lost), (unsigned long long)p.overrunCut.load());
+            expect(b.gaps == gaps && b.ends == 0, n + "no interruption, never locked");
+            if (stall) expect(p.overrunCut > 0 && b.end <= b.before + long(3 * block), n + "what is not needed goes, the delay does not stay");
+            else expect(p.aooLost == lost, n + "nothing that came was dropped");
+        };
+    // Research, not in CTest: a listener whose path is uneven (E: B block, O mode, MS most,
+    // Q ppm, N seed, FROM s when it begins, S s in all, HOLD ms, STALL ms of the listener's device, twice).
+    tests["overrun-look"] = [hostRun, hostLine] {
+        const auto env = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
+        Way w;
+        const double most = env("MS", 25), from = env("FROM", 0);
+        w.most = from > 0 ? 0.2 : most;
+        w.n = U(env("N", 0)) * 1000003;
+        U gaps = 0;
+        const auto b = hostRun(unsigned(env("B", 128)), int(env("O", 5)), env("Q", 60), env("S", 300), env("HOLD", 500), 0, 0, [&w](Sim& s) { s.p[0].eng->setRxFault({&w, &Way::verdict, nullptr, &Way::release});
+                                   if (const char* v = std::getenv("STALL")) { s.p[0].dev->stallMode = 2; for (const double at : {30.0, 40.0}) s.p[0].dev->stalls.push_back({at, std::atof(v)}); } },
+                               [&](double t, Sim& m) { if (t < 9) gaps = m.p[0].eng->peerStats(0).gaps; if (from > 0 && t >= from) w.most = most; });
+        hostLine("overrun-look: ", b);
+        const auto& p = b.s->p[0].eng->peerStats(0);
+        std::printf("RESULT gaps %llu ends %llu lost %llu trimmed %llu end %ld most %ld\n", (unsigned long long)(b.gaps - gaps), (unsigned long long)b.ends, (unsigned long long)p.aooLost.load(), (unsigned long long)p.overrunCut.load(), b.end, b.most);
+    };
     // Found by review (APR-008): each block 0 to 25 ms late at random, the queue on
     // the rise. The largest burst raised the goal, for good; then AOO's queue had no
     // room for the next one and dropped everything in it: 5 interruptions, none with mode 3.
@@ -8476,7 +8514,7 @@ int main(int argc, char** argv) {
             const auto off = shortRun(c);
             c.skip = true;
             const auto on = shortRun(c);
-            expect(on.open && on.ends == 0 && on.heard && on.old <= off.old && on.silent * 2 < off.silent, "life-short-workers " + b + ": goes on by itself, silent less than half as long as without it");
+            expect(on.open && on.ends == 0 && on.heard && on.old <= off.old && (on.silent == 0 || on.silent * 2 < off.silent), "life-short-workers " + b + ": goes on by itself, never silent or less than half as long as without it");  // BL-040: at 256 neither is any more
         };
     }
     // Research, not in CTest: how that compares; callbacks of other sizes. Then B block, M mode, SKIP.

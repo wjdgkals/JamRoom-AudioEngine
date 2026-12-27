@@ -4,7 +4,7 @@
 // audio device. The second one starts later, goes away and comes back as a new
 // engine on the same ports, while the first goes on.
 //
-//   remote_test late|restart|strangers|ports|clock|messages|hostile|cut|garbled|greedy|jump|formats
+//   remote_test late|restart|strangers|ports|clock|messages|hostile|cut|garbled|greedy|jump|formats|overrun|stale|bursts
 #include "PairSession.hpp"
 
 #include <cmath>
@@ -830,6 +830,164 @@ static void formats() {
     }
 }
 
+// BL-040: more blocks at once than AOO's queue took (10 here). It dropped them all.
+// Each block has a level of its own, one step above the one before.
+static void overrun() {
+    for (const int channels : {1, 2})
+        for (const int ask : {-2, -1, 0, 4}) {  // -2: nobody to ask
+            const std::string n = "overrun, " + std::to_string(channels) + " ch, " + (ask == -2 ? std::string("no hook") : "surplus " + std::to_string(ask)) + ": ";
+            struct Asked { int answer, calls, cuts; } asked{ask, 0, 0};
+            const JamroomResend hooks{&asked, [](void*, std::int32_t) noexcept { return true; }, [](void*, std::int32_t) noexcept {}, 0,
+                                      [](void* d, float fill) noexcept {
+                                          auto& x = *static_cast<Asked*>(d);
+                                          ++x.calls;
+                                          const int now = fill > 4.f ? x.answer : 0;
+                                          if (now > 0) x.answer = 0;  // that much, once
+                                          return x.answer < 0 ? x.answer : now;
+                                      },
+                                      [](void* d) noexcept { ++static_cast<Asked*>(d)->cuts; }};
+            Listener k;
+            const int size = Listener::whole * channels;
+            int seq = 0;
+            const auto give = [&](int blocks) {
+                if (ask != -2) jamroom_aoo_resend(&hooks);
+                for (; blocks > 0; --blocks) {
+                    ++seq;
+                    std::string pcm;
+                    for (int i = 0; i < Listener::B; ++i) { pcm.append(2, char(seq)); if (channels == 2) pcm.append(2, char(127 - seq)); }
+                    Osc m;
+                    m.address = "/aoo/sink/1/data";
+                    (void)k.give(m.i(7).i(5).i(seq).d(48000).i(0).i(size).i(1).i(0).b(pcm).text());
+                }
+                jamroom_aoo_resend(nullptr);
+            };
+            Osc f;
+            f.address = "/aoo/sink/1/format";
+            (void)k.give(f.i(7).i(0x02000000).i(5).i(channels).i(48000).i(Listener::B).s("pcm").b(Osc::be(0, 4)).text());
+            const float level = 257.f / 32768;
+            float last = 0, most = 0, least = 1e9f;  // steps from sample to sample
+            int silent = 0;
+            const auto play = [&](bool look) {
+                (void)k.peak();
+                for (int i = 0; i < Listener::B; ++i) {
+                    const float l = k.l[std::size_t(i)], r = k.r[std::size_t(i)];
+                    if (look) {
+                        most = std::max(most, std::fabs(l - last));
+                        least = std::min(least, l - last);
+                        silent += l < level / 2;
+                        if (channels == 2 && std::fabs(l + r - 127 * level) > level / 4) silent += 1000;
+                    }
+                    last = l;
+                }
+            };
+            for (int i = 0; i < 12; ++i) { give(1); play(false); }
+            give(13);  // 2 in the audio queue, 10 fit, one more
+            for (int i = 0; i < 24; ++i) { give(1); play(true); }
+            std::printf("INFO %sasked %d times, %d cut; largest step %.2f levels, silent %d samples\n", n.c_str(), asked.calls, asked.cuts, double(most / level), silent);
+            if (ask < 0) {
+                expect(most > 9 * level && asked.cuts == 0, n + "AOO's own rule: all that had come is gone, with a step");
+                continue;
+            }
+            expect(asked.calls > 0 && asked.cuts == ask, n + "what is not needed goes, no more");
+            expect(silent == 0 && least > -level / 8 && most < 1.2f * level, n + "never silent, no step in the sound");
+            // Far more than it may grow to, 20 blocks and 2 in the audio queue: AOO's rule in the end.
+            give(40);
+            for (int i = 0; i < 6; ++i) { give(1); play(false); }
+            expect(last > level * float(seq - 24), n + "it does not grow without end, and it plays on");
+        }
+}
+
+// BL-040, found by review: the queue has grown, a block is missing in front, and it
+// comes just when something is dropped. It stayed there, before what had to be
+// played next: silence for as long as the queue is, with all of it in there.
+static void stale() {
+    for (const int limit : {0, 5})
+        for (const int answer : {0, 2, -1}) {
+            int now = 0;
+            const JamroomResend hooks{&now, [](void*, std::int32_t) noexcept { return true; }, [](void*, std::int32_t) noexcept {}, 0,
+                                      [](void* d, float) noexcept { return *static_cast<int*>(d); }, [](void*) noexcept {}};
+            Listener k;
+            const std::int32_t most = limit;
+            aoo_sink_set_option(k.s, aoo_opt_resend_limit, const_cast<std::int32_t*>(&most), sizeof most);
+            (void)k.give(Listener::format(5));
+            jamroom_aoo_resend(&hooks);
+            const auto one = [&](int q) { (void)k.give(Listener::data(5, q, char(q))); };
+            for (int q = 1; q <= 12; ++q) { one(q); (void)k.peak(); }
+            for (int q = 13; q <= 30; ++q) if (q != 15) one(q);
+            now = answer;
+            one(15);
+            now = 0;
+            int silent = 0, heard = 0, last = 0;
+            bool back = false;
+            for (int q = 31; q <= 50; ++q) {
+                (void)k.peak();
+                const int level = int(std::lround(k.l[200] * 32768 / 257));
+                silent += level == 0;
+                heard += level > last;
+                back |= level && level < last;
+                if (level) last = level;
+                one(q);
+            }
+            jamroom_aoo_resend(nullptr);
+            std::printf("INFO stale, resend %d, surplus %d: %d blocks heard, %d silent, last %d\n", limit, answer, heard, silent, last);
+            expect(silent <= 1 && !back && heard >= 16, "stale, resend " + std::to_string(limit) + ", surplus " + std::to_string(answer) + ": what is there is played, in order");
+        }
+}
+// The same at random: bursts, loss, blocks late or in two parts, jumps, resets. Never
+// more silence than with AOO's own rule (nor, with sanitizers and asserts, an error).
+static void bursts() {
+    long own = 0;
+    for (int mode = 0; mode < 3; ++mode) {  // surplus -1, 0, anything
+        long silent = 0, heard = 0, cuts = 0;
+        for (unsigned seed = 0; seed < 300; ++seed) {
+            std::mt19937 rng(seed);
+            struct X { std::mt19937 rng; long* cuts; int mode; } x{std::mt19937(seed + 1), &cuts, mode};
+            const JamroomResend hooks{&x, [](void*, std::int32_t) noexcept { return true; }, [](void*, std::int32_t) noexcept {}, 0,
+                                      [](void* d, float) noexcept { auto& y = *static_cast<X*>(d); return y.mode < 2 ? y.mode - 1 : int(y.rng() % 40) / 4 - 1; },
+                                      [](void* d) noexcept { ++*static_cast<X*>(d)->cuts; }};
+            Listener k;
+            std::int32_t limit = seed % 2 ? 5 : 0;
+            aoo_sink_set_option(k.s, aoo_opt_resend_limit, &limit, sizeof limit);
+            (void)k.give(Listener::format(5));
+            struct Later { int at; std::string m; };
+            std::vector<Later> later;
+            const unsigned loss = seed % 5 * 3;  // percent
+            int seq = 0;
+            jamroom_aoo_resend(&hooks);
+            for (int step = 0; step < 300; ++step) {
+                const int burst = rng() % 12 == 0 ? int(rng() % 26) : int(rng() % 3);
+                for (int i = 0; i < burst; ++i) {
+                    ++seq;
+                    if (rng() % 300 == 0) seq += int(rng() % 30);
+                    const int parts = seed % 3 == 0 ? 2 : 1, v = seq * 3 + 200;
+                    for (int part = 0; part < parts; ++part) {
+                        std::string pcm;
+                        for (int j = 0; j < Listener::B / parts; ++j) { pcm.push_back(char(v >> 8)); pcm.push_back(char(v)); }
+                        Osc m;
+                        m.address = "/aoo/sink/1/data";
+                        const auto text = m.i(7).i(5).i(seq).d(48000).i(0).i(Listener::whole).i(parts).i(part).b(pcm).text();
+                        if (rng() % 100 >= loss) (void)k.give(text);
+                        else if (rng() % 2) later.push_back({step + 1 + int(rng() % 14), text});
+                    }
+                }
+                for (std::size_t i = 0; i < later.size();)
+                    if (later[i].at <= step) { (void)k.give(later[i].m); later.erase(later.begin() + long(i)); }
+                    else ++i;
+                for (int q = seq > 4 ? (rng() % 15 == 0 ? 0 : burst > 5 ? 5 : 1) : 0; q > 0; --q) {
+                    (void)k.peak();
+                    ++(k.l[128] * 32768 < 100 ? silent : heard);
+                }
+                if (rng() % 500 == 0) aoo_sink_reset(k.s);
+                (void)aoo_sink_send(k.s);
+            }
+            jamroom_aoo_resend(nullptr);
+        }
+        std::printf("INFO bursts, surplus %s: %ld blocks heard, %ld silent, %ld cut\n", mode == 0 ? "-1" : mode == 1 ? "0" : "any", heard, silent, cuts);
+        if (mode == 0) own = silent;
+        expect(heard > silent && silent <= own && (cuts > 0) == (mode == 2), std::string("bursts, surplus ") + (mode == 0 ? "-1" : mode == 1 ? "0" : "any") + ": it plays on, no more silence than with AOO's own rule");
+    }
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     WSADATA wsa{};
@@ -850,6 +1008,9 @@ int main(int argc, char** argv) {
     else if (s == "greedy") greedy();
     else if (s == "jump") jump();
     else if (s == "formats") formats();
+    else if (s == "overrun") overrun();
+    else if (s == "stale") stale();
+    else if (s == "bursts") bursts();
     else return 2;
     std::printf("SUMMARY failures=%d\n", failures);
     return failures ? 1 : 0;

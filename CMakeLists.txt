@@ -213,7 +213,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_executable(remote_test tests/engine/remote_test.cpp)
     target_link_libraries(remote_test PRIVATE jae_engine)
     target_compile_options(remote_test PRIVATE ${jae_warnings})
-    foreach(s late restart strangers ports clock messages hostile cut garbled greedy jump formats)
+    foreach(s late restart strangers ports clock messages hostile cut garbled greedy jump formats overrun stale bursts)
         add_test(NAME engine_remote_${s} COMMAND remote_test ${s})
         set_tests_properties(engine_remote_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()
@@ -280,6 +280,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               pair-callbacks-256 pair-callbacks-128 pair-callbacks-64 pair-resend pair-rough pair-late pair-rates pair-advice pair-change pair-start  # BL-037
               drift-plain drift-adapt drift-conceal drift-stereo drift-sinc drift-all drift-reopen drift-bursts-128 drift-bursts-64 headroom-policy
               drift-blocks-64-256 drift-blocks-128-256 drift-blocks-64-128 drift-blocks-256-128  # APR-008
+              overrun-late-128 overrun-late-64 overrun-stall-128 overrun-stall-64  # BL-040
               life-stall-policy-256 life-stall-policy-128 life-stall-policy-64  # APR-009
               summary-256 summary-128 summary-64 summary-device-256 summary-device-128 summary-device-64
               summary-waiting-256 summary-waiting-128 summary-waiting-64  # BL-023

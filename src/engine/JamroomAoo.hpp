@@ -28,6 +28,11 @@ struct JamroomResend {
     bool (*may)(void* data, std::int32_t sequence) noexcept {};
     void (*asked)(void* data, std::int32_t sequence) noexcept {};
     int after{};  // BL-013 C4: asked for once so many frames wait behind it, 1 to 3 blocks (0: AOO's own rule, 3 blocks)
+    // BL-040: AOO's queue is full (`fill`: aoo_opt_buffer_fill_ratio). How many blocks
+    // are queued beyond what the stream needs, and one of them was dropped. Below 0:
+    // not known, AOO's own rule (all are dropped).
+    int (*surplus)(void* data, float fill) noexcept {};
+    void (*cut)(void* data) noexcept {};
 };
 // The hooks for this thread (nullptr: none, AOO's own behaviour).
 void jamroom_aoo_resend(const JamroomResend* hooks) noexcept;

@@ -131,6 +131,14 @@
 # by default). BL-034: it does not read the frame that has not come yet, and the
 # channels of blocks of an odd size keep their places.
 #
+# BL-040, sink.cpp and sink.hpp: with the block queue full of blocks that can be
+# played, AOO emptied it, all of them, and padded with zeros. The caller may set
+# JamroomResend::surplus: it says how many blocks are queued beyond what the stream
+# needs. Those are dropped, oldest first, and what was to come next is cross-faded
+# into what comes instead; if there are none, the queue may grow, to twice its size.
+# Below 0, or none set: AOO's rule, at the size it had. What counts as a gap of the
+# stream is measured with that size, too.
+#
 # The fetched tree stays as verified by its manifest; the patched copy of
 # source.cpp is written to the build tree and compiled instead. The
 # configure fails if the original text is not found exactly once.
@@ -296,7 +304,8 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     jae_aoo_replace("            // push nominal samplerate + default channel (0)\n            block_info i;\n            i.sr = decoder_->samplerate();\n            i.channel = 0;" "            // push nominal samplerate + default channel (0)\n            block_info i;\n            i.sr = decoder_->samplerate();\n            i.channel = jamroomMark; // JamRoom APR-006")
     # The overrun path counted the queue after emptying it: no loss was reported.
     jae_aoo_replace("                blockqueue_.clear();\n                ack_list_.clear();\n"
-                    "                streamstate_.add_lost(blockqueue_.size()); // JamRoom APR-005\n                blockqueue_.clear();\n                ack_list_.clear();\n")
+                    "                streamstate_.add_lost(blockqueue_.size()); // JamRoom APR-005\n                jamroomFade_ = jamroomWide_ = false; // BL-040\n                blockqueue_.clear();\n                ack_list_.clear();\n")
+    jae_aoo_replace("        // clear the block queue and fill audio buffer with zeros.\n        blockqueue_.clear();" "        // clear the block queue and fill audio buffer with zeros.\n        jamroomFade_ = jamroomWide_ = false; // JamRoom BL-040\n        blockqueue_.clear();")
     jae_aoo_replace("        // buffer ran out -> push \"stop\" event\n" "        if (jamroomAttempt) return false; // JamRoom BL-013\n        // buffer ran out -> push \"stop\" event\n")
     jae_aoo_replace("    double error;\n    auto state = timer_.update(t, error);\n    \n   \n    if (state == timer::state::reset){"
                     "    double error;\n    auto state = jamroomAgain ? timer::state::ok : timer_.update(t, error); // JamRoom BL-013\n    if (jamroomAgain) {} else if (state == timer::state::reset){")
@@ -304,7 +313,7 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     # BL-032: what a peer sends is checked before anything is made of it.
     jae_aoo_replace("        LOG_WARNING(\"bad ID for \" << AOO_MSG_FORMAT << \" message\");\n        return 0;\n    }\n"
                     "        LOG_WARNING(\"bad ID for \" << AOO_MSG_FORMAT << \" message\");\n        return 0;\n    }\n    if (!jamroomFormatOk(f, (const char *)settings, size)) return 0; // JamRoom BL-032\n")
-    jae_aoo_replace("bool large_gap = newest_ > 0 && diff > blockqueue_.capacity();" "bool large_gap = diff > blockqueue_.capacity(); // JamRoom BL-032")
+    jae_aoo_replace("bool large_gap = newest_ > 0 && diff > blockqueue_.capacity();" "bool large_gap = diff > jamroomCap_; // JamRoom BL-032")
     jae_aoo_replace("    if (!src){\n        // not found - add new source\n"
                     "    if (!src){\n        if (!jamroomRoomForSource(sources_)) return 0; // JamRoom BL-032\n        // not found - add new source\n")
     jae_aoo_replace("    } else {\n        // discard data message, add source and request format!\n"
@@ -315,7 +324,48 @@ function(jae_aoo_patched_sink aoo_dir out_var)
                     "    unique_lock lock(mutex_);\n\n    if (decoder_ && salt == salt_) return 1; // JamRoom BL-032: this stream has begun\n    if (!jamroomFormats_.may(s.elapsed_time())) return 0;\n    salt_ = salt;\n")
     jae_aoo_replace("    if (next_ < 0){\n        next_ = d.sequence;" "    if (!jamroomPacketOk(*decoder_, d)) return 0; // JamRoom BL-032\n\n    if (next_ < 0){\n        next_ = d.sequence;")
     jae_aoo_replace("decoder_->samplerate(), s.samplerate(), decoder_->nchannels());" "decoder_->samplerate(), s.samplerate(), decoder_->nchannels(), jamroomSinc); // JamRoom BL-016")
-    jae_aoo_replace("blockqueue_.resize(nbuffers + 8);" "blockqueue_.resize(nbuffers + 8 + jamroomRoomOf((double)s.blocksize() * decoder_->samplerate() / s.samplerate() / decoder_->blocksize())); // JamRoom BL-013:")
+    # BL-040: room beyond what makes AOO empty it.
+    jae_aoo_replace("        blockqueue_.resize(nbuffers + 8);" "        jamroomCap_ = nbuffers + 8 + jamroomRoomOf((double)s.blocksize() * decoder_->samplerate() / s.samplerate() / decoder_->blocksize()); // JamRoom BL-013
+        blockqueue_.resize(2 * jamroomCap_); // JamRoom BL-040
+        jamroomTail_.resize(nsamples);
+        jamroomFade_ = jamroomWide_ = false;")
+    jae_aoo_replace("        if (blockqueue_.full()){\n" "        // JamRoom BL-040: what is not needed goes, no more
+        bool jamroomFits = blockqueue_.size() < jamroomCap_;
+        if (!jamroomFits && jamroomHooks && jamroomHooks->surplus){
+            float fill;
+            get_buffer_fill_ratio(fill);
+            int32_t cut = jamroomHooks->surplus(jamroomHooks->data, fill);
+            const bool known = cut >= 0;
+            while (cut > 0 && blockqueue_.size() > 1 && blockqueue_.front().sequence == next_ && blockqueue_.front().complete()){
+                if (!jamroomFade_ && decoder_->decode(blockqueue_.front().data(), blockqueue_.front().size(), jamroomTail_.data(), (int32_t)jamroomTail_.size()) >= 0)
+                    jamroomFade_ = true;
+                ack_list_.remove(next_++);
+                blockqueue_.pop_front();
+                streamstate_.add_lost(1);
+                jamroomHooks->cut(jamroomHooks->data);
+                --cut;
+                jamroomFits = true;
+            }
+            if (known && !blockqueue_.full()) jamroomFits = true; // also if the front is missing: nothing good is dropped for it
+            if (jamroomFits && blockqueue_.size() >= jamroomCap_) jamroomWide_ = true;
+        }
+        if (!jamroomFits){\n")
+    jae_aoo_replace("                ack_list_.remove(old);\n                // update 'next'!\n                if (next_ <= old){\n                    next_ = old + 1;\n                }\n                LOG_VERBOSE(\"dropped block"
+                    "                ack_list_.remove(old);\n                if (!blockqueue_.full()) blockqueue_.pop_front(); // JamRoom BL-040: insert() does when it is\n                // update 'next'!\n                if (next_ <= old){\n                    next_ = old + 1;\n                }\n                LOG_VERBOSE(\"dropped block")
+    # In a queue that has grown such a block would stay in front, and nothing after it be played.
+    jae_aoo_replace("        // add new block\n        double srate" "        if (jamroomWide_ && d.sequence < next_) return false; // JamRoom BL-040: its place has just been given up\n        // add new block\n        double srate")
+    jae_aoo_replace("            nextneedsfadein_ = -1;\n        }\n        audioqueue_.write_commit();"
+                    "            nextneedsfadein_ = -1;\n        }\n        if (jamroomFade_){ // JamRoom BL-040: from what was to come
+            const int32_t nch = std::max<int32_t>(1, decoder_->nchannels()), nfr = nsamples / nch;
+            for (int32_t i = 0; i < nfr * nch; ++i){
+                const float g = (float)(i / nch + 1) / (float)nfr;
+                ptr[i] = jamroomTail_[i] + g * (ptr[i] - jamroomTail_[i]);
+            }
+            jamroomFade_ = false;
+        }\n        audioqueue_.write_commit();")
+    jae_aoo_replace("    while (!blockqueue_.empty() &&\n           (newest_ - blockqueue_.front().sequence) >= blockqueue_.capacity())"
+                    "    if (blockqueue_.empty() || newest_ - blockqueue_.front().sequence < jamroomCap_) jamroomWide_ = false; // JamRoom BL-040
+    while (!blockqueue_.empty() &&\n           (newest_ - blockqueue_.front().sequence) >= (jamroomWide_ ? blockqueue_.capacity() : jamroomCap_))")
     # The switches: before the function that uses them, outside any namespace.
     string(PREPEND text "static thread_local bool jamroomSinc = false; // JamRoom BL-016\nvoid jamroom_aoo_sinc(bool on) noexcept { jamroomSinc = on; }\n")
     string(PREPEND text "#include \"JamroomAoo.hpp\"\nstatic constexpr int32_t jamroomMark = 1 << 20; // JamRoom APR-005\nstatic thread_local int jamroomHoles = 0; // BL-014\nstatic thread_local JamroomHole jamroomHole[jamroomHolesMax];\nstatic int32_t jamroomTake(int32_t channel, int32_t at, double frames) noexcept { if (channel < jamroomMark) return channel; if (jamroomHoles < jamroomHolesMax) jamroomHole[jamroomHoles++] = { at, (int32_t)(frames + 0.5) }; return channel - jamroomMark; }\nint jamroom_aoo_holes(const JamroomHole** first) noexcept { const int n = jamroomHoles; *first = jamroomHole; jamroomHoles = 0; return n; }\nstatic thread_local const JamroomResend* jamroomHooks = nullptr;\nvoid jamroom_aoo_resend(const JamroomResend* h) noexcept { jamroomHooks = h; }\nstatic bool jamroomMayAsk(int32_t seq) noexcept { return !jamroomHooks || jamroomHooks->may(jamroomHooks->data, seq); }\nstatic void jamroomAsked(int32_t seq) noexcept { if (jamroomHooks) jamroomHooks->asked(jamroomHooks->data, seq); }\n")
@@ -333,7 +383,7 @@ function(jae_aoo_patched_sink aoo_dir out_var)
     file(READ "${aoo_dir}/lib/src/sink.hpp" text)
     jae_aoo_replace("    dynamic_resampler resampler_;" "    jamroom::Resampler resampler_; // JamRoom BL-016")
     jae_aoo_replace("    int32_t protocol_flags_ = 0; // protocol flags sent from the remote source\n"
-                    "    int32_t protocol_flags_ = 0; // protocol flags sent from the remote source\n    JamroomFormats jamroomFormats_; // JamRoom BL-032\n")
+                    "    int32_t protocol_flags_ = 0; // protocol flags sent from the remote source\n    JamroomFormats jamroomFormats_; // JamRoom BL-032\n    int32_t jamroomCap_ = 0; // JamRoom BL-040\n    std::vector<aoo_sample> jamroomTail_;\n    bool jamroomFade_ = false, jamroomWide_ = false;\n")
     jae_aoo_replace("#include \"common.hpp\"\n" "#include \"common.hpp\"\n#include \"JamroomFormats.hpp\" // JamRoom BL-032\n#include \"JamroomResampler.hpp\" // JamRoom BL-016\n")
     file(WRITE "${dir}/sink.hpp.new" "${text}")
     configure_file("${dir}/sink.hpp.new" "${dir}/sink.hpp" COPYONLY)

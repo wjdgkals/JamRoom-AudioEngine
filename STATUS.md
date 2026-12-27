@@ -16,7 +16,7 @@
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | Development Strategy V3(D-029) + **2026-12-25 우선순위 조정(D-040, D-041)**: Phase C·D 연계, 예방과 복구의 분리, BL-010 앞당김. 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md` 3.2–3.3절, 순서 `ROADMAP.md` 3절 |
 | 진행 단계 | **Phase C·D 연계 개발 중.** Phase A의 BL-028은 분류 완료. Phase B 구현 완료. 완료: BL-010 R1, BL-013 C1, BL-029(APR-005로 기본 적용). 128·64 브릿지 언더런은 미해결이고 최적화는 실제 장치 측정 뒤로 보류(BL-002) |
-| 현재 작업 | BL-023 상태 요약 API와 연동 문서 구현 완료. CI 확인 중 |
+| 현재 작업 | BL-040 수신 대기열 넘침. 구현 완료, 최종 검증 중(아래) |
 | 다음 작업 | CI 반영 → `BACKLOG.md`에서 준비 상태인 자율 항목(BL-005 Recover 지연 감시의 남은 부분 등)을 확인. 승격은 BL-038의 미해결 조건을 적은 채 할 수 있는지 사용자 판단을 받는다. 기본값 변경은 두 컴퓨터 비교(`docs/OPTIONS_BL023.md` 5절) 뒤 |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032·D-037·D-046, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 **모드 5**(APR-008, D-074. 되돌리기 `occ=3`), `txLateBlocks`=리드, `steadyRefill` 켬, `aooResendLimit=-2`. `supplyHoldMs` 0, `trimStart`·`slackPerPeer` 꺼짐 |
 | 미해결 문제 | 두 컴퓨터의 시계 차이로 인한 끊김(BL-004)은 기본값에서 해결(가상, 실제 두 컴퓨터 확인 전), **실제 데이터 부족 한 번이 Recover까지의 무음이 되는 문제**(2명 128에서 불규칙 지각 최대 16 ms면 8/8 잠김. BL-013, BL-010), 공유 실행기에서 콜백이 마감을 넘기면 잠김(BL-028, 분류 완료·회귀 근거 없음, 선점 원인은 실제 장치에서 확인), 128·64 브릿지 언더런(BL-002, 보류·미해결), 128 장시간 지연 변화(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
@@ -24,14 +24,14 @@
 ## 현재 작업
 
 ```
-id: BL-023 상태 요약 API(Level 2, 읽기 전용 추가)와 연동 문서 — 구현 완료, CI 확인 중. 코드 = 8e13a87
-why: 지난 체크포인트의 다음 순서. 앱이 카운터를 조합하지 않고 상태와 사용자가 할 일을 알 수 있어야 하고, 드라이버가 멈춘 동안 출력이 열린 것으로 보이던 빈틈이 있었음
-done: P2Engine::summary(), notResponding, summary-* 9개, 두 컴퓨터 도구의 app 줄, docs/INTEGRATION.md 사용 순서, D-087
-checkpoint: 로컬 결정적 567/567, 실시간 17/17(VST3 플러그인은 로컬에 X11 헤더가 없어 빌드하지 않음, CI에서). ASan/UBSan 38개, TSan 28개(`engine_pair_silent` 포함) 보고 0. 전체 새니타이저는 CI에서
-next_command: 아래 CI 결과 확인
-then: 성공이면 BL-023 자율 부분과 BL-039 완료 처리. 그다음 남은 자율 항목 확인
+id: BL-040 수신 대기열이 넘치면 쌓인 소리를 모두 버림(Level 3, 결함 수정, 기본 경로) — 구현·독립 리뷰 1회 완료, 최종 검증 중
+why: BL-038에 남아 있던 "재생할 수 있는 PCM 폐기". 기본값(유지 꺼짐)에서는 한 번 넘치면 출력이 잠김(가상)
+done: 필요 없는 만큼만 크로스페이드로 빼고 필요하면 2배까지 늘림(D-088), 리뷰가 찾은 회귀 수정, 시험 7개, docs/OVERRUN_BL040.md
+checkpoint: 첫 판의 결정적 회귀 566/567(life-short-workers-256의 비교 기준을 바로잡음). 리뷰 수정 뒤 최종 코드의 전체 회귀는 로컬에서 실행 중(끝나기 전에 커밋). ASan/UBSan 8개, TSan 2개 보고 0. 실시간 시험은 아직
+next_command: ctest --test-dir build -LE "realtime|long" 결과 확인 → ctest -L realtime → 앞 CI가 끝나면 Linux(sanitizers, bridge)와 Windows(bridge) 디스패치
+then: 성공이면 BL-040 완료 처리. BL-023, BL-039는 아래 진행 중 CI로 확인
 baseline: b640865 유지
-open: 0.25초·1초 기준은 가상 장치로만 확인(BL-201). SYNCROOM 매뉴얼 원문은 네트워크 정책에 막혀 미확인. APR-009 보류. BL-038의 조건 4가지 미해결. 기본값의 접힘 잡음은 BL-104 승인 전까지 남음. 기본값 변경은 사용자 두 컴퓨터 비교(BL-203) 뒤
+open: 심하게 나쁜 회선에서 지연 약 7 ms 증가, 장치 정지 직후는 예전 규칙, 실제 회선 미확인(BL-203). 앞 체크포인트의 열린 항목(BL-104, BL-201, APR-009, BL-038)은 그대로
 ```
 
 ## 진행 중 CI

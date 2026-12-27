@@ -1157,6 +1157,7 @@ struct PeerStats {
     std::atomic<U> extraNow{}, extraMax{}, waits{}, waitBlocks{}, waitLost{}, extraBack{};
     std::atomic<U> waitDropped{};  // BL-013 C4: blocks that came in a wait and were dropped (keepMs)
     std::atomic<U> resendWaits{};  // BL-013 C4: ticks that waited for an answer to a request
+    std::atomic<U> overrunCut{};   // BL-040: blocks beyond the goal, cut out because AOO's queue was full
     std::atomic<U> lateDropped{};  // BL-010 R2, BL-031: blocks that came too late in a burst, taken out while silent
     // RX worker
     std::atomic<U> ticks{}, playing{}, late{}, busy{}, overflow{}, aheadSum{}, aheadMin{~U(0)}, aheadMax{}, aheadN{};
@@ -1209,7 +1210,7 @@ struct PeerStats {
         givenUp.store(0);
         framesZeroed.store(0);
         framesSilent.store(0);
-        for (auto* a : {&extraNow, &extraMax, &waits, &waitBlocks, &waitLost, &extraBack, &waitDropped, &lateDropped, &resendWaits}) a->store(0);
+        for (auto* a : {&extraNow, &extraMax, &waits, &waitBlocks, &waitLost, &extraBack, &waitDropped, &lateDropped, &overrunCut, &resendWaits}) a->store(0);
         resendAsked.store(0);
         resendCame.store(0);
         resendRefused.store(0);
@@ -2070,6 +2071,7 @@ private:
         int32_t headSeq{};
         U headSteps{}, headTicks{};
         unsigned headN{};
+        double unused{1e18}, unusedBefore{-1};  // BL-040: least frames queued after a tick, in this second and the one before (-1: not a whole one yet)
         bool headSet{}, headKnown{}, headNew{};  // headNew: a new block has come since the last look
         double occF{}, occRef{-1}, u{};
         U occN{};
@@ -2804,7 +2806,16 @@ private:
         }
         struct Ctx { P2Engine* e; Slot* sl; } ctx{this, &sl};
         const JamroomResend hooks{&ctx, [](void* d, int32_t q) noexcept { auto& c = *static_cast<Ctx*>(d); return c.e->mayAsk(*c.sl, q); },
-                                  [](void* d, int32_t q) noexcept { auto& c = *static_cast<Ctx*>(d); c.e->asked(*c.sl, q); }, askAfter_};
+                                  [](void* d, int32_t q) noexcept { auto& c = *static_cast<Ctx*>(d); c.e->asked(*c.sl, q); }, askAfter_,
+                                  [](void* d, float fill) noexcept { auto& c = *static_cast<Ctx*>(d); return c.e->surplus(*c.sl, fill); },
+                                  [](void* d) noexcept {
+                                      auto& c = *static_cast<Ctx*>(d);
+                                      const double gone = c.sl->each * double(c.e->cfg_.block);  // what is left was never seen lower than so
+                                      c.e->lowerHeadroom(*c.sl, gone);
+                                      c.sl->unused -= gone;
+                                      c.sl->unusedBefore = std::max(0.0, c.sl->unusedBefore - gone);
+                                      c.sl->stats.overrunCut.fetch_add(1, std::memory_order_relaxed);
+                                  }};
         jamroom_aoo_resend(&hooks);
         const bool taken = aoo_sink_handle_message(sl.sink, x, l, &sl.rxEp, Port::reply);
         if (!taken) sl.stats.aooRejected.fetch_add(1, std::memory_order_relaxed);
@@ -3238,14 +3249,18 @@ private:
             sl.headN = 0;
             sl.headTicks = 0;
             sl.headBest = -1e18;
+            sl.unused = 1e18;
+            sl.unusedBefore = -1;
             return;
         }
+        sl.unused = std::min(sl.unused, queued);
         sl.headUs = tickDue(sl.k + 1) + queued * 1e6 / rxClock_.rate();
         sl.headSeq = sl.newest;
         sl.headSteps = rxClock_.steps();
         sl.headSet = true;
         if (double(++sl.headTicks * cfg_.block) < rate_) return;
         sl.headTicks = 0;
+        sl.unusedBefore = std::exchange(sl.unused, 1e18);
         // Nothing seen in a whole second of playing: nothing is known.
         if (sl.headBest < -1e17) sl.headN = 0;
         else sl.head[sl.headN++ % sl.head.size()] = sl.headBest;
@@ -3261,12 +3276,36 @@ private:
             sl.headKnown = true;
         }
     }
+    // BL-040: so many frames were cut out of the queue: what was measured before is
+    // less by as much. No goal yet: measured anew.
+    void lowerHeadroom(Slot& sl, double frames) noexcept {
+        sl.headUs -= frames * 1e6 / rxClock_.rate();
+        sl.headBest -= frames;
+        for (auto& h : sl.head) h -= frames;
+        sl.occF -= frames;
+        if (!sl.headKnown) sl.headN = 0;
+    }
     // The best of the last seconds: late blocks do not count, so jitter does not either.
     static double headroom(const Slot& sl) noexcept { return *std::max_element(sl.head.begin(), sl.head.end()); }
     bool headroomNow(const Slot& sl) const noexcept { return cfg_.occupancy.mode == 5 && sl.headKnown && sl.headN >= sl.head.size(); }
     static void forgetHeadroom(Slot& sl) noexcept {
         sl.headKnown = false;
         sl.headN = 0;
+    }
+    // BL-040. AOO's queue is full, the newest block has just come: how many blocks can go.
+    // Only what no tick has come near for a whole second at least, and only beyond the
+    // goal, once that is known: on an uneven path the queue is full now and almost
+    // empty a moment later, and all of it is needed; after this device stood still
+    // everything stays late by as much. Half a block and more is left to the drain.
+    // -1: the stream does not play, or another mode: AOO's rule.
+    int surplus(const Slot& sl, float fill) const noexcept {
+        if (cfg_.occupancy.mode != 5 || sl.st != StreamState::playing || !rxClock_.valid()) return -1;
+        if (sl.unusedBefore < 0) return 0;  // not known yet
+        const double B = double(cfg_.block);
+        double over = std::min(sl.unusedBefore, sl.unused) - B;
+        if (sl.headKnown)
+            over = std::min(over, (tickDue(sl.k + 1) - double(clock_.now(clock_.data))) * 1e-6 * rxClock_.rate() + double(fill) * sl.capacity - sl.headGoal);
+        return int(std::clamp(over / (sl.each * B) - 0.5, 0.0, 1e6));
     }
     // Mode 5: between the ticks, too, the worker looks at the socket: before one
     // tick in every five, drawn at random, at a random phase (17 steps). The
