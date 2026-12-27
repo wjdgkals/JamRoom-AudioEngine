@@ -33,6 +33,16 @@ inline Ends ends(const P2Engine& e) {
             s.outputEndCount(OutputEnd::fault), s.outputEndCount(OutputEnd::other), s.lastOutputEndFrame(), s.lastOutputEndUs(), s.lastOutputEnd()};
 }
 
+// BL-041: what the user has to change when the device takes more at once than
+// the lead has ready (empty: nothing). No interruption is counted for that.
+inline std::string callbackText(const P2Engine& e, const EngineSummary& r) {
+    if (!r.callbackTooLong) return {};
+    const std::string buffer = std::to_string(e.largestCallback());
+    const std::string what = "WARNING sound goes missing at every callback, or does whenever a worker is late: the device takes " + buffer + " frames at once, ";
+    if (!r.leadNeeded) return what + "too many for block=" + std::to_string(e.config().block) + ". Start again with a smaller device buffer or a larger block";
+    return what + "too many for lead=" + std::to_string(e.config().lead) + ". Start again with lead=" + std::to_string(r.leadNeeded) + " or a smaller device buffer";
+}
+
 // BL-010: the engine's own interruption log (docs/RECOVERY_BL010.md), read
 // together with ends(). Only what was out while the output was open. A short
 // interruption went by without the user (its ms: the time until the engine recovered by itself); a lasting one is silent until an

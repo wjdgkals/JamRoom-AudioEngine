@@ -1366,6 +1366,14 @@ struct EngineSummary {
     DeviceFault fault{DeviceFault::none};
     U quietUs{};                     // notResponding: for how long
     bool ownerLost{};                // revoked, or no heartbeat() for a second
+    // BL-041: the device takes more at once than P2Config::lead has ready (its
+    // largest callback since open): part of every such callback is silent, or
+    // is as soon as a worker is a little late. No interruption, lock or fault
+    // tells of it, and Recover does not help. leadNeeded: the least lead that
+    // is enough; 0 with callbackTooLong: none is, only a smaller device
+    // buffer or a larger P2Config::block. What `adaptive` adds is not counted.
+    bool callbackTooLong{};
+    unsigned leadNeeded{};
     bool sending{};                  // own sound goes out
     SendOff sendOff{SendOff::start}; // !sending: why
     std::array<Peer, packetSources> peers{};  // by slot
@@ -1687,6 +1695,20 @@ public:
     bool takeOutage(Outage& o) noexcept { return outages_.take(o); }
     U outagesLost() const noexcept { return outages_.lost(); }
 
+    // BL-041: the least P2Config::lead for callbacks of up to `largest` frames
+    // that are all multiples of `step` (one size: that size), or 0: none. Can
+    // be asked before a device is open. A callback at p needs block b, which
+    // begins at most largest - g after p, and tick b - lead makes it rxPhase of
+    // a block after its time. The rest has to cover what a worker wakes late:
+    // at least 1 ms, the least slackLimit() leaves as well.
+    static unsigned leadFor(unsigned block, U largest, U step, double rate, double rxPhase = P2Config{}.rxPhase) noexcept {
+        if (!block || !largest) return 1;
+        const U g = std::gcd(step ? step : largest, U(block));
+        const double need = double(largest > g ? largest - g : 0) + rxPhase * block + (rate > 0 ? rate : 48000.0) / 1000;
+        const double lead = std::max(1.0, std::ceil(need / block - 1e-9));
+        return lead < double(FrameQueue::normal) ? unsigned(lead) : 0;  // more do not fit the frame queue
+    }
+    U largestCallback() const noexcept { return biggest_.load(std::memory_order_relaxed); }  // frames, since open
     // BL-023, owner, as often as the app likes: see EngineSummary.
     EngineSummary summary() const noexcept {
         using Out = EngineSummary::Output;
@@ -1719,6 +1741,11 @@ public:
         if (!r.sending) r.sendOff = input_.enabled() ? SendOff::deviceFault : input_.offReason();
         if (state == DeviceState::closed) return r;
         r.ownerLost = state == DeviceState::open && !session_.owned();
+        if (const U largest = biggest_.load(std::memory_order_relaxed)) {  // 0: not called yet
+            const unsigned lead = leadFor(cfg_.block, largest, callbackGcd_.load(std::memory_order_relaxed), rate_, cfg_.rxPhase);
+            r.callbackTooLong = !lead || cfg_.lead < lead;
+            r.leadNeeded = r.callbackTooLong ? lead : 0;
+        }
         r.why = session_.endSinceOpen();
         if (state == DeviceState::faulted || r.fault != DeviceFault::none) {
             r.output = Out::fault;

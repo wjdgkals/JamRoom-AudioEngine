@@ -281,6 +281,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               drift-plain drift-adapt drift-conceal drift-stereo drift-sinc drift-all drift-reopen drift-bursts-128 drift-bursts-64 drift-callbacks-256 drift-callbacks-128 drift-calms headroom-policy
               drift-blocks-64-256 drift-blocks-128-256 drift-blocks-64-128 drift-blocks-256-128  # APR-008
               overrun-late-128 overrun-late-64 overrun-stall-128 overrun-stall-64  # BL-040
+              callback-long-256 callback-long-128 callback-long-64  # BL-041
               life-stall-policy-256 life-stall-policy-128 life-stall-policy-64  # APR-009
               summary-256 summary-128 summary-64 summary-device-256 summary-device-128 summary-device-64
               summary-waiting-256 summary-waiting-128 summary-waiting-64  # BL-023
@@ -388,7 +389,7 @@ if(JAE_BUILD_TOOLS)
         if(WIN32)
             target_link_libraries(pair_session_test PRIVATE ws2_32 winmm)
         endif()
-        foreach(s held reopen silent stall self leave latency echo)
+        foreach(s held reopen silent stall self leave latency echo large)
             add_test(NAME engine_pair_${s} COMMAND pair_session_test ${s} ${CMAKE_CURRENT_BINARY_DIR})
             set_tests_properties(engine_pair_${s} PROPERTIES TIMEOUT 120 LABELS realtime)
         endforeach()

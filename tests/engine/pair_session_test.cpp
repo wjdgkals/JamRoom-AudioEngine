@@ -3,7 +3,7 @@
 // wrong. Two sessions in this process in real time, virtual devices, UDP on
 // 127.0.0.1, nothing played.
 //
-//   pair_session_test held|reopen|silent|stall|self|leave|latency|echo DIR
+//   pair_session_test held|reopen|silent|stall|self|leave|latency|echo|large DIR
 #include "Measure.hpp"
 #include "PairSession.hpp"
 #include "Recording.hpp"
@@ -252,6 +252,13 @@ int main(int argc, char** argv) {
         std::printf("     recorded there and back %.2f ms (found %u of %u, silences %u), the engine's own %.2f, both ways and the peer's device %.2f\n", rec.delay.middle(), rec.found, rec.tried,
                     rec.silences, back, sum);
         expect(rec.found >= 40 && std::fabs(rec.delay.middle() - back) < (calm ? 0.6 : 6) && std::fabs(rec.delay.middle() - sum) < (calm ? 1.2 : 12), "a recording from outside agrees with the engine's own measure");
+    } else if (s == "large") {  // BL-041: the device takes 256 at once, with one block of 128 ahead
+        a.more = {{"block", "128"}, {"lead", "1"}};
+        both(10, 10);
+        const auto first = a.text.find("WARNING sound goes missing");
+        expect(first != std::string::npos && a.has("the device takes 256 frames at once, too many for lead=1. Start again with lead=2 or a smaller device buffer"), "a device buffer that is too large for the lead is told");
+        expect(first == std::string::npos || a.text.find("WARNING sound goes missing", first + 1) == std::string::npos, "once");
+        expect(!b.has("WARNING sound goes missing"), "and not where it is not so");
     } else return 2;
     if (failures) std::printf("---- a\n%s---- b\n%s", a.text.c_str(), b.text.c_str());
     std::printf("SUMMARY failures=%d\n", failures.load());

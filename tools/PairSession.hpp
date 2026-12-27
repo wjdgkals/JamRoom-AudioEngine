@@ -11,6 +11,7 @@
 #include "PathLatency.hpp"
 #include "PeerProbe.hpp"
 #include "PlayingQuality.hpp"
+#include "SilenceReport.hpp"
 #include "device/SimDevice.hpp"  // faultName, openErrorName
 
 #include <condition_variable>
@@ -131,7 +132,7 @@ struct Options {
         if (!num("block", 64, 256, v)) return false;
         cfg.block = unsigned(v);
         if (cfg.block != 64 && cfg.block != 128 && cfg.block != 256) { error = "block=64|128|256"; return false; }
-        if (!num("lead", 1, 8, v)) return false;
+        if (!num("lead", 1, 15, v)) return false;
         cfg.lead = unsigned(v);
         cfg.aooBufferMs = cfg.block == 256 ? 10 : 5;
         if (!get("aoo_ms").empty()) { if (!num("aoo_ms", 1, 100, v)) return false; cfg.aooBufferMs = int(v); }
@@ -345,8 +346,10 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     };
     // BL-023: what an app would show, told once it has stayed so for a while.
     struct { EngineSummary::Output output{}; EngineSummary::Action action{}; OutputEnd why{}; bool lost{}; double since{-1}; bool said{}; } app;
+    std::string tooLong;  // BL-041: as told
     const auto tellApp = [&](double t) {
         const auto r = e.summary();
+        if (const auto x = silence::callbackText(e, r); !x.empty() && x != tooLong) log.line("PAIR t=%.1f %s\n", t, (tooLong = x).c_str());
         if (app.since < 0 || r.output != app.output || r.action != app.action || r.why != app.why || r.ownerLost != app.lost) app = {r.output, r.action, r.why, r.ownerLost, t, false};
         if (app.said || t - app.since < 0.25) return;
         app.said = true;

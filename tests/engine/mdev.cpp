@@ -524,6 +524,7 @@ struct Sim {
     bool perPeer{false};                       // BL-012 B2: P2Config::slackPerPeer
     bool adapt{false};                         // BL-013 C2: P2Config::adaptive
     P2Config::Adaptive::Policy policy{P2Config::Adaptive::Policy::balanced};  // C4
+    U rxLateUs{};                              // wakeTimes: and that much later than it asked for
     bool wakeTimes{false};                     // the RX step runs only when it asked to (rxWorker), not at every 50 us
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
     std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
@@ -705,7 +706,7 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
             if (held || (s.wakeTimes && vnow < q.rxNext)) continue;
             U next = 0;
             while ((next = q.eng->rxStep()) == 0) {}
-            q.rxNext = next == 1 ? vnow + 500 : std::min(next == 2 ? next : ofClock(next, q.hostPpm), vnow + 5000);  // `next` is by its own clock
+            q.rxNext = next == 1 ? vnow + 500 : std::min(next == 2 ? next : ofClock(next, q.hostPpm) + s.rxLateUs, vnow + 5000);  // `next` is by its own clock
         }
         if (vnow >= nextOwner) {
             nextOwner += 10000;
@@ -6947,6 +6948,89 @@ int main(int argc, char** argv) {
             expect(b.gaps <= 1 && b.ends == 0 && b.end > 0, n + "heard");
             expect(stall ? b.end <= b.before - 700 : b.end <= b.before - 400, n + "what is not needed does not stay");
         }
+    };
+    // BL-041: a listener whose callbacks have `sizes`, an ordinary peer. What it
+    // did not get in time once it played: frames of a stream that is there.
+    struct Large { double part{}; U missing{}, gaps{}, ends{}; EngineSummary say{}; bool open{}; };
+    const auto largeRun = [](unsigned block, unsigned lead, std::vector<unsigned> sizes, double rate = 48000, U lateUs = 0, double seconds = 12) {
+        auto s = build(2);
+        s->block = block;
+        s->lead = lead;
+        s->aooMs = block == 256 ? 10 : 5;
+        s->seconds = seconds;
+        s->noRef = true;
+        s->wakeTimes = true;
+        s->rxLateUs = lateUs;
+        s->sizes = {sizes, {block}};
+        s->p[0].recoverAt = s->p[1].recoverAt = 2;
+        make(*s, 1);
+        s->p[0].dev->rate = rate;
+        mesh(*s, 2);
+        const auto& q = s->p[0].eng->peerStats(0);
+        U missing = 0, played = 0, gaps = 0;
+        bool began = false;
+        s->event = [&](double t, Sim&) {
+            if (began || t < 4) return;
+            began = true;
+            missing = q.framesMissing; played = q.framesPlayed; gaps = q.gaps;
+        };
+        run(*s, {0, 1});
+        s->event = nullptr;
+        Large r{};
+        r.missing = q.framesMissing - missing;
+        r.part = double(r.missing) / double(std::max<U>(1, r.missing + q.framesPlayed - played));
+        r.gaps = q.gaps - gaps;
+        r.ends = s->p[0].eng->session().outputEndCount(OutputEnd::noReadySources);
+        r.say = s->p[0].eng->summary();
+        r.open = s->p[0].eng->session().outputOpen();
+        return r;
+    };
+    // Whenever sound goes missing the summary says so, and the lead it names is
+    // enough, also with a worker that wakes 0.9 ms late.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["callback-long-" + std::to_string(block)] = [largeRun, block] {
+            const unsigned lead = block == 256 ? 2 : block == 128 ? 3 : 4;  // as used with these blocks
+            struct Case { std::vector<unsigned> sizes; double rate; };
+            for (const Case& c : {Case{{block}, 48000}, {{256}, 48000}, {{441}, 44100}, {{480}, 48000}, {{512}, 48000}, {{768}, 48000}, {{1024}, 48000}, {{192, 512, 320}, 48000}}) {
+                std::string n = "callback-long " + std::to_string(block) + ", in";
+                for (const unsigned x : c.sizes) n += " " + std::to_string(x);
+                n += ": ";
+                const auto a = largeRun(block, lead, c.sizes, c.rate, 900);
+                std::printf("INFO %slead %u, %.1f %% missing, too long %d, needs %u\n", n.c_str(), lead, 100 * a.part, int(a.say.callbackTooLong), a.say.leadNeeded);
+                expect(a.say.callbackTooLong || a.missing == 0, n + "what goes missing is told");
+                expect(a.open && a.gaps == 0 && a.ends == 0 && a.say.output == EngineSummary::Output::open, n + "nothing else tells of it");
+                if (c.sizes.front() >= 768) expect(a.part > 0.3 && a.say.callbackTooLong, n + "a third or more is missing");
+                if (c.sizes.size() == 1 && c.sizes[0] <= 256) expect(!a.say.callbackTooLong && a.say.leadNeeded == 0, n + "nothing to tell");
+                if (!a.say.callbackTooLong) continue;
+                if (!a.say.leadNeeded) { expect(block == 64 && c.sizes[0] == 1024, n + "only that has no lead"); continue; }
+                const auto b = largeRun(block, a.say.leadNeeded, c.sizes, c.rate, 900);
+                expect(b.missing == 0 && b.gaps == 0 && b.ends == 0 && b.open && !b.say.callbackTooLong, n + "the lead it names is enough");
+                if (c.sizes.size() == 1) {
+                    const auto less = largeRun(block, a.say.leadNeeded - 1, c.sizes, c.rate, 1500);
+                    expect(less.missing > 0, n + "and one less is not");
+                }
+            }
+            if (block == 64) {  // before a device is open
+                expect(P2Engine::leadFor(256, 256, 256, 48000) <= 2 && P2Engine::leadFor(256, 480, 480, 48000) == 3 && P2Engine::leadFor(256, 1024, 1024, 48000) == 4 &&
+                           P2Engine::leadFor(128, 128, 128, 48000) <= 3 && P2Engine::leadFor(64, 256, 256, 48000) == 4 && P2Engine::leadFor(64, 1024, 1024, 48000) == 0, "callback-long: asked beforehand");
+            }
+        };
+    // Research, not in CTest: RA rate, LATE us the worker wakes late.
+    tests["callback-look"] = [largeRun] {
+        const double rate = std::getenv("RA") ? std::atof(std::getenv("RA")) : 48000;
+        const U late = std::getenv("LATE") ? U(std::atoi(std::getenv("LATE"))) : 0;
+        for (const unsigned block : {256u, 128u, 64u})
+            for (const unsigned n : {64u, 128u, 192u, 256u, 384u, 441u, 448u, 480u, 512u, 768u, 1024u}) {
+                std::printf("INFO %3u, callback %4u:", block, n);
+                for (unsigned lead = block == 256 ? 1 : 2; lead <= 20; ++lead) {
+                    const unsigned g = std::gcd(n, block);
+                    const double room = double(lead * block) - double(n - g) - block / 4.0;
+                    if (room < -300 || room > 300) continue;
+                    const auto r = largeRun(block, lead, {n}, rate, late, 8);
+                    std::printf(" %u(%+.0f) %.1f%%%s", lead, room, 100 * r.part, r.ends || r.gaps ? "!" : "");
+                }
+                std::printf("\n");
+            }
     };
     // BL-040: a burst on an uneven path filled AOO's queue, and it dropped all of it,
     // 10 to 13 blocks: an interruption with the sound already there. The seeds are

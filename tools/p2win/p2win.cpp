@@ -349,6 +349,7 @@ int main(int argc, char** argv) {
     log.line("P2WIN ready: r=Recover (opens A's output), s=emergency Stop, t=restart device, i=status, q=quit\n");
     const U t0 = steadyUs(nullptr);
     U nextStatus = t0;
+    std::string tooLong;  // BL-041: as told
     const U statusUs = U(std::max(0.5, std::atof(kv["status_s"].c_str())) * 1e6);
     for (;;) {
         const U now = steadyUs(nullptr);
@@ -358,6 +359,7 @@ int main(int argc, char** argv) {
         B.heartbeat();
         const auto st = A.service();
         B.service();
+        if (const auto w = silence::callbackText(A, A.summary()); !w.empty() && w != tooLong) log.line("P2WIN t=%.1f %s\n", t, (tooLong = w).c_str());
         if (!bRequested && t >= 2) { bRequested = true; B.submitRecover(1); }
         Result r{};
         while (B.poll(r)) if (r.outcome == Outcome::applied) B.enableSend();

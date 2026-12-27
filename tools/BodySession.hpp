@@ -155,6 +155,7 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
     unsigned sessions = 0;
     double sessionSince = 0, lastT = 0;
     float statusPeak = 0;
+    std::string tooLong;  // BL-041: as told
     const auto counters = [&] {
         const auto& d = bridge.dawCalls();
         Counters c;
@@ -286,6 +287,7 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
             }
         } else {
             a.heartbeat();
+            if (const auto w = silence::callbackText(a, a.summary()); !w.empty() && w != tooLong) log.line("BODY t=%.1f %s\n", t, (tooLong = w).c_str());
             if (a.service() == DeviceState::faulted) {
                 const auto f = a.session().fault();
                 ++now.faults[std::min(std::size_t(f), now.faults.size() - 1)];
