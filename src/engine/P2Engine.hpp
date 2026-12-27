@@ -1701,7 +1701,7 @@ public:
     // APR-010, owner: no lead is enough for the callbacks that came since open().
     bool unservable() const noexcept {
         const U largest = biggest_.load(std::memory_order_relaxed);
-        return cfg_.autoLead && largest && session_.state() == DeviceState::open && !leadFor(cfg_.block, largest, callbackGcd_.load(std::memory_order_relaxed), rate_, cfg_.rxPhase);
+        return cfg_.autoLead && largest && session_.state() == DeviceState::open && !leadHere(largest, callbackGcd_.load(std::memory_order_relaxed), rate_);
     }
     bool poll(Result& r) noexcept { return session_.poll(r); }
     bool enableSend() noexcept { return input_.enable(); }
@@ -1750,11 +1750,14 @@ public:
     // least 1 ms, the least slackLimit() leaves as well. Whether that is enough
     // on a real computer is not known (BL-201); blocks of 64 get no more.
     static unsigned leadFor(unsigned block, U largest, U step, double rate, double rxPhase = P2Config{}.rxPhase) noexcept {
+        const double lead = leadAsked(block, largest, step, rate, rxPhase);
+        return lead < double(FrameQueue::normal) ? unsigned(lead) : 0;  // more do not fit the frame queue
+    }
+    static double leadAsked(unsigned block, U largest, U step, double rate, double rxPhase) noexcept {
         if (!block || !largest) return 1;
         const U g = std::gcd(step ? step : largest, U(block));
         const double need = double(largest > g ? largest - g : 0) + rxPhase * block + (rate > 0 ? rate : 48000.0) / 1000;
-        const double lead = std::max(1.0, std::ceil(need / block - 1e-9));
-        return lead < double(FrameQueue::normal) ? unsigned(lead) : 0;  // more do not fit the frame queue
+        return std::max(1.0, std::ceil(need / block - 1e-9));
     }
     const LeadInfo& lead() const noexcept { return lead_; }  // owner: P2Config::lead and what open() made of it
     U largestCallback() const noexcept { return biggest_.load(std::memory_order_relaxed); }  // frames, since open
@@ -1795,7 +1798,7 @@ public:
         }
         r.ownerLost = state == DeviceState::open && !session_.owned();
         if (const U largest = biggest_.load(std::memory_order_relaxed)) {  // 0: not called yet
-            const unsigned lead = leadFor(cfg_.block, largest, callbackGcd_.load(std::memory_order_relaxed), rate_, cfg_.rxPhase);
+            const unsigned lead = leadHere(largest, callbackGcd_.load(std::memory_order_relaxed), rate_);
             r.callbackTooLong = !lead || lead_.used < lead;
             r.leadNeeded = r.callbackTooLong ? lead : 0;
             r.lead.enough = lead ? std::max(lead, cfg_.lead) : 0;
@@ -4064,8 +4067,8 @@ private:
         lead_.callback = buffer;
         const bool known = seen_.largest && seen_.buffer == n.buffer && seen_.rate == n.rate && seen_.output == request_.output;
         if (cfg_.autoLead) {
-            const unsigned plain = leadFor(cfg_.block, buffer, buffer, n.rate, cfg_.rxPhase);
-            unsigned need = known ? leadFor(cfg_.block, seen_.largest, seen_.step, n.rate, cfg_.rxPhase) : plain;
+            const unsigned plain = leadHere(buffer, buffer, n.rate);
+            unsigned need = known ? leadHere(seen_.largest, seen_.step, n.rate) : plain;
             if (!need && !plain && !n.bufferIsMost) {
                 lead_.used = 0;
                 lead_.why = LeadInfo::Why::tooLong;
@@ -4082,6 +4085,14 @@ private:
         }
         if (!known) seen_ = {request_.output, n.buffer, n.rate, 0, 0};
         return true;
+    }
+    // leadFor() for this engine. A lead set by the app that is enough stays so,
+    // also a longer one: the frame queue has the room with `adaptive`.
+    unsigned leadHere(U largest, U step, double rate) const noexcept {
+        const double asked = leadAsked(cfg_.block, largest, step, rate, cfg_.rxPhase);
+        const std::size_t room = adaptive_ ? FrameQueue::slots - 2 : FrameQueue::normal;
+        if (cfg_.lead < room && asked <= double(cfg_.lead)) return unsigned(asked);
+        return leadFor(cfg_.block, largest, step, rate, cfg_.rxPhase);
     }
     static void resetThunk(void* p) noexcept { static_cast<P2Engine*>(p)->resetDevice(); }
     void resetDevice() noexcept {  // DeviceSession::open, callbacks quiescent

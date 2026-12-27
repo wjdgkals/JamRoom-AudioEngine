@@ -7382,6 +7382,12 @@ int main(int argc, char** argv) {
             for (const float v : r.s->p[0].dev->left) loudest = std::max(loudest, std::fabs(v));
             expect(!r.s->p[0].eng->session().outputOpen() && loudest == 0 && x.output == EngineSummary::Output::locked && x.action == EngineSummary::Action::reopen && x.callbackTooLong && x.leadNeeded == 0, "autolead-refused, a DAW: silent, and told");
         }
+        {   // A lead set by hand that is enough is never refused.
+            const auto with = [](Sim& s) { s.adapt = true; };
+            const auto r = autoRun(64, 18, 1, {1024}, 48000, 300, with), a = autoRun(64, 18, 0, {1024}, 48000, 300, with);
+            const auto x = r.s->p[0].eng->summary();
+            expect(x.output == EngineSummary::Output::open && x.lead.used == 18 && x.lead.why == Why::asSet && !x.callbackTooLong && r.missing == 0 && hashOut(*r.s) == hashOut(*a.s), "autolead-refused, 18 blocks set by hand, adapt: as before");
+        }
         const auto off = autoRun(64, 4, 0, {1024}, 48000, 300);
         expect(off.s->p[0].eng->session().outputOpen() && off.missing > 0 && off.s->p[0].eng->summary().callbackTooLong && off.s->p[0].eng->lead().used == 4, "autolead-refused, the option off: as before");
         P2Config c{};
@@ -8690,6 +8696,7 @@ int main(int argc, char** argv) {
         s->seconds = 24;
         s->openGapUs = c.gapUs;
         s->wakeTimes = true;
+        if (c.block == 64 && c.before == 1024) s->autoLead = 0;  // APR-010: with 64 a buffer of 1024 is not opened (autolead-refused); not what is looked at here
         s->sizes = {{c.before}, {c.block}};
         auto& q = s->p[0];
         if (c.daw) { q.daw = std::make_unique<Daw>(); q.daw->lateUs = c.wakeUs; }
@@ -8781,6 +8788,7 @@ int main(int argc, char** argv) {
             s->seconds = 21;
             s->adapt = true;
             s->sizes = {{before}, {64}};
+            s->autoLead = 0;  // APR-010: with 64 a buffer of 1024 is not opened (autolead-refused)
             auto& q = s->p[0];
             q.rec.supplyHoldMs = 500;
             q.fault = std::make_unique<FaultPlan>();
@@ -8947,6 +8955,7 @@ int main(int argc, char** argv) {
         s->lead = c.lead;
         s->sizes.assign(c.n, {c.block});
         if (!c.sizes.empty()) s->sizes[0] = c.sizes;
+        if (c.block == 64 && c.sizes == std::vector<unsigned>{1024}) s->autoLead = 0;  // APR-010: with 64 a buffer of 1024 is not opened (autolead-refused); not what is looked at here
         auto& q = s->p[0];
         q.rec.supplyHoldMs = c.all ? 500 : c.hold;
         q.rec.skipStall = c.skip;
@@ -9325,6 +9334,7 @@ int main(int argc, char** argv) {
             const std::string n = "life-daw-often " + std::to_string(block) + ": ";
             auto s = build(2);
             s->block = block;
+            if (block == 64) s->autoLead = 0;  // APR-010: with 64 no Recover opens the output over callbacks of 1024 (autolead-refused)
             s->aooMs = block == 256 ? 10 : 5;
             s->seconds = 32;
             s->wakeTimes = true;
@@ -9384,6 +9394,7 @@ int main(int argc, char** argv) {
         auto s = build(2);
         s->block = c.block;
         s->aooMs = c.block == 256 ? 10 : 5;
+        if (c.block == 64 && std::count(c.sizes.begin(), c.sizes.end(), 1024u)) s->autoLead = 0;  // APR-010: with 64 a buffer of 1024 is not opened (autolead-refused); not what is looked at here
         const double from = 10, each = 1.5;
         const double end = from + each * double(c.sizes.size());
         s->seconds = end + 12;
