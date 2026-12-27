@@ -8713,6 +8713,13 @@ int main(int argc, char** argv) {
         expect(r.clean && !r.locks && !r.times && r.delay[0] < 48, "goal-lent-again: being given back, nothing interrupted");
         expect(r.delay[1] > r.before + 10 && r.delay[2] > r.delay[1] - 1 && r.delay[3] <= r.before + 256 / 48.0, "goal-lent-again: kept for 320 s the second time, then given back");
     };
+    tests["goal-lent-backlog"] = [spareRun] {  // the same use while much more is queued, and drained: it counts
+        std::vector<std::pair<double, double>> pauses{{33, 60}};
+        for (double t = 78; t < 637; t += 45) pauses.push_back({t, 28});
+        const auto r = spareRun(256, 60, 60, pauses, 640, {639}, 500, true, 0, 1, {30, 50});
+        std::printf("INFO goal-lent-backlog: %.1f -> %.1f ms; interrupted %llu times\n", r.before, r.delay[0], (unsigned long long)r.times);
+        expect(r.clean && !r.locks && !r.times, "goal-lent-backlog: what every pause needs is not given back");
+    };
     // Research, not in CTest: B block, HOLD ms, PPM, OWN ms, AT s, MS, then every EVERY s one of AGAIN ms; J jitter (ms); OWN2 s: its own device once more.
     tests["spare-look"] = [spareRun] {
         const auto env = [](const char* k, double v) { const char* e = std::getenv(k); return e ? std::atof(e) : v; };

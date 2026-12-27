@@ -69,7 +69,7 @@
 | 두 컴퓨터의 시계 차이 | C | `headroom-*`, `engine_clock_clock-host`, 큰 콜백·44.1 kHz와 함께 `drift-callbacks-*`, 나아진 회선에 지연이 남지 않는지 `drift-calms` |
 | 적응형 버퍼 크기 변경 | C | `adapt-late-*`, `adapt-once-*`, `adapt-ramp`, `adapt-again`, `adapt-same`, `adapt-three` |
 | 클록 보정과 버퍼 변경 동시 | C | `adapt-mixed`(100 ppm), `adapt-once-*`(점유 보정으로 줄이기) |
-| 빼는 중에 상대가 끊김 | A, C | `goal-gap-*` |
+| 빼는 중에 상대가 끊김, 겨우 넘긴 멈춤 | A, C | `goal-gap-*`, `goal-lent*` |
 | 점유 보정 과다 배출 | A, C | `guard-dose`, `goal-256/128/64`, `goal-rhythm` |
 | 장치를 연 직후(1 s) Recover | A | `early-recover`, 두 장치 동시 시작은 `refill-start` |
 | 짧은 통신 장애 | A, D | `pair-gap`, `pair-stall`, `hold-return`, `fill-return-*`, `fill-variable`, `fill-rate`, `recover-256/128/64`, `engine_recovery_*` |

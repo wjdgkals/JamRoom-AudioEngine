@@ -3659,7 +3659,7 @@ private:
                 if (sl.occBefore < 0) sl.occBefore = sl.occGoal;
                 if (adaptive_ && cfg_.recovery.supplyHoldMs && sl.occLower < 0 && sl.occF > sl.occGoal) {
                     sl.occLower = sl.occGoal;
-                    sl.occLend = sl.occLend ? 2 * sl.occLend : U(O.lendSec * tps);  // given back too early before
+                    if (!sl.occLend) sl.occLend = std::max<U>(1, U(O.lendSec * tps));
                     sl.occLent = sl.occLend;
                 }
                 sl.occGoal = std::max(sl.occGoal, sl.occF);
@@ -3669,8 +3669,13 @@ private:
             // well for so long: that one again, and the drain goes on. Only with `adapt` and
             // the hold (D-076): else nobody makes up for it, or the next such moment locks.
             if (sl.occLower >= 0) {
-                if (occ - (sl.occGoal - sl.occLower) < B / 2) sl.occLent = sl.occLend;
-                else if (!--sl.occLent) sl.occGoal = std::exchange(sl.occLower, -1);
+                // From what is queued on the whole, not from the goal: what is still being
+                // drained would hide that it was needed.
+                if (occ - (std::max(sl.occF, sl.occGoal) - sl.occLower) < B / 2) sl.occLent = sl.occLend;
+                else if (!--sl.occLent) {
+                    sl.occGoal = std::exchange(sl.occLower, -1);
+                    sl.occLend = std::min(2 * sl.occLend, std::max<U>(1, U(8 * O.lendSec * tps)));  // should it be needed again
+                }
             }
             // The correction, slewing back from here, still drains u^2 / (2 slew).
             const double rest = sl.u * std::fabs(sl.u) / (2 * O.goalSlewPpmPerSec) * (rate_ > 0 ? rate_ : 48000.0) * 1e-6;
