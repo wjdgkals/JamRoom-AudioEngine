@@ -82,6 +82,7 @@
 | 버퍼 변경 중 장애, 복구 중 버퍼 변경 | C, D | `adapt-trouble`, `adapt-stop`, `adapt-long`, `adapt-lost` |
 | 들어오는 중의 회선 멈춤 | C, D | `first-late-*`, `adapt-first` |
 | 수신 대기열이 넘침(몰려온 데이터, 장치 정지와 함께) | C, D | `overrun-*`, `engine_remote_overrun`·`stale`·`bursts` |
+| 내 장치의 큰 콜백(리드보다 긴 것) | F | `callback-long-*`, `engine_pair_large` |
 | 상대의 큰 장치 콜백 | D, F | `resync-bursts-*`, `resync-twice`, `recover-callbacks` |
 | 위 장애 여러 개가 동시에, 양방향으로 | A, C, D | `mixed-wireless-*`, `mixed-lossy-*`, `mixed-busy-*`, `mixed-everything-*`(`docs/MIXED_BL024.md`) |
 | 제품 후보 옵션을 모두 켠 조합(장애 동시, 내 장치 정지, 정상 회선) | A, C, D, H | `candidate-256/128/64`(`docs/OPTIONS_BL023.md`) |
