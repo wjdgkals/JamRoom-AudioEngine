@@ -28,8 +28,8 @@ id: BL-045 앱이 엔진을 쓸 때 Windows 작업자 설정이 빠짐(Level 2, 
 why: 1 ms 타이머, 정밀 대기, MMCSS가 시험 도구(tools/)에만 있고 docs/INTEGRATION.md에 없다. 안내대로 만든 앱은 Windows에서 작업자가 최대 한 타이머 틱(약 15.6 ms) 늦게 깰 수 있다(코드로 확인, Windows에서 잴 것)
 class: 수신·송신 작업자 지연(장치·네트워크 문제 아님)
 done_when: 제품용 한 곳(platform/windows)에 모음, 도구도 같은 것을 씀, 안내 문서, Windows 시험이 기본 대기와 비교해 늦음을 잼, 회귀, CI
-checkpoint: 선정(run-20261227-1657). BL-044의 CI 나머지는 아래 표
-next_command: platform/windows/EngineHost.hpp 작성
+checkpoint: f1f3cbc에서 구현(EngineHost, 안내, 시험 engine_host_* 2개). 로컬 Linux와 Windows 교차 빌드(p2win 제외) 통과. 로컬 회귀 진행 중
+next_command: Windows 52143348757의 engine_host_waits 값을 기록. Linux 52134812018이 끝나면 Linux를 기본 입력으로 1회
 baseline: b640865 유지
 open: 실제 장치·DAW·인터넷 미확인(BL-201–203). BL-104, APR-009, BL-038의 미해결 ②③④는 그대로
 ```
@@ -38,15 +38,15 @@ open: 실제 장치·DAW·인터넷 미확인(BL-201–203). BL-104, APR-009, BL
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 52134812018 | `28a6772`(코드 `a66e9a7`) | sanitizers(5분할), bridge(기본 벤치) | BL-044, BL-043의 build-test, 둘로 나눈 build-test | 2026-12-27 16:05 |
-| Windows | 52134814858 | 같음 | bridge | BL-044 | 2026-12-27 16:05 |
+| Windows | 52143348757 | `71059f0`(코드 `f1f3cbc`) | bridge | BL-045(기본 대기와 `EngineHost`의 늦음은 `engine_host_waits`의 INFO 줄) | 2026-12-27 17:14 |
+| Linux | 52134812018 | `28a6772`(코드 `a66e9a7`) | sanitizers(5분할), bridge | BL-044. TSan 2·3·4만 남음(17:13) | 2026-12-27 16:05 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
 | 2026-12-27 | Linux | 52134812018(일부) | `28a6772`(코드 `a66e9a7`) | sanitizers(5분할), bridge | build-test 2/2, bridge, ASan/UBSan 4/5 성공. ASan/UBSan 1개와 TSan 5개 진행 중(16:47) |
-| 2026-12-27 | Windows | 52134814858(일부) | 같음 | bridge | bridge 성공. msvc 진행 중(16:47) |
+| 2026-12-27 | Windows | 52134814858 | `28a6772`(코드 `a66e9a7`) | bridge | **전체 성공**(msvc, bridge). BL-044 |
 | 2026-12-27 | Windows | 52127211574 | `6eb63c9`(코드 `94a6f28`, 시험 `b3768f3`) | 기본(msvc만) | **전체 성공**. BL-043 |
 | 2026-12-27 | Linux | 52120979198(최종) | `67c9d19`(코드 `94a6f28`) | sanitizers(5분할), bridge | 실행 전체는 **취소**: build-test가 60분 제한에 걸림(결정적 558/620까지 통과, 실패 0, 실시간은 시작 못 함. 앞 실행은 같은 작업이 29분). bridge, ASan/UBSan 5/5, TSan 5/5 성공. `70668df`에서 둘로 나누고 52134812018이 다시 확인 |
 | 2026-12-27 | Windows | 52120981632 | `67c9d19`(코드 `94a6f28`) | bridge | bridge 성공. **msvc F, 컴파일 실패**(새 시험이 C++20 문법을 씀. 엔진 코드와 무관, 시험은 하나도 돌지 않음. `b3768f3`에서 수정, 52127211574가 다시 확인) |
