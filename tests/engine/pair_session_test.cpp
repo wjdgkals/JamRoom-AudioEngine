@@ -253,12 +253,14 @@ int main(int argc, char** argv) {
                     rec.silences, back, sum);
         expect(rec.found >= 40 && std::fabs(rec.delay.middle() - back) < (calm ? 0.6 : 6) && std::fabs(rec.delay.middle() - sum) < (calm ? 1.2 : 12), "a recording from outside agrees with the engine's own measure");
     } else if (s == "large") {  // BL-041: the device takes 256 at once, with one block of 128 ahead
-        a.more = {{"block", "128"}, {"lead", "1"}};
+        a.more = {{"block", "128"}, {"lead", "1"}, {"autolead", "0"}};
+        b.more = {{"block", "128"}, {"lead", "1"}};  // APR-010: opened with what it needs
         both(10, 10);
         const auto first = a.text.find("WARNING sound goes missing");
         expect(first != std::string::npos && a.has("the device takes 256 frames at once, too many for lead=1. Start again with lead=2 or a smaller device buffer"), "a device buffer that is too large for the lead is told");
         expect(first == std::string::npos || a.text.find("WARNING sound goes missing", first + 1) == std::string::npos, "once");
         expect(!b.has("WARNING sound goes missing"), "and not where it is not so");
+        expect(a.has("lead set=1 used=1 added_ms=0.00 reason=as_set device_buffer=256 auto=0") && b.has("lead set=1 used=2 added_ms=2.67 reason=callback device_buffer=256 auto=1"), "the log has the lead set, the one used, and why");
     } else return 2;
     if (failures) std::printf("---- a\n%s---- b\n%s", a.text.c_str(), b.text.c_str());
     std::printf("SUMMARY failures=%d\n", failures.load());

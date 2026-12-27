@@ -83,6 +83,7 @@ int main(int argc, char** argv) {
         else if (k == "sizes_b") sb = v;
         else if (k == "wake") cfg.wake = v == "hybrid" ? Wake::hybrid : Wake::sleep;
         else if (k == "nominal_tags") cfg.nominalTags = v == "1";
+        else if (k == "autolead") cfg.autoLead = v == "1";  // APR-010 (default 1): enough lead for the device's callbacks
         else if (k == "refill") cfg.steadyRefill = v == "1";  // BL-027 (default 1, APR-004)
         else if (k == "legacy") {}  // 1: the defaults before APR-003 and APR-004 (applied above)
         else if (k == "amp") amp = float(std::atof(v.c_str()));

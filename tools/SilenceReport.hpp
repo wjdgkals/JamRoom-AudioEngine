@@ -36,11 +36,24 @@ inline Ends ends(const P2Engine& e) {
 // BL-041: what the user has to change when the device takes more at once than
 // the lead has ready (empty: nothing). No interruption is counted for that.
 inline std::string callbackText(const P2Engine& e, const EngineSummary& r) {
-    if (!r.callbackTooLong) return {};
+    if (!r.callbackTooLong || r.lead.why == LeadInfo::Why::tooLong) return {};  // refused: leadText
     const std::string buffer = std::to_string(e.largestCallback());
     const std::string what = "WARNING sound goes missing at every callback, or does whenever a worker is late: the device takes " + buffer + " frames at once, ";
     if (!r.leadNeeded) return what + "too many for block=" + std::to_string(e.config().block) + ". Start again with a smaller device buffer or a larger block";
+    if (e.config().autoLead) return what + "in callbacks of several sizes. Restart the device: lead=" + std::to_string(r.leadNeeded) + " is used then";
     return what + "too many for lead=" + std::to_string(e.config().lead) + ". Start again with lead=" + std::to_string(r.leadNeeded) + " or a smaller device buffer";
+}
+
+// APR-010: the lead that is used, and why; for the log after every open().
+inline std::string leadText(const P2Engine& e) {
+    const auto& l = e.lead();
+    char ms[32];
+    std::snprintf(ms, sizeof ms, "%.2f", l.addedMs);
+    std::string s = "lead set=" + std::to_string(l.set) + " used=" + std::to_string(l.used) + " added_ms=" + ms + " reason=" + leadWhyName(l.why) + " device_buffer=" + std::to_string(l.callback) +
+                    " auto=" + std::to_string(int(e.config().autoLead));
+    if (l.why == LeadInfo::Why::tooLong)
+        s += " NOT OPENED: the device takes " + std::to_string(l.callback) + " frames at once, too many for block=" + std::to_string(e.config().block) + ". Use a smaller device buffer or a larger block";
+    return s;
 }
 
 // BL-010: the engine's own interruption log (docs/RECOVERY_BL010.md), read

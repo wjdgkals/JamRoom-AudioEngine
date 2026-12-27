@@ -247,7 +247,7 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> kv{{"type", ""}, {"device", ""}, {"input_device", ""}, {"rate", "48000"},
                                           {"buffer", "256"}, {"inputs", "0"}, {"first_out", "0"}, {"first_in", "0"},
                                           {"input", "ident"}, {"level_db", "-30"}, {"lead", "2"}, {"block", "256"},
-                                          {"aoo_ms", "10"}, {"seconds", "120"}, {"log", ""}, {"status_s", "2"}, {"buffers", ""}, {"legacy", "0"}, {"refill", ""}};
+                                          {"aoo_ms", "10"}, {"seconds", "120"}, {"log", ""}, {"status_s", "2"}, {"buffers", ""}, {"legacy", "0"}, {"refill", ""}, {"autolead", ""}};
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         const auto eq = a.find('=');
@@ -263,6 +263,7 @@ int main(int argc, char** argv) {
     cfg.block = unsigned(std::atoi(kv["block"].c_str()));
     cfg.aooBufferMs = std::atoi(kv["aoo_ms"].c_str());
     if (kv["legacy"] == "1") cfg.previousDefaults();  // the behaviour before APR-003 and APR-004
+    if (!kv["autolead"].empty()) cfg.autoLead = kv["autolead"] == "1";  // APR-010 (default 1)
     if (!kv["refill"].empty()) cfg.steadyRefill = kv["refill"] == "1";  // BL-027 (default 1)
     cfg.amp = amp;
     const std::string in = kv["input"];
@@ -314,6 +315,7 @@ int main(int argc, char** argv) {
     auto e = A.open(ra);
     if (e != wl::OpenError::none) {
         log.line("P2WIN error=device open %s format_check=%d\n", eng::openErrorName(e), int(A.session().formatCheck()));
+        if (e == wl::OpenError::callback) log.line("P2WIN %s\n", silence::leadText(A).c_str());
         return 1;
     }
     const auto& ng = A.session().negotiated();
@@ -328,6 +330,7 @@ int main(int argc, char** argv) {
                  real.bitDepth());
     };
     logDriver();
+    log.line("P2WIN %s\n", silence::leadText(A).c_str());
     const std::vector<int> buffers = intList(kv["buffers"]);
     std::size_t bufAt = buffers.size() - 1;
     for (std::size_t i = 0; i < buffers.size(); ++i) if (buffers[i] == ra.buffer) bufAt = i;
@@ -384,6 +387,7 @@ int main(int argc, char** argv) {
             if (e == wl::OpenError::none) A.start();  // not started by restart() after one that failed
             log.line("P2WIN t=%.3f restart %s generation=%llu (output locked: type r)\n", t, eng::openErrorName(e),
                      (unsigned long long)A.generation());
+            log.line("P2WIN t=%.3f %s\n", t, silence::leadText(A).c_str());
             break;
         case 'b':
             if (buffers.empty()) { log.line("P2WIN t=%.3f no buffers= list\n", t); break; }
@@ -396,6 +400,7 @@ int main(int argc, char** argv) {
             log.line("P2WIN t=%.3f buffer_change requested=%d %s generation=%llu (output locked: type r)\n", t, ra.buffer,
                      eng::openErrorName(e), (unsigned long long)A.generation());
             if (e == wl::OpenError::none) logDriver();
+            log.line("P2WIN t=%.3f %s\n", t, silence::leadText(A).c_str());
             break;
         case 'q': quit = true; break;
         case 'i': nextStatus = now; break;

@@ -187,7 +187,7 @@ private:
         else if (s.localStop) st = "Stopped: remote audio muted. Press Recover to resume.";
         else if (!s.hostAlive && s.hostRefusal == 2)
             st = "Not connected: JamRoom needs 48 kHz (this project: " + juce::String(s.hostRefusedRate) + " Hz).";
-        else if (!s.hostAlive && s.hostRefusal == 3) st = "Not connected: the DAW block size is larger than 1024.";
+        else if (!s.hostAlive && s.hostRefusal == 3) st = "Not connected: the DAW block size is too large. Choose a smaller one.";
         else if (!s.hostAlive) st = "Waiting for JamRoom (start the JamRoom body).";
         else if (!s.serving) st = "JamRoom is reconnecting...";
         else if (!s.outputOn) st = "Connected. JamRoom output is locked: press Recover to start.";

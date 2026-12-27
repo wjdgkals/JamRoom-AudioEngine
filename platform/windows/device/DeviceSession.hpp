@@ -108,6 +108,9 @@ struct SourceFeed {
     // Optional, owner thread with the consumer quiescent: drop read state
     // before a new device generation starts.
     void (*reset)(void*) noexcept{};
+    // Optional, owner thread, before reset: what the driver opened, not yet
+    // started. False: it cannot be served, open() gives it back (callback).
+    bool (*accept)(void*, const Negotiated&){};
 };
 
 enum class DeviceState { closed, open, faulted };
@@ -116,7 +119,8 @@ enum class DeviceState { closed, open, faulted };
 // when set) no longer reads as current output. Status only; the callback
 // gates decide physical output.
 inline constexpr std::uint64_t statusFreshUs = 250000;
-enum class OpenError { none, busy, notListed, ambiguous, backend, format, prepare, start };
+// callback: refused by SourceFeed::accept (the engine: its callbacks are too long).
+enum class OpenError { none, busy, notListed, ambiguous, backend, format, prepare, start, callback };
 
 // Stage 4.5.4b: where captured input goes, on the driver thread (no
 // allocation, locks, I/O or logging). push gets the opened input channels;
@@ -176,6 +180,10 @@ public:
         if (format_ != FormatCheck::ok) {
             backend_.close();
             return OpenError::format;
+        }
+        if (feed_.accept && !feed_.accept(feed_.data, actual)) {
+            backend_.close();
+            return OpenError::callback;
         }
         // Capacity is the negotiated callback size; prepare always locks output.
         if (!device_.open(static_cast<unsigned>(actual.rate), static_cast<std::size_t>(actual.buffer), 2, sources_)) {

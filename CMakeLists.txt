@@ -281,6 +281,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               drift-plain drift-adapt drift-conceal drift-stereo drift-sinc drift-all drift-reopen drift-bursts-128 drift-bursts-64 drift-callbacks-256 drift-callbacks-128 uneven-callbacks-256 uneven-callbacks-128 drift-calms headroom-policy
               drift-blocks-64-256 drift-blocks-128-256 drift-blocks-64-128 drift-blocks-256-128  # APR-008
               overrun-late-128 overrun-late-64 overrun-stall-128 overrun-stall-64  # BL-040
+              autolead-same-256 autolead-same-128 autolead-same-64 autolead-long-256 autolead-long-128 autolead-long-64 autolead-vary-256 autolead-vary-128 autolead-vary-64 autolead-reopen-256 autolead-reopen-128 autolead-reopen-64 autolead-daw-256 autolead-daw-128 autolead-daw-64 autolead-refused  # APR-010
               callback-long-256 callback-long-128 callback-long-64  # BL-041
               life-stall-policy-256 life-stall-policy-128 life-stall-policy-64  # APR-009
               summary-256 summary-128 summary-64 summary-device-256 summary-device-128 summary-device-64
@@ -343,6 +344,8 @@ if(JAE_BUILD_TOOLS)
         set_tests_properties(body_log_steps PROPERTIES TIMEOUT 60)
         add_test(NAME body_log_session COMMAND body_session_test session ${CMAKE_CURRENT_BINARY_DIR})
         set_tests_properties(body_log_session PROPERTIES TIMEOUT 120 LABELS realtime)
+        add_test(NAME body_log_refused COMMAND body_session_test refused ${CMAKE_CURRENT_BINARY_DIR})
+        set_tests_properties(body_log_refused PROPERTIES TIMEOUT 120 LABELS realtime)
     endif()
     add_executable(p2dev tools/p2dev.cpp)
     target_link_libraries(p2dev PRIVATE jae_engine)

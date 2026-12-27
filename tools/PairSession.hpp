@@ -95,7 +95,7 @@ struct Options {
     using Map = std::map<std::string, std::string>;
     static const Map& keys() {
         static const Map k{{"peer", ""}, {"port", "47800"}, {"peer_port", ""}, {"seconds", "600"}, {"status_s", "10"}, {"level_db", "-30"},
-                           {"input", "ident"}, {"log", ""}, {"block", "256"}, {"lead", "2"}, {"aoo_ms", ""}, {"occ", ""}, {"adapt", ""},
+                           {"input", "ident"}, {"log", ""}, {"block", "256"}, {"lead", "2"}, {"autolead", ""}, {"aoo_ms", ""}, {"occ", ""}, {"adapt", ""},
                            {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"skip", ""}, {"stereo", "0"}, {"sinc", "0"}, {"echo", "0"}, {"legacy", "0"}};
         return k;
     }
@@ -134,6 +134,7 @@ struct Options {
         if (cfg.block != 64 && cfg.block != 128 && cfg.block != 256) { error = "block=64|128|256"; return false; }
         if (!num("lead", 1, 15, v)) return false;
         cfg.lead = unsigned(v);
+        if (!get("autolead").empty()) { if (!num("autolead", 0, 1, v)) return false; cfg.autoLead = v == 1; }  // APR-010
         cfg.aooBufferMs = cfg.block == 256 ? 10 : 5;
         if (!get("aoo_ms").empty()) { if (!num("aoo_ms", 1, 100, v)) return false; cfg.aooBufferMs = int(v); }
         if (!get("occ").empty()) { if (!num("occ", 0, 5, v)) return false; cfg.occupancy.mode = int(v); }
@@ -256,6 +257,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     auto err = e.open(request);
     if (err != OpenError::none) {
         log.line("PAIR error=device open %s\n", eng::openErrorName(err));
+        if (err == OpenError::callback) log.line("PAIR %s\n", silence::leadText(e).c_str());
         return v;
     }
     std::pair<int, int> driver{-1, -1};  // BL-017: input, output frames; no input: none to tell
@@ -264,6 +266,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         if (o.cfg.input != InputSource::device) driver.first = -1;
         const auto& g = e.session().negotiated();
         log.line("PAIR device_open rate=%.0f buffer=%d outputs=%d inputs=%d\n", g.rate, g.buffer, g.outputs, g.inputs);
+        log.line("PAIR %s\n", silence::leadText(e).c_str());
         if (host.opened) host.opened(log);
     };
     opened();
@@ -427,6 +430,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
             queue.restart();
             log.line("PAIR t=%.1f restart %s (output locked: type r)\n", t, eng::openErrorName(err));
             if (err == OpenError::none) opened();
+            else if (err == OpenError::callback) log.line("PAIR t=%.1f %s\n", t, silence::leadText(e).c_str());
             break;
         case 'q': quit = true; break;
         case 'i': nextStatus = t; break;

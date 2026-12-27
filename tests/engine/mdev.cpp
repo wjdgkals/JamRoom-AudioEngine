@@ -506,6 +506,7 @@ struct Sim {
     bool pace{false};
     bool nominal{false};
     unsigned lead{2};
+    int autoLead{-1};                          // APR-010: P2Config::autoLead (-1: default)
     int aooMs{10};
     unsigned block{256};                       // BL-001: network block
     int occ{-1};                               // BL-001: P2Config::Occupancy::mode (-1: default)
@@ -605,6 +606,8 @@ static void make(Sim& s, unsigned slots) {
         c.sendChannels = q.channels;
         c.sincResampler = q.sinc || std::getenv("MDEV_SINC");
         c.lead = s.lead;
+        if (s.autoLead >= 0) c.autoLead = s.autoLead != 0;
+        if (const char* e = std::getenv("MDEV_AUTOLEAD")) c.autoLead = std::atoi(e) != 0;
         c.aooBufferMs = s.aooMs;
         c.nominalTags = s.nominal;
         c.peers = slots;
@@ -7025,6 +7028,7 @@ int main(int argc, char** argv) {
     struct Large { double part{}; U missing{}, gaps{}, ends{}; EngineSummary say{}; bool open{}; };
     const auto largeRun = [](unsigned block, unsigned lead, std::vector<unsigned> sizes, double rate = 48000, U lateUs = 0, double seconds = 12) {
         auto s = build(2);
+        s->autoLead = 0;
         s->block = block;
         s->lead = lead;
         s->aooMs = block == 256 ? 10 : 5;
@@ -7086,6 +7090,195 @@ int main(int argc, char** argv) {
                            P2Engine::leadFor(128, 128, 128, 48000) <= 3 && P2Engine::leadFor(64, 256, 256, 48000) == 4 && P2Engine::leadFor(64, 1024, 1024, 48000) == 0, "callback-long: asked beforehand");
             }
         };
+    // APR-010: the lead follows the device. `hears`: what the listener's device is.
+    struct Auto { std::unique_ptr<Sim> s; U missing{}, gaps{}, ends{}; };
+    const auto autoRun = [](unsigned block, unsigned lead, int on, std::vector<unsigned> sizes, double rate, U lateUs, const std::function<void(Sim&)>& before = {}, const Event& step = {}, double seconds = 10) {
+        Auto r{build(2)};
+        auto& s = *r.s;
+        s.block = block;
+        s.lead = lead;
+        s.autoLead = on;
+        s.aooMs = block == 256 ? 10 : 5;
+        s.seconds = seconds;
+        s.noRef = true;
+        s.wakeTimes = true;
+        s.rxLateUs = lateUs;
+        s.sizes = {sizes, {block}};
+        s.p[0].recoverAt = s.p[1].recoverAt = 2;
+        if (before) before(s);
+        make(s, 1);
+        s.p[0].dev->rate = rate;
+        mesh(s, 2);
+        const auto& q = s.p[0].eng->peerStats(0);
+        U missing = 0, gaps = 0;
+        bool began = false;
+        s.event = [&](double t, Sim& m) {
+            if (!began && t >= 4) { began = true; missing = q.framesMissing; gaps = q.gaps; }
+            if (step) step(t, m);
+        };
+        run(s, {0, 1});
+        s.event = nullptr;
+        r.missing = q.framesMissing - missing;
+        r.gaps = q.gaps - gaps;
+        r.ends = s.p[0].eng->session().outputEndCount(OutputEnd::noReadySources);
+        return r;
+    };
+    using Why = LeadInfo::Why;
+    for (const unsigned block : {256u, 128u, 64u}) {
+        const unsigned usualLead = block == 256 ? 2 : block == 128 ? 3 : 4;
+        // Where the lead is enough every sample is as without it: sound cards at 64,
+        // 128 and 256 with every block, also with the other options.
+        tests["autolead-same-" + std::to_string(block)] = [autoRun, block, usualLead] {
+            struct Case { const char* name; std::function<void(Sim&)> with; double rate; };
+            const Case cases[]{{"", {}, 48000}, {", 44.1 kHz", {}, 44100}, {", 96 kHz", {}, 96000},
+                               {", adapt, conceal, hold, skip", [](Sim& s) { s.adapt = true; for (auto& q : s.p) { q.rec.conceal = q.rec.skipStall = true; q.rec.supplyHoldMs = 500; } }, 48000},
+                               {", clocks 60 ppm apart, stereo", [](Sim& s) { s.p[1].hostPpm = -60; s.p[1].channels = 2; }, 48000}};
+            for (const unsigned size : {64u, 128u, 256u})
+                for (const auto& c : cases) {
+                    if (c.rate > 90000 && P2Engine::leadFor(block, size, size, c.rate) > usualLead) continue;  // 1 ms is twice as long there: autolead-long
+                    const std::string n = "autolead-same " + std::to_string(block) + ", in " + std::to_string(size) + c.name + ": ";
+                    const auto a = autoRun(block, usualLead, 0, {size}, c.rate, 300, c.with, {}, 7), b = autoRun(block, usualLead, 1, {size}, c.rate, 300, c.with, {}, 7);
+                    const auto& l = b.s->p[0].eng->lead();
+                    expect(l.set == usualLead && l.used == usualLead && l.addedMs == 0 && l.why == Why::asSet && l.callback == size, n + "the lead is as set");
+                    expect(b.s->p[0].eng->session().outputOpen() && b.s->p[0].eng->peerStats(0).framesPlayed > U(4.5 * c.rate), n + "heard");
+                    expect(hashOut(*a.s) == hashOut(*b.s), n + "every sample is the same");
+                }
+        };
+        // Where it is not: the least that is, and nothing more. The same samples as
+        // with that lead set by hand; adaptive adds nothing for the callbacks again.
+        tests["autolead-long-" + std::to_string(block)] = [autoRun, block, usualLead] {
+            struct Case { unsigned size; double rate; };
+            for (const Case c : {Case{441, 44100}, Case{480, 48000}, Case{512, 48000}, Case{768, 48000}, Case{1024, 48000}, Case{960, 96000}}) {
+                const unsigned need = P2Engine::leadFor(block, c.size, c.size, c.rate);
+                if (!need) continue;  // autolead-refused
+                for (const bool adapt : {false, true}) {
+                    const std::string n = "autolead-long " + std::to_string(block) + ", in " + std::to_string(c.size) + " at " + std::to_string(int(c.rate)) + (adapt ? ", adapt: " : ": ");
+                    const auto with = [adapt](Sim& s) { s.adapt = adapt; };
+                    const auto b = autoRun(block, usualLead, 1, {c.size}, c.rate, 900, with, {}, 8);
+                    const auto& e = *b.s->p[0].eng;
+                    const auto say = e.summary();
+                    const unsigned used = std::max(need, usualLead);
+                    std::printf("INFO %slead %u of %u, +%.2f ms (%s), missing %llu\n", n.c_str(), e.lead().used, e.lead().set, e.lead().addedMs, leadWhyName(e.lead().why), (unsigned long long)b.missing);
+                    expect(e.lead().used == used && e.lead().set == usualLead && e.lead().why == (used > usualLead ? Why::callback : Why::asSet) && std::fabs(e.lead().addedMs - (used - usualLead) * block * 1000.0 / c.rate) < 1e-9, n + "the least that is enough");
+                    expect(b.missing == 0 && b.gaps == 0 && b.ends == 0 && e.session().outputOpen(), n + "nothing is missing");
+                    expect(!say.callbackTooLong && say.leadNeeded == 0 && say.lead.used == used && say.lead.why == e.lead().why, n + "the summary says so");
+                    expect(e.peerStats(0).extraMax == 0, n + "no reserve on top of it");
+                    expect(b.s->p[1].eng->lead().used == usualLead, n + "the other side's is its own");
+                    const auto a = autoRun(block, used, 0, {c.size}, c.rate, 900, [&](Sim& s) { with(s); s.txLate = int(usualLead); }, {}, 8);
+                    expect(a.s->p[0].dev->left == b.s->p[0].dev->left && a.s->p[0].dev->right == b.s->p[0].dev->right, n + "the same samples as with that lead set");
+                }
+            }
+        };
+        // Callbacks of several sizes: open() cannot know, so it is told, and the next
+        // open uses it. Another buffer: forgotten, and the lead goes down again.
+        tests["autolead-vary-" + std::to_string(block)] = [autoRun, block, usualLead] {
+            const std::string n = "autolead-vary " + std::to_string(block) + ": ";
+            int k = 0;
+            EngineSummary first{}, second{}, third{};
+            U was = 0, during = 0, wasThird = 0;
+            const auto r = autoRun(block, usualLead, 1, {192, 512, 320}, 48000, 900, {}, [&](double t, Sim& m) {
+                auto& q = m.p[0];
+                const auto& st = q.eng->peerStats(0);
+                if (k == 0 && t >= 5) { ++k; first = q.eng->summary(); if (q.eng->restart() != OpenError::none) expect(false, n + "opened again"); }
+                if (k == 1 && t >= 7) { ++k; q.own.recover(); }
+                if (k == 2 && t >= 8) { ++k; was = st.framesMissing; }
+                if (k == 3 && t >= 10) {
+                    ++k;
+                    during = st.framesMissing - was;
+                    second = q.eng->summary();
+                    q.eng->close();
+                    q.dev->sizes = {128};
+                    if (!m.open(0)) expect(false, n + "opened with another buffer");
+                }
+                if (k == 4 && t >= 12) { ++k; q.own.recover(); }
+                if (k == 5 && t >= 13) { ++k; wasThird = st.framesMissing; }
+                if (k == 6 && t >= 14.9) { ++k; third = q.eng->summary(); wasThird = st.framesMissing - wasThird; }
+            }, 15);
+            const unsigned fixed = std::max(usualLead, P2Engine::leadFor(block, 512, 512, 48000)), need = P2Engine::leadFor(block, 512, 64, 48000);
+            std::printf("INFO %slead %u, then %u (%s), then %u\n", n.c_str(), first.lead.used, second.lead.used, leadWhyName(second.lead.why), third.lead.used);
+            expect(first.lead.used == fixed && first.callbackTooLong == (need > fixed) && (need <= fixed || first.leadNeeded == need), n + "told that they vary");
+            expect(second.output == EngineSummary::Output::open && during == 0 && !second.callbackTooLong && second.lead.used == std::max(fixed, need) && (need <= fixed || second.lead.why == Why::varying), n + "opened again: enough");
+            expect(third.output == EngineSummary::Output::open && wasThird == 0 && third.lead.used == usualLead && third.lead.why == Why::asSet && third.lead.callback == 128, n + "another buffer: as set");
+            (void)r;
+        };
+        // The device is closed and opened with another size and rate, again and again.
+        tests["autolead-reopen-" + std::to_string(block)] = [autoRun, block, usualLead] {
+            const std::string n = "autolead-reopen " + std::to_string(block) + ": ";
+            struct Dev { unsigned size; double rate; };
+            const std::vector<Dev> devs{{480, 48000}, {128, 48000}, {441, 44100}, {512, 48000}, {256, 48000}, {480, 48000}};
+            std::size_t at = 0;
+            U was = 0;
+            int k = 0;
+            const auto r = autoRun(block, usualLead, 1, {256}, 48000, 900, [](Sim& s) { s.adapt = true; s.p[1].hostPpm = -60; }, [&](double t, Sim& m) {
+                auto& q = m.p[0];
+                const double x = t - 3 - 4 * double(at);
+                if (at >= devs.size() || x < 0) return;
+                const std::string h = n + std::to_string(devs[at].size) + " at " + std::to_string(int(devs[at].rate)) + ": ";
+                const auto& st = q.eng->peerStats(0);
+                if (k == 0) {
+                    ++k;
+                    q.eng->close();
+                    q.dev->sizes = {devs[at].size};
+                    q.dev->rate = devs[at].rate;
+                    if (!m.open(0)) expect(false, h + "opened");
+                    const unsigned need = P2Engine::leadFor(block, devs[at].size, devs[at].size, devs[at].rate);
+                    expect(q.eng->lead().used == std::max(usualLead, need), h + "its own lead");
+                }
+                if (k == 1 && x >= 1.5) { ++k; expect(!q.eng->session().outputOpen(), h + "locked until Recover"); q.own.recover(); }
+                if (k == 2 && x >= 2.5) { ++k; was = st.framesMissing; }
+                if (k == 3 && x >= 3.9) { k = 0; ++at; expect(st.framesMissing == was && q.eng->session().outputOpen(), h + "heard whole"); }
+            }, 3 + 4 * double(devs.size()));
+            expect(at == devs.size() && r.ends == 0, n + "all of them");
+        };
+        // The DAW's block instead of a sound card's buffer.
+        tests["autolead-daw-" + std::to_string(block)] = [autoRun, block, usualLead] {
+            for (const unsigned size : {128u, 256u, 480u, 512u}) {
+                const std::string n = "autolead-daw " + std::to_string(block) + ", in " + std::to_string(size) + ": ";
+                const auto r = autoRun(block, usualLead, 1, {size}, 48000, 300, [](Sim& s) { s.p[0].daw = std::make_unique<Daw>(); });
+                const auto& e = *r.s->p[0].eng;
+                expect(e.lead().used == std::max(usualLead, P2Engine::leadFor(block, size, size, 48000)) && e.lead().callback == size, n + "the lead for it");
+                expect(r.missing == 0 && r.gaps == 0 && e.session().outputOpen() && !e.summary().callbackTooLong, n + "heard whole");
+            }
+        };
+    }
+    // No lead is enough: not opened, nothing played, and it is told. Another
+    // buffer opens. With the option off it opens as before.
+    tests["autolead-refused"] = [autoRun] {
+        for (const bool daw : {false, true}) {
+            const std::string n = std::string("autolead-refused, ") + (daw ? "a DAW: " : "a sound card: ");
+            int k = 0;
+            const auto r = autoRun(64, 4, 1, {256}, 48000, 300, [daw](Sim& s) { if (daw) s.p[0].daw = std::make_unique<Daw>(); }, [&](double t, Sim& m) {
+                auto& q = m.p[0];
+                if (k == 0 && t >= 4) {
+                    ++k;
+                    q.eng->close();
+                    q.opened = false;
+                    if (daw) q.daw->release(*q.dev);
+                    q.dev->sizes = {1024};
+                    if (daw) q.daw->prepare(*q.dev);
+                    const std::size_t heard = q.dev->left.size();
+                    const auto e = q.eng->open({daw ? br::HostBackend::kName : "manual", 48000, 0, 0, 1, 0, ""});
+                    const auto x = q.eng->summary();
+                    expect(e == OpenError::callback && q.dev->left.size() == heard, n + "not opened");
+                    expect(x.output == EngineSummary::Output::closed && x.action == EngineSummary::Action::reopen && x.callbackTooLong && x.leadNeeded == 0 && x.lead.why == Why::tooLong && x.lead.used == 0 && x.lead.callback == 1024 && !x.sending, n + "told why");
+                    expect(q.eng->restart() == OpenError::callback, n + "nor by a restart");
+                    if (daw) q.daw->release(*q.dev);
+                    q.dev->sizes = {256};
+                    if (daw) q.daw->prepare(*q.dev);
+                    else if (!m.open(0)) expect(false, n + "opened with another buffer");
+                }
+                if (k == 1 && t >= 6) { ++k; q.press(); }
+            });
+            const auto& e = *r.s->p[0].eng;
+            expect(e.session().outputOpen() && e.lead().used == 4 && e.lead().why == Why::asSet && !e.summary().callbackTooLong, n + "opened with another buffer");
+        }
+        const auto off = autoRun(64, 4, 0, {1024}, 48000, 300);
+        expect(off.s->p[0].eng->session().outputOpen() && off.missing > 0 && off.s->p[0].eng->summary().callbackTooLong && off.s->p[0].eng->lead().used == 4, "autolead-refused, the option off: as before");
+        P2Config c{};
+        expect(c.autoLead, "autolead-refused: on by default");
+        c.previousDefaults();
+        expect(!c.autoLead, "autolead-refused: off with the defaults before");
+    };
     // Research, not in CTest: RA rate, LATE us the worker wakes late.
     tests["callback-look"] = [largeRun] {
         const double rate = std::getenv("RA") ? std::atof(std::getenv("RA")) : 48000;

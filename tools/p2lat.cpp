@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> kv{{"n", "2"}, {"dev", "128"}, {"block", "128"}, {"lead", "2"}, {"aoo_ms", "10"},
                                           {"seconds", "20"}, {"net_ms", "1"}, {"jitter_ms", "1"}, {"loss", "0"},
                                           {"ppm", "0,30,-20,10,-30,20"}, {"seed", "1"}, {"dev_jitter_us", "0"}, {"verbose", "0"},
-                                          {"resend", ""}, {"legacy", "0"}, {"trim", "0"}, {"refill", ""}, {"open_gap_us", "667"}};
+                                          {"resend", ""}, {"legacy", "0"}, {"trim", "0"}, {"refill", ""}, {"autolead", ""}, {"open_gap_us", "667"}};
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const auto eq = a.find('=');
@@ -243,6 +243,7 @@ int main(int argc, char** argv) {
     if (kv["legacy"] == "1") cfg.previousDefaults();
     if (!kv["resend"].empty()) cfg.aooResendLimit = std::atoi(kv["resend"].c_str());
     cfg.trimStart = kv["trim"] == "1";
+    if (!kv["autolead"].empty()) cfg.autoLead = kv["autolead"] == "1";  // default: on, APR-010
     if (!kv["refill"].empty()) cfg.steadyRefill = kv["refill"] == "1";  // default: the engine's (on, APR-004)
     std::printf("options %s\n", optionsText(cfg).c_str());
     cfg.input = InputSource::device;
@@ -421,8 +422,8 @@ int main(int argc, char** argv) {
                 const double send = S.sendAt[s];
                 const double due = L.net->dueOf(unsigned(L.slotOf[p]), U(send));
                 const U kOut = f / L.eng->config().block;
-                if (kOut < L.eng->config().lead) continue;
-                const U k = kOut - L.eng->config().lead;
+                if (kOut < L.eng->lead().used) continue;
+                const U k = kOut - L.eng->lead().used;
                 if (k >= L.tickAt.size() || L.tickAt[k] < 0 || due < 0) continue;
                 const double tick = L.tickAt[k];
                 const double played = cr->entry + double(cr->n + (f - cr->first)) * upfL;

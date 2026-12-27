@@ -317,6 +317,7 @@ int main(int argc, char** argv) {
         else if (k == "stereo") cfg.sendChannels = v == "1" ? 2 : 1;  // BL-015: everyone sends two channels (the same signal on both)
         else if (k == "sinc") cfg.sincResampler = v == "1";  // BL-016 research
         else if (k == "conceal") cfg.recovery.conceal = v == "1";  // BL-014 research
+        else if (k == "autolead") cfg.autoLead = v == "1";  // APR-010 (default 1): enough lead for the device's callbacks
         else if (k == "refill") cfg.steadyRefill = v == "1";  // BL-027 (default 1, APR-004): no false underrun while playing
         else if (k == "trim") cfg.trimStart = v == "1";  // BL-012 B3 research: drop a start surplus block while the output is locked
         else if (k == "legacy") {}  // 1: the defaults before APR-003 and APR-004 (applied above)
@@ -407,9 +408,11 @@ int main(int argc, char** argv) {
         if (e != OpenError::none) {
             std::fprintf(stderr, "open %s failed %s%s%s\n", s->name, eng::openErrorName(e), s->host ? " refusal=" : "",
                          s->host ? br::refusalName(s->host->refusal()) : "");
+            if (e == OpenError::callback) std::fprintf(stderr, "%s\n", silence::leadText(*s->eng).c_str());
             dawSide.stop();
             return 2;
         }
+        if (s->eng->lead().used != s->eng->lead().set) std::printf("%s %s\n", s->name, silence::leadText(*s->eng).c_str());
         s->eng->start();
         if (s == &A && bridge) dawSide.mark.store(true, std::memory_order_release);
         std::this_thread::sleep_for(std::chrono::microseconds(2667));

@@ -315,6 +315,10 @@ public:
         }
     }
 
+    // Owner, after an open() that came to nothing although this backend agreed: the
+    // engine cannot serve the DAW's block (APR-010). The plugin tells the user.
+    void refuseBlock() noexcept { (void)refuse(Refusal::block); }
+
     // One pass over the up ring (the backend thread, or a test in manual
     // mode). Returns the number of records handled.
     std::size_t pump() noexcept {

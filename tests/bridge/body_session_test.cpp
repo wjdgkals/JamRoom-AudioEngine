@@ -3,6 +3,7 @@
 // leaves behind.
 //
 //   body_session_test steps          how time and counts go to the steps (no clock)
+//   body_session_test refused DIR   a DAW whose block is too long for any lead
 //   body_session_test session DIR    a scripted DAW (BridgeClient on a thread of
 //                                    its own) against the body, in real time,
 //                                    loopback only, nothing played
@@ -214,6 +215,75 @@ static void session(const std::string& dir) {
     if (!failures) std::remove(file.c_str());
 }
 
+// APR-010: the DAW's block is too long for any lead. Tried once, told in the log
+// and to the plugin; the next setting is served.
+static void refused(const std::string& dir) {
+#ifdef _WIN32
+    const std::string id = std::to_string(_getpid());
+#else
+    const std::string id = std::to_string(::getpid());
+#endif
+    const std::string file = dir + "/body_refused_" + id + ".log";
+    std::remove(file.c_str());
+    body::Options o;
+    o.shared = "jamroom-bridge-refused-" + id;
+    o.seconds = 30;
+    o.cfg.block = 64;
+    o.cfg.lead = 4;
+    o.cfg.aooBufferMs = 5;
+    std::atomic<char> key{0};
+    std::atomic<bool> told{false}, stayed{false}, served{false};
+    body::Host host;
+    host.command = [&] { return key.exchange(0); };
+    std::thread daw([&] {
+        const auto wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(20)); };
+        br::SharedRegion map;
+        if (map.open(o.shared)) {
+            br::BridgeClient plugin(map.get(), 0xDA18);
+            const auto play = [&](int n, auto until, int most) {
+                if (!plugin.activate(48000, n, 2, true)) return false;
+                std::vector<float> l(1024), rr(1024);
+                float* io[2]{l.data(), rr.data()};
+                U next = br::nowUs();
+                bool ok = false;
+                for (int k = 0; k < most && !ok; ++k) {
+                    while (br::nowUs() < next) br::preciseSleepUs(200);
+                    plugin.process(io, 2, io, 2, n);
+                    next += U(n) * 1000000 / 48000;
+                    ok = until();
+                }
+                return ok;
+            };
+            told = play(1024, [&] { return plugin.status().hostRefusal == std::uint32_t(br::Refusal::block); }, 250);
+            stayed = !play(1024, [&] { return plugin.status().serving; }, 50);  // activated again: tried again, once
+            plugin.deactivate();
+            wait();
+            served = play(256, [&] { return plugin.status().serving; }, 900);
+            for (int i = 0; i < 10; ++i) wait();
+            plugin.deactivate();
+        }
+        key = 'q';
+    });
+    {
+        pair::Log log;
+        expect(log.open(file), "log opened");
+        log.quiet();
+        expect(body::run(o, host, log) == 0, "the body went on");
+    }
+    daw.join();
+    br::SharedRegion::unlink(o.shared);
+    std::ifstream in(file);
+    const std::string all{std::istreambuf_iterator<char>(in), {}};
+    std::size_t times = 0;
+    for (std::size_t at = all.find("NOT OPENED"); at != std::string::npos; at = all.find("NOT OPENED", at + 1)) ++times;
+    expect(told && stayed, "a block of 1024 is refused, and the plugin is told");
+    expect(times >= 1 && times <= 2, "tried once for each setting, not again and again");
+    expect(all.find("too many for block=64") != std::string::npos, "the log says what to change");
+    expect(served && all.find("used=4 added_ms=0.00 reason=as_set device_buffer=256") != std::string::npos, "a smaller block is served");
+    if (failures) std::printf("%s\n", all.c_str());
+    else std::remove(file.c_str());
+}
+
 int main(int argc, char** argv) {
     const std::string k = argc > 1 ? argv[1] : "";
 #ifdef _WIN32
@@ -223,7 +293,8 @@ int main(int argc, char** argv) {
     aoo_initialize();
     if (k == "steps") steps();
     else if (k == "session" && argc > 2) session(argv[2]);
-    else { std::fprintf(stderr, "usage: body_session_test steps | session DIR\n"); return 2; }
+    else if (k == "refused" && argc > 2) refused(argv[2]);
+    else { std::fprintf(stderr, "usage: body_session_test steps | session DIR | refused DIR\n"); return 2; }
     std::printf("%s %s\n", k.c_str(), failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

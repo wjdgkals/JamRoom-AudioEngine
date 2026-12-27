@@ -156,6 +156,7 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
     double sessionSince = 0, lastT = 0;
     float statusPeak = 0;
     std::string tooLong;  // BL-041: as told
+    U refusedEpoch = 0;   // APR-010: the DAW's setting that is too long for any lead. Not tried again until it changes
     const auto counters = [&] {
         const auto& d = bridge.dawCalls();
         Counters c;
@@ -265,7 +266,7 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
             event("a_output_ended", d);
         }
         if (!aOpen) {
-            if (!bridge.outputs().empty()) {
+            if (const U epoch = region.pluginEpoch.load(std::memory_order_acquire); !bridge.outputs().empty() && epoch != refusedEpoch) {
                 const auto e = a.open(DeviceRequest{br::HostBackend::kName, 48000, 0, 0, int(o.cfg.sendChannels), 0, ""});
                 if (e == OpenError::none) {
                     was = counters();  // the calls are counted from 0 again; none came yet
@@ -278,7 +279,13 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
                     bridge.takeRequests(st, rc);  // baseline: earlier presses do nothing
                     log.line("bridge_open rate=48000 daw_max_block=%u bridge_latency_frames=%u output=locked (press Recover in the plugin)\n", region.pluginMaxBlock.load(), bridge.latencyFrames());
                     event("a_open");
+                    log.line("BODY t=%.1f %s\n", t, silence::leadText(a).c_str());
                     lastRefusal = br::Refusal::none;
+                } else if (e == OpenError::callback) {
+                    refusedEpoch = epoch;
+                    bridge.refuseBlock();
+                    ++now.refused;
+                    log.line("BODY t=%.1f %s\n", t, silence::leadText(a).c_str());
                 } else if (bridge.refusal() != lastRefusal) {
                     lastRefusal = bridge.refusal();
                     ++now.refused;

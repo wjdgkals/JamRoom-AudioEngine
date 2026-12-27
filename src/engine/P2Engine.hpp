@@ -711,6 +711,12 @@ private:
 struct P2Config {
     unsigned block{256};      // AOO block B (frames)
     unsigned lead{2};         // blocks between RX tick k and its output slot (Q + 1)
+    // APR-010 (default on in development): open() uses more blocks of lead than `lead` if the
+    // device's callbacks need them (P2Engine::leadFor), never fewer, and does not
+    // open one that no lead is enough for (OpenError::callback). It makes up for
+    // what the device takes at once, nothing else: late data is what `leadSlack`,
+    // the AOO buffer and `adaptive` are for. Off: `lead` as it is (BL-041).
+    bool autoLead{true};
     int aooBufferMs{10};      // AOO sink buffer, as stage455b dual (n=256: 10)
     int aooId{1};
     double rxPhase{0.25};     // RX tick at deviceTime(k*B) + phase * period
@@ -1040,7 +1046,7 @@ struct P2Config {
             return !on ? "0" : policy == Policy::lowLatency ? "low" : policy == Policy::stability ? "stability" : "1";
         }
     } adaptive{};
-    // The behaviour before APR-003, APR-004 and APR-005 (D-032, D-037, D-046). Kept
+    // The behaviour before APR-003, APR-004, APR-005 (D-032, D-037, D-046) and APR-010. Kept
     // for comparison and as the way back until Phase H decides.
     void previousDefaults() noexcept {
         leadSlack = false;
@@ -1048,6 +1054,7 @@ struct P2Config {
         txLateBlocks = 0;
         steadyRefill = false;
         aooResendLimit = -1;
+        autoLead = false;
     }
 };
 
@@ -1058,7 +1065,7 @@ inline std::string optionsText(const P2Config& c) {
            " trim=" + std::to_string(int(c.trimStart)) + " refill=" + std::to_string(int(c.steadyRefill)) +
            " slack_peer=" + std::to_string(int(c.slackPerPeer)) + " resend=" + std::to_string(c.aooResendLimit) +
            " conceal=" + std::to_string(int(c.recovery.conceal)) + " adapt=" + c.adaptive.text() + " skip=" + std::to_string(int(c.recovery.skipStall)) +
-           " stereo=" + std::to_string(int(c.sendChannels == 2)) + " sinc=" + std::to_string(int(c.sincResampler));
+           " autolead=" + std::to_string(int(c.autoLead)) + " stereo=" + std::to_string(int(c.sendChannels == 2)) + " sinc=" + std::to_string(int(c.sincResampler));
 }
 
 // Lock-free counters: one writer each, read by the owner.
@@ -1323,6 +1330,25 @@ private:
     std::atomic<U> w_{0}, r_{0}, lost_{0};
 };
 
+// APR-010 (docs/CALLBACK_BL041.md): the lead of the last open() and why it is that.
+struct LeadInfo {
+    enum class Why : std::uint8_t {
+        asSet,     // P2Config::lead, which is enough (or P2Config::autoLead is off)
+        callback,  // more, for the size of the device's callbacks
+        varying,   // more, since they came in several sizes when this device was open before
+        tooLong    // none is enough: not opened. A smaller device buffer or a larger P2Config::block
+    };
+    unsigned set{};       // P2Config::lead
+    unsigned used{};      // tooLong: 0
+    double addedMs{};     // of delay, by used - set
+    Why why{Why::asSet};
+    U callback{};         // the device's buffer (frames), 0: no device yet
+};
+inline const char* leadWhyName(LeadInfo::Why w) noexcept {
+    static const char* n[]{"as_set", "callback", "varying_callback", "too_long"};
+    return std::size_t(w) < 4 ? n[std::size_t(w)] : "?";
+}
+
 // BL-023 (docs/INTEGRATION.md): what an app needs to show, in one read. Status
 // only: nothing in the engine reads it, and nothing in it is a reason to press
 // Recover without the user. Its parts are read one after the other, so for a
@@ -1372,8 +1398,11 @@ struct EngineSummary {
     // tells of it, and Recover does not help. leadNeeded: the least lead that
     // is enough; 0 with callbackTooLong: none is, only a smaller device
     // buffer or a larger P2Config::block. What `adaptive` adds is not counted.
+    // With P2Config::autoLead only if the sizes turned out to vary: restart()
+    // uses leadNeeded then. Or, closed, since open() refused the device.
     bool callbackTooLong{};
     unsigned leadNeeded{};
+    LeadInfo lead{};                 // APR-010: of the last open()
     bool sending{};                  // own sound goes out
     SendOff sendOff{SendOff::start}; // !sending: why
     std::array<Peer, packetSources> peers{};  // by slot
@@ -1416,10 +1445,11 @@ public:
     P2Engine(DeviceBackend& backend, P2Config cfg, MonotonicClock clock = {nullptr, steadyUs},
              Sleeper sleeper = {nullptr, steadySleep})
         : cfg_(cfg), clock_(clock), sleeper_(sleeper), input_(clock.now),
-          session_(backend, clock, SourceFeed{this, &P2Engine::fillThunk, &P2Engine::resetThunk}),
+          session_(backend, clock, SourceFeed{this, &P2Engine::fillThunk, &P2Engine::resetThunk, &P2Engine::acceptThunk}),
           slots_(std::make_unique<std::array<Slot, maxPeers>>()) {
         cfg_.block = std::clamp<unsigned>(cfg_.block, 16, unsigned(maxFrames));
         cfg_.lead = std::max(1u, cfg_.lead);
+        lead_.set = lead_.used = cfg_.lead;
         cfg_.sendChannels = std::clamp(cfg_.sendChannels, 1u, 2u);
         cfg_.peers = std::clamp<unsigned>(cfg_.peers, 1, unsigned(maxPeers));
         cfg_.recovery.rampFrames = std::min(cfg_.recovery.rampFrames, cfg_.block);
@@ -1592,6 +1622,7 @@ public:
             session_.setCapture(CaptureFeed{});
         }
         request_ = request;
+        lead_ = {cfg_.lead, cfg_.lead};
         const auto e = session_.open(request);
         if (e != OpenError::none) return e;
         if (!setupAoo()) {
@@ -1708,6 +1739,7 @@ public:
         const double lead = std::max(1.0, std::ceil(need / block - 1e-9));
         return lead < double(FrameQueue::normal) ? unsigned(lead) : 0;  // more do not fit the frame queue
     }
+    const LeadInfo& lead() const noexcept { return lead_; }  // owner: P2Config::lead and what open() made of it
     U largestCallback() const noexcept { return biggest_.load(std::memory_order_relaxed); }  // frames, since open
     // BL-023, owner, as often as the app likes: see EngineSummary.
     EngineSummary summary() const noexcept {
@@ -1717,6 +1749,7 @@ public:
         EngineSummary r{};
         const auto state = session_.state();
         r.fault = state == DeviceState::closed ? DeviceFault::none : session_.fault();
+        r.lead = lead_;
         const U quiet = session_.quietUs();
         const bool calls = state == DeviceState::open && r.fault == DeviceFault::none && quiet <= statusFreshUs;
         bool ready = false, anyone = false;
@@ -1739,11 +1772,14 @@ public:
         }
         r.sending = state == DeviceState::open && r.fault == DeviceFault::none && input_.enabled();
         if (!r.sending) r.sendOff = input_.enabled() ? SendOff::deviceFault : input_.offReason();
-        if (state == DeviceState::closed) return r;
+        if (state == DeviceState::closed) {
+            r.callbackTooLong = lead_.why == LeadInfo::Why::tooLong;
+            return r;
+        }
         r.ownerLost = state == DeviceState::open && !session_.owned();
         if (const U largest = biggest_.load(std::memory_order_relaxed)) {  // 0: not called yet
             const unsigned lead = leadFor(cfg_.block, largest, callbackGcd_.load(std::memory_order_relaxed), rate_, cfg_.rxPhase);
-            r.callbackTooLong = !lead || cfg_.lead < lead;
+            r.callbackTooLong = !lead || lead_.used < lead;
             r.leadNeeded = r.callbackTooLong ? lead : 0;
         }
         r.why = session_.endSinceOpen();
@@ -2007,7 +2043,7 @@ private:
         U slackSince{};  // slackPerPeer: tick k has waited for data since (0: not)
         U lookAt{};      // slackPerPeer: when the waiting tick asked to be looked at again
         // BL-013 C2 (adaptive)
-        unsigned extra{};     // blocks of lead beyond cfg_.lead
+        unsigned extra{};     // blocks of lead beyond lead_.used
         unsigned kept{};      // the extra when the wait going on (or the outage it became) began
         unsigned owed{};      // blocks waited for that may turn out to be lost ones
         unsigned back{};      // blocks being handed back to AOO's queue: ticks to leave out
@@ -2197,7 +2233,7 @@ private:
         const U big = std::max<U>(biggest_.load(std::memory_order_relaxed), 1);
         const U g = std::gcd(std::max<U>(1, callbackGcd_.load(std::memory_order_relaxed)), U(cfg_.block));
         const double margin = cfg_.leadSlackMarginUs ? double(cfg_.leadSlackMarginUs) : std::max(1000.0, double(periodUs()) / 2);
-        return rxClock_.timeUs(double((k + cfg_.lead) * cfg_.block) - double(big > g ? big - g : 0)) - margin;
+        return rxClock_.timeUs(double((k + lead_.used) * cfg_.block) - double(big > g ? big - g : 0)) - margin;
     }
     // Before a tick runs: the time (us) to look again, or 0 to run it now. RX
     // worker only; it never blocks here, so the socket is drained at every
@@ -2285,7 +2321,7 @@ private:
     // The device gets a block without an original; the reserve is one larger.
     void blank(Slot& sl) noexcept {
         static constexpr float zeros[maxFrames]{};
-        (void)sl.queue.write(sl.k + cfg_.lead + sl.extra, zeros, false, sl.rxSeen, nullptr, Shortage::data, false, Holes{}, sl.streams);
+        (void)sl.queue.write(sl.k + lead_.used + sl.extra, zeros, false, sl.rxSeen, nullptr, Shortage::data, false, Holes{}, sl.streams);
         sl.needUs += double(periodUs());
         setExtra(sl, sl.extra + 1);
     }
@@ -2321,7 +2357,7 @@ private:
     // callback and one block of its lateness.
     unsigned maxExtra() const noexcept {
         const U B = cfg_.block, callback = (std::max<U>(biggest_.load(std::memory_order_relaxed), 1) + B - 1) / B;
-        const U holds = FrameQueue::slots - 2, used = cfg_.lead + callback;
+        const U holds = FrameQueue::slots - 2, used = lead_.used + callback;
         return unsigned(std::min<U>(blocksOf(budget_.mostMs), holds > used ? holds - used : 0));
     }
     unsigned blocksOf(double ms) const noexcept { return (unsigned(ms * (rate_ > 0 ? rate_ : 48000.0) / 1000) + cfg_.block - 1) / cfg_.block; }
@@ -2467,7 +2503,7 @@ private:
             }
             heard = playing && part == Part::sound;
         }
-        const auto w = sl.queue.write(sl.k + cfg_.lead + sl.extra, pcm, heard, sl.rxSeen, &ahead, why, zeroed && heard, heard ? felt : Holes{}, sl.streams,
+        const auto w = sl.queue.write(sl.k + lead_.used + sl.extra, pcm, heard, sl.rxSeen, &ahead, why, zeroed && heard, heard ? felt : Holes{}, sl.streams,
                                       heard && sl.stereo ? right : nullptr);
         if (w == FrameQueue::Write::ok) {
             if (heard && fill >= 0.f) sl.stats.waitingFrames.store(ahead + cfg_.block + U(std::lround(double(fill) * sl.capacity)), std::memory_order_relaxed);
@@ -3994,6 +4030,35 @@ private:
         resyncNeed_ = cfg_.recovery.resyncBlocks ? cfg_.recovery.resyncBlocks : unsigned((frames + B - 1) / B) + 2;  // auto: blocks in the AOO sink buffer + 2
         for (auto& sl : *slots_) sl.capacity = double(aooCapacity_.load(std::memory_order_relaxed));
     }
+    // APR-010, owner, between the device's answer and its start: the lead for
+    // it. False: none is enough. Callbacks are taken to have the size of the
+    // buffer, as those of a sound card; what the same device (name, rate, buffer)
+    // did when it was open last is known better.
+    static bool acceptThunk(void* p, const Negotiated& n) { return static_cast<P2Engine*>(p)->accept(n); }
+    bool accept(const Negotiated& n) {
+        const U buffer = U(n.buffer);
+        const bool same = seen_.buffer == n.buffer && seen_.rate == n.rate && seen_.output == request_.output;
+        if (!same) seen_.step = 0;
+        else if (const U g = callbackGcd_.load(std::memory_order_relaxed)) seen_.step = std::gcd(seen_.step, g);
+        callbackGcd_.store(0, std::memory_order_relaxed);  // told: not for another device, too
+        seen_.buffer = n.buffer;
+        seen_.rate = n.rate;
+        seen_.output = request_.output;
+        lead_.callback = buffer;
+        if (!cfg_.autoLead) return true;
+        const unsigned plain = leadFor(cfg_.block, buffer, buffer, n.rate, cfg_.rxPhase);
+        const unsigned need = leadFor(cfg_.block, buffer, std::gcd(buffer, seen_.step), n.rate, cfg_.rxPhase);
+        if (!need) {
+            lead_.used = 0;
+            lead_.why = LeadInfo::Why::tooLong;
+            return false;
+        }
+        if (need <= cfg_.lead) return true;
+        lead_.used = need;
+        lead_.why = plain < need ? LeadInfo::Why::varying : LeadInfo::Why::callback;
+        lead_.addedMs = double((need - cfg_.lead) * cfg_.block) * 1000 / n.rate;
+        return true;
+    }
     static void resetThunk(void* p) noexcept { static_cast<P2Engine*>(p)->resetDevice(); }
     void resetDevice() noexcept {  // DeviceSession::open, callbacks quiescent
         rate_ = session_.negotiated().rate;  // before the first callback, which reads both
@@ -4001,7 +4066,7 @@ private:
         if (shape_.conceal) shape_.conceal = std::clamp(unsigned(rate_ / 100), 1u, cfg_.recovery.concealFrames);  // APR-006: 10 ms at any rate
         endOutages();
         for (auto& sl : *slots_) {
-            sl.queue.reset(cfg_.block, adaptive_ ? FrameQueue::slots : FrameQueue::normal, cfg_.recovery.skipStall);
+            sl.queue.reset(cfg_.block, adaptive_ ? FrameQueue::slots : FrameQueue::normal + (lead_.used - cfg_.lead), cfg_.recovery.skipStall);
             sl.tail = FrameQueue::Tail{};
             sl.heard.store(0, std::memory_order_relaxed);
             sl.unplayed = 0;
@@ -4046,6 +4111,8 @@ private:
     // BL-022: the largest one since open. Not stats_.maxCallback, which is never
     // reset: the deadlines would stay those of a larger buffer used before.
     std::atomic<U> biggest_{0};
+    LeadInfo lead_{};  // owner, written while nothing runs
+    struct { std::string output; int buffer{}; double rate{}; U step{}; } seen_{};  // APR-010: the device open last
     U synthFrame_{};
     // APR-006: frames at the end of the last callback in which nobody played,
     // after somebody did; frames of it that were concealment alone (a hold).

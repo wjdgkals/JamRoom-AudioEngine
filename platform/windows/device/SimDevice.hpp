@@ -220,6 +220,7 @@ inline const char* openErrorName(OpenError e) {
     case OpenError::format: return "format";
     case OpenError::prepare: return "prepare";
     case OpenError::start: return "start";
+    case OpenError::callback: return "callback_too_long";
     }
     return "?";
 }
