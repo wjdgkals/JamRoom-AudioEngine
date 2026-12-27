@@ -2370,6 +2370,10 @@ private:
     // there for this worker's own delays. By number, not by what is queued: the
     // time of lost blocks goes by without them (endWait).
     bool leadSpent(const Slot& sl) const noexcept {
+        // Not of a sender with larger blocks: the next one brings several at once,
+        // and a small budget (`low`) would drop them again (review). Nor on
+        // another time axis than playAt() was measured on.
+        if (sl.each >= 1.5 || sl.needSteps != rxClock_.steps()) return false;
         const double due = sl.newest >= 0 ? playAt(sl, sl.newest) : -1;
         return due >= 0 && double(sl.newestUs) > due;
     }

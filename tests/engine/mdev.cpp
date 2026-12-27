@@ -8855,6 +8855,39 @@ int main(int argc, char** argv) {
                     expect(r.clean && !r.locked && r.times <= 1, n + "the stall itself at most, not this worker's delays after it");
                 }
         };
+    // Found by review: blocks of 256 to a listener of 64 with the small budget. Silence spent to give
+    // the lead back brought the next large block, and what it had won was dropped again: interrupted
+    // 6 times instead of once.
+    tests["never-larger"] = [] {
+        auto sp = build(2);
+        auto& s = *sp;
+        s.block = 64; s.lead = 4; s.aooMs = 5; s.seconds = 60; s.wakeTimes = true; s.adapt = true; s.noRef = true; s.stallMs = 5000;
+        s.policy = P2Config::Adaptive::Policy::lowLatency;
+        s.sizes = {{64}, {256}};
+        s.p[1].block = 256;
+        const double until = std::exchange(Path::until, 55.0);
+        for (auto& q : s.p) {
+            q.rec.supplyHoldMs = 500; q.rec.conceal = q.rec.skipStall = true;
+            q.paths = std::make_unique<Paths>();
+            q.paths->at.resize(1);
+        }
+        s.p[0].paths->at[0].seed = 11;
+        s.p[0].paths->at[0].jitterMs = 4;
+        make(s, 1);
+        for (auto& q : s.p) q.dev->stallMode = 2;
+        Path w;
+        w.seed = 11 * 77 + 5;
+        for (const auto& x : w.windows(5, 30)) s.p[1].dev->stalls.push_back({x.first, (x.second - x.first) * 1000});
+        mesh(s, 2);
+        run(s, {0, 1});
+        Path::until = until;
+        s.p[0].eng->close();
+        s.p[0].own.tick();
+        U times = 0, frames = 0;
+        for (const auto& o : s.p[0].own.outages) if (o.heard && o.from >= sec(10.5)) { ++times; frames += o.frames; }
+        std::printf("INFO never-larger: out %llu times, %.1f ms; %llu blocks dropped\n", (unsigned long long)times, double(frames) / 48, (unsigned long long)s.p[0].eng->peerStats(0).waitDropped);
+        expect(times <= 2 && !s.p[0].eng->session().outputEndCount(OutputEnd::noReadySources), "never-larger: no more than without giving the lead back");
+    };
     // Research, not in CTest.
     tests["never-look"] = [neverRun] {
         const auto env = [](const char* k, double v) { const char* e = std::getenv(k); return e ? std::atof(e) : v; };
