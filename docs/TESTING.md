@@ -16,7 +16,7 @@ build/p2multi --allow-loopback-and-recover 4 24 fault=gap fault_ms=100   # 4.5.5
 
 ## 2. 시험 목록
 
-2026-12-27 현재 전체 645개(결정적 623, 실시간 21, 장시간 1. Linux, `JAE_BRIDGE_PLUGIN=OFF`, 도구 켬). 표는 묶음별 설명이고, 정확한 목록과 개수는 `ctest --test-dir build -N`(라벨은 `-L`, `-LE`)이 기준이다.
+2026-12-27 현재 전체 652개(결정적 630, 실시간 21, 장시간 1. Linux, `JAE_BRIDGE_PLUGIN=OFF`, 도구 켬). 표는 묶음별 설명이고, 정확한 목록과 개수는 `ctest --test-dir build -N`(라벨은 `-L`, `-LE`)이 기준이다.
 
 | 묶음 | CTest 이름 | 개수 | 장치 | 내용 |
 |---|---|---|---|---|
@@ -32,6 +32,7 @@ build/p2multi --allow-loopback-and-recover 4 24 fault=gap fault_ms=100   # 4.5.5
 | P2 가상 장시간 | `engine_clock_hour` | 1 | 없음 | 별도 `long` 라벨, 기본·새니타이저 CI 제외 |
 | P2 실시간 | `engine_loopback_realtime` | 1 | 없음 | 스레드 가상 장치 2개, 실제 AOO 루프백, 합성 PCM, 명시 Recover, 18 s |
 | 앱의 작업 스레드 준비(BL-045) | `engine_host_waits`, `engine_host_engine` | 2 | 없음 | `docs/INTEGRATION.md`대로 준비했을 때 깨는 시각의 늦음(기본 대기와 함께 잼, 중앙값 1 ms 미만), 두 작업 스레드의 MMCSS 등록(Windows), 출력은 잠긴 채 |
+| 3–4명, 끊긴 뒤 남는 지연(BL-046) | `engine_recovery_band-*`, `engine_recovery_goal-gap-*` | 7 | 없음 | 4명에게 여러 장애를 동시에, 한 명의 장애가 번지지 않는지, 빼는 중에 상대가 끊긴 뒤 지연이 돌아오는지(가상) |
 | 두 컴퓨터용 연결 결정적(BL-017) | `engine_remote_*` | 15 | 없음 | 주소로만 연결한 두 엔진: 한쪽이 늦게 시작, 껐다 다시 켬(잠금 유지, 명시적 Recover), 모르는 주소의 패킷, 포트·기본 루프백, 시계 차이 측정, 측정용 메시지 검사 |
 | 상대 값의 검사(BL-032) | `engine_remote_hostile`, `_cut`, `_garbled`, `_greedy`, `_jump`, `_formats`, 대기열 넘침(BL-040) `_overrun`, `_stale`, `_bursts` | 위에 포함 | 없음 | 잘못된 형식과 패킷, 잘린 패킷, 무작위로 바꾼 메시지 10만 개, 지나친 요청(`docs/HOSTILE_BL032.md`) |
 | 두 컴퓨터 사이의 지연 측정(BL-017) | `path_latency` | 1 | 없음 | 소리 조각 찾기(손실·반전·현·일정한 음), 상대 값의 검사, 시계 차이의 오차, 출력 기록, 가상 시간에서 알려진 지연과의 일치 |

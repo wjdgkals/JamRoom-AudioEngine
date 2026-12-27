@@ -3560,9 +3560,11 @@ private:
                 sl.stats.corrMilliPpm.store(0, std::memory_order_relaxed);
                 sl.occWait = U(O.doseWaitSec * (rate_ > 0 ? rate_ : 48000.0) / double(cfg_.block));
             }
-            // BL-046: it was not the drain that emptied the queue; nothing came. As much as
-            // was queued did not bridge that: kept, it would be delay for good and no help.
-            if (const double was = std::exchange(sl.occBefore, -1); was >= 0) sl.occGoal = was;
+            // BL-046: it was not the drain that emptied the queue; nothing came. What was
+            // queued did not bridge that, and would stay as delay for good. It would bridge
+            // shorter pauses, though, and without the hold one of those locks the output
+            // (D-076): there the raised goal stays.
+            if (const double was = std::exchange(sl.occBefore, -1); was >= 0 && cfg_.recovery.supplyHoldMs) sl.occGoal = was;
             if (goalMode() && sl.u != 0) correct(sl, 0);  // no jump in the tags; what it still drains is seen after
             return;
         }

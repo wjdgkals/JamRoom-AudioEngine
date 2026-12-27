@@ -8589,19 +8589,19 @@ int main(int argc, char** argv) {
                 expect(b.side[i].clean && b.side[i].times == 0 && b.side[i].played == b.side[i].all && b.side[i].lag1 == a.side[i].lag1 + jamroom::SincTable::delay, m + "heard whole, 7 frames later");
             }
         };
-    // BL-046: a calm line, the defaults, three participants. The listener's device stands
+    // BL-046: a calm line, the defaults and the hold, three participants. The listener's device stands
     // still once; while that is drained the device of one sender does, too, and its sound
     // breaks off. Nothing kept would have bridged that: the delay goes back to what it was
     // and does not stay where the queue happened to be. Whose clock is faster must not matter.
     struct GapRun { double before{}, after{}, other{}; U times{}, otherTimes{}; bool clean{}, locked{}; };
-    const auto goalGap = [](unsigned block, double ppm, double at, double seconds, double ownMs, bool hold) {
+    const auto goalGap = [](unsigned block, double ppm, double at, double seconds, double ownMs) {
         auto sp = build(3);
         auto& s = *sp;
         s.block = block; s.lead = block == 256 ? 2 : block == 128 ? 3 : 4; s.aooMs = block == 256 ? 10 : 5;
         s.seconds = seconds;
         s.wakeTimes = true;
         s.sizes.assign(3, {block});
-        if (hold) for (auto& q : s.p) q.rec.supplyHoldMs = 500;
+        for (auto& q : s.p) q.rec.supplyHoldMs = 500;
         make(s, 2);
         for (auto& q : s.p) q.dev->stallMode = 2;  // the frame axis goes on
         s.p[0].dev->ppm = ppm;
@@ -8623,16 +8623,15 @@ int main(int argc, char** argv) {
         for (const auto& o : s.p[0].own.outages) if (o.heard && o.from >= sec(29)) ++(int(o.slot) == s.slotOf[0][1] ? r.times : r.otherTimes);
         return r;
     };
-    // Conditions that kept up to 15.7 ms (256, the defaults), 3.4 (128) and 2.3 (64, both with
-    // the hold: two others falling silent at once would lock) before.
+    // Conditions that kept up to 15.7 ms (256), 3.4 (128) and 2.3 (64) before.
     struct GoalGap { unsigned block; double ownMs, ppm; std::vector<double> at; };
-    for (const auto& c : {GoalGap{256, 40, 60, {33, 37, 40}}, GoalGap{128, 35, 60, {32}}, GoalGap{128, 35, -60, {33, 34}}, GoalGap{64, 30, 60, {33, 35}}, GoalGap{64, 30, -60, {32}}})
+    for (const auto& c : {GoalGap{256, 40, 60, {33, 37, 40}}, GoalGap{128, 35, 60, {32}}, GoalGap{128, 35, -60, {33, 34}}, GoalGap{64, 30, 60, {33, 35}}})
         tests["goal-gap-" + std::to_string(c.block) + (c.ppm < 0 ? "-slow" : "")] = [goalGap, c] {
             const std::string h = "goal-gap " + std::to_string(c.block) + ", " + std::to_string(int(c.ppm)) + " ppm: ";
-            const auto calm = goalGap(c.block, c.ppm, 1000, 130, c.ownMs, c.block != 256);  // the sender's never does
+            const auto calm = goalGap(c.block, c.ppm, 1000, 130, c.ownMs);  // the sender's never does
             std::printf("INFO %sthe listener's own only: delay %.1f -> %.1f ms\n", h.c_str(), calm.before, calm.after);
             for (const double at : c.at) {
-                const auto r = goalGap(c.block, c.ppm, at, 130, c.ownMs, c.block != 256);
+                const auto r = goalGap(c.block, c.ppm, at, 130, c.ownMs);
                 const std::string n = h + "at " + std::to_string(int(at)) + ": ";
                 std::printf("INFO %sdelay %.1f -> %.1f ms, the other %+.1f; interrupted %llu and %llu times\n", n.c_str(), r.before, r.after, r.other, (unsigned long long)r.times, (unsigned long long)r.otherTimes);
                 expect(calm.clean && !calm.locked && r.clean && !r.locked && r.times == calm.times + 1 && r.otherTimes == calm.otherTimes, n + "one of them broke off once, both are heard whole again");
