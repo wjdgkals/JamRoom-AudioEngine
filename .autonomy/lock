@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261227-0457 2026-12-27T06:47:05Z BL-038 large callbacks fixed (274ff87), CI 52067435680/52067437508 in progress, next BL-041
+state=held
+holder=run-20261227-0657
+started=2026-12-27T06:57:59Z
+heartbeat=2026-12-27T06:57:59Z
+note=-
