@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261227-1257 2026-12-27T15:04:37Z BL-043 구현·리뷰 완료, CI 확인 중(Linux 52120979198, Windows 52127211574)
+state=held
+holder=run-20261227-1557
+started=2026-12-27T15:57:35Z
+heartbeat=2026-12-27T15:57:35Z
+note=-
