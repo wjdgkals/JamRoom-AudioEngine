@@ -2091,7 +2091,8 @@ private:
         // 4.5.5e RX worker: stream state machine of the current participant
         StreamState st{StreamState::absent};
         U arrived{};       // datagrams since the last tick
-        U lastArrivalUs{}; // log, and `adaptive` (BL-048): newest datagram (engine clock)
+        U lastArrivalUs{}; // BL-001 log only: newest datagram (engine clock)
+        U newestUs{};      // BL-048, `adaptive`: when block `newest` came
         U downSince{};     // first unplayable tick of the current outage
         bool wasOut{};     // APR-002: an outage since the participant (or its sink) began
         bool down{};       // an outage of a stream that has played is open
@@ -2366,10 +2367,11 @@ private:
     }
     // BL-048, in a wait: even the newest block came after the tick that plays it was
     // due. All that comes after it will, too, and be played from the lead, which is
-    // there for this worker's own delays.
-    bool leadSpent(Slot& sl) const noexcept {
-        const double blocks = std::floor(queued(sl) / double(cfg_.block) + 0.5);  // the resampler may hold a little of it
-        return blocks >= 1 && double(sl.lastArrivalUs) > tickDue(sl.k + sl.extra + U(blocks) - 1);
+    // there for this worker's own delays. By number, not by what is queued: the
+    // time of lost blocks goes by without them (endWait).
+    bool leadSpent(const Slot& sl) const noexcept {
+        const double due = sl.newest >= 0 ? playAt(sl, sl.newest) : -1;
+        return due >= 0 && double(sl.newestUs) > due;
     }
     // The device gets a block without an original; the reserve is one larger.
     void blank(Slot& sl) noexcept {
@@ -2949,6 +2951,7 @@ private:
             if (sl.newest >= 0 && seq > sl.newest + 1) sl.missTo = seq - 1;
             if (seq > sl.newest) {
                 sl.newest = seq;
+                if (adaptive_) sl.newestUs = clock_.now(clock_.data);
                 sl.headNew = true;
             }
         }
@@ -2975,7 +2978,7 @@ private:
         }
         if (behind) answered(sl, seq, taken);
         ++sl.arrived;
-        if (streamLog_ || adaptive_) sl.lastArrivalUs = clock_.now(clock_.data);
+        if (streamLog_) sl.lastArrivalUs = clock_.now(clock_.data);
         sl.stats.arrivals.fetch_add(1, std::memory_order_relaxed);
     }
     // ---- APR-005 (docs/RESEND_BL029.md 6): when to ask for a missing block
