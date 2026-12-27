@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261227-1044 2026-12-27T12:04:05Z APR-010 in place (b15db62), CI 52102542316/52102539931 in progress, next BL-043
+state=held
+holder=run-20261227-1257
+started=2026-12-27T12:57:44Z
+heartbeat=2026-12-27T12:57:44Z
+note=-
