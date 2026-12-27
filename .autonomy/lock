@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261226-2357 2026-12-27T00:44:33Z BL-032 format of a stream, BL-007; CI 52031499251 and 52024532475 in progress
+state=held
+holder=run-20261227-0057
+started=2026-12-27T00:57:48Z
+heartbeat=2026-12-27T00:57:48Z
+note=-
