@@ -7728,6 +7728,180 @@ int main(int argc, char** argv) {
                 expect(b.side[i].clean && b.side[i].times == 0 && b.side[i].played == b.side[i].all && b.side[i].lag1 == a.side[i].lag1 + jamroom::SincTable::delay, m + "heard whole, 7 frames later");
             }
         };
+    // BL-023: what the summary for the app says, at every owner tick (10 ms), and
+    // whether what it says to do works.
+    struct Told {
+        std::vector<std::pair<double, EngineSummary>> at;
+        // Every one in [from, to) as `ok` says; at least one.
+        bool all(double from, double to, const std::function<bool(const EngineSummary&)>& ok) const {
+            std::size_t n = 0;
+            for (const auto& x : at)
+                if (x.first >= from && x.first < to) {
+                    ++n;
+                    if (ok(x.second)) continue;
+                    const auto& r = x.second;
+                    std::printf("INFO at %.2f: output %s, action %s, why %s, participant %s (%llu, %llu), sending %d %s\n", x.first, summaryName(r.output), summaryName(r.action), outputEndName(r.why), summaryName(r.peers[0].sound),
+                                (unsigned long long)r.peers[0].who, (unsigned long long)r.peers[0].id, int(r.sending), sendOffName(r.sendOff));
+                    return false;
+                }
+            return n > 0;
+        }
+    };
+    using Say = EngineSummary;
+    const auto told = [](unsigned block, bool ask, const std::function<void(Sim&)>& before, const Event& step) {
+        auto s = build(2);
+        s->block = block;
+        s->aooMs = block == 256 ? 10 : 5;
+        s->sizes = {{block}, {block}};
+        s->p[0].recoverAt = -1;  // the test presses
+        s->p[1].recoverAt = 2;
+        if (before) before(*s);
+        make(*s, 1);
+        s->p[0].dev->stallMode = 2;
+        Told r{};
+        if (ask) r.at.push_back({-1, s->p[0].eng->summary()});
+        mesh(*s, 2);
+        s->event = [&, ask](double t, Sim& m) {
+            if (ask) r.at.push_back({t, m.p[0].eng->summary()});
+            if (step) step(t, m);
+        };
+        run(*s, {0, 1});
+        s->event = nullptr;
+        return std::make_pair(std::move(r), std::move(s));
+    };
+    const auto isSay = [](Say::Output o, Say::Action a) { return [o, a](const Say& r) { return r.output == o && r.action == a; }; };
+    for (const unsigned block : {256u, 128u, 64u}) {
+        // Opening, Recover, Stop, a line that is out: the whole of an ordinary session.
+        tests["summary-" + std::to_string(block)] = [told, isSay, block] {
+            const std::string n = "summary " + std::to_string(block) + ": ";
+            for (const bool hold : {false, true}) {
+                const auto go = [&, hold](bool ask) {
+                    int k = 0;
+                    std::vector<U> ids;
+                    auto x = told(block, ask, [hold](Sim& s) {
+                        s.seconds = 16;
+                        s.p[0].fault = std::make_unique<FaultPlan>();
+                        s.p[0].fault->rules = {{0, 0, 1, 1, 0}, {0, 9, 9.3, 1, 0}, {0, 12, 13, 1, 0}};  // the peer starts late, two outages
+                        s.p[0].rec.supplyHoldMs = hold ? 500 : 0;
+                    }, [&](double t, Sim& m) {
+                        auto& o = m.p[0].own;
+                        const auto press = [&] { o.recover(); ids.push_back(o.recoverId); };
+                        if (k == 0 && t >= 0.5) { ++k; press(); }  // too early
+                        if (k == 1 && t >= 3) { ++k; press(); }
+                        if (k == 2 && t >= 6) { ++k; (void)m.p[0].eng->emergencyStop(); }
+                        if (k == 3 && t >= 7) { ++k; press(); }
+                        if (k == 4 && t >= 9.2) { ++k; if (!hold) press(); }  // out
+                        if (k == 5 && t >= 10.5) { ++k; if (!hold) press(); }
+                        if (k == 6 && t >= 15) { ++k; (void)m.p[0].eng->removePeer(0); }
+                        if (k == 7 && t >= 15.5) { ++k; m.p[0].eng->close(); m.p[0].opened = false; }
+                    });
+                    return std::make_tuple(std::move(x.first), std::move(x.second), ids);
+                };
+                const auto [r, s, ids] = go(true);
+                const std::string h = n + (hold ? "with a hold, " : "");
+                using O = Say::Output;
+                using A = Say::Action;
+                const auto sound = [](Say::Sound w) { return [w](const Say& x) { return x.peers[0].sound == w; }; };
+                expect(r.at[0].second.output == O::closed && r.at[0].second.action == A::reopen && r.at[0].second.peers[0].sound == Say::Sound::none && !r.at[0].second.sending, h + "not opened: closed, open it");
+                expect(r.all(0.1, 1, [&](const Say& x) { return isSay(O::locked, A::wait)(x) && x.why == OutputEnd::none && x.peers[0].sound == Say::Sound::starting && x.peers[0].who && x.peers[0].id == 2 && !x.sending; }), h + "nothing has come yet: wait");
+                expect(r.all(1.5, 3, [&](const Say& x) { return isSay(O::locked, A::recover)(x) && x.why == OutputEnd::none && sound(Say::Sound::playing)(x) && x.peers[0].channels == 1 && x.peers[0].stream == StreamState::playing; }), h + "it comes: Recover");
+                const auto isOpen = [&](const Say& x) { return isSay(O::open, A::none)(x) && x.why == OutputEnd::none && sound(Say::Sound::playing)(x) && x.peers[0].waitingMs > 0 && x.peers[0].waitingMs < 60; };
+                expect(r.all(3.1, 6, isOpen) && r.all(3.1, 6, [](const Say& x) { return x.sending; }), h + "open, and sending");
+                expect(r.all(6.02, 7, [&](const Say& x) { return isSay(O::locked, A::recover)(x) && x.why == OutputEnd::stopped && !x.sending && x.sendOff == SendOff::emergencyStop && sound(Say::Sound::playing)(x); }), h + "stopped by the user: Recover");
+                expect(r.all(7.1, 9, isOpen), h + "open again");
+                expect(r.all(9.1, 9.3, [&](const Say& x) { return isSay(hold ? O::waiting : O::locked, hold ? A::none : A::wait)(x) && x.why == (hold ? OutputEnd::none : OutputEnd::noReadySources) && sound(Say::Sound::interrupted)(x) && x.peers[0].waitingMs < 0; }), h + "the line is out");
+                expect(r.all(9.6, 10.5, [&](const Say& x) { return hold ? isOpen(x) : isSay(O::locked, A::recover)(x) && x.why == OutputEnd::noReadySources; }), h + "the line is back");
+                expect(r.all(10.6, 12, isOpen), h + "open again after the outage");
+                expect(r.all(12.7, 13, [&](const Say& x) { return isSay(O::locked, A::wait)(x) && x.why == OutputEnd::noReadySources; }), h + "out for too long");
+                expect(r.all(15.02, 15.5, [](const Say& x) { return x.peers[0].sound == Say::Sound::none && x.action == A::wait; }), h + "the participant left");
+                expect(r.all(15.52, 16, [&](const Say& x) { return isSay(O::closed, A::reopen)(x) && x.why == OutputEnd::none && !x.sending; }), h + "closed");
+                // What it says of Recover is what happens to one.
+                const auto& o = s->p[0].own;
+                const auto refused = [&](std::size_t i) { const auto* q = o.find(ids[i], Outcome::rejected); return q && q->reason == Reason::streamNotReady; };
+                expect(refused(0) && o.find(ids[1], Outcome::applied) && o.find(ids[2], Outcome::applied), h + "Recover is refused where it says wait and applied where it says Recover");
+                if (!hold) expect(refused(3) && o.find(ids[4], Outcome::applied), h + "the same after an outage");
+                expect(hashOut(*s) == hashOut(*std::get<1>(go(false))), h + "asking changes no sample");
+            }
+        };
+        // The device: a driver that hangs, a fault, an owner that was away.
+        tests["summary-device-" + std::to_string(block)] = [told, isSay, block] {
+            const std::string n = "summary-device " + std::to_string(block) + ": ";
+            using O = Say::Output;
+            using A = Say::Action;
+            struct Hung { const char* name; bool skip; unsigned limit; double ms; };
+            for (const Hung w : {Hung{"3 s", false, 0, 3000}, Hung{"3 s, skipStall", true, 5000, 3000}, Hung{"3 s, a limit", false, 500, 3000}, Hung{"0.1 s, skipStall", true, 5000, 100}}) {
+                const std::string h = n + w.name + ": ";
+                int k = 0;
+                const double back = 6 + w.ms / 1000;
+                A then{};
+                const auto x = told(block, true, [&](Sim& s) {
+                    s.seconds = 14;
+                    s.stallMs = w.limit;
+                    s.p[0].rec.skipStall = w.skip;
+                }, [&](double t, Sim& m) {
+                    auto& q = m.p[0];
+                    if (k == 0) { q.dev->stalls.push_back({6, w.ms}); ++k; }
+                    if (k == 1 && t >= 3) { ++k; q.own.recover(); }
+                    if (k == 2 && t >= back + 0.5) {  // does what it is told
+                        ++k;
+                        then = q.eng->summary().action;
+                        if (then == A::reopen && q.eng->restart() != OpenError::none) expect(false, h + "opened again");
+                        if (then == A::recover) q.own.recover();
+                    }
+                    if (k == 3 && t >= back + 2) { ++k; if (then == A::reopen) q.own.recover(); }
+                });
+                const auto& r = x.first;
+                const bool brief = w.ms < 250;
+                if (brief) {
+                    expect(then == A::none && r.all(3.1, 14, isSay(O::open, A::none)), h + "nothing to tell");
+                    continue;
+                }
+                if (w.limit == 500) {
+                    expect(r.all(6.3, 6.5, isSay(O::notResponding, A::wait)) && r.all(6.55, back + 0.5, [&](const Say& q) { return isSay(O::fault, A::reopen)(q) && q.fault == DeviceFault::stalled && !q.sending && q.why == OutputEnd::fault; }), h + "a fault");
+                } else {
+                    expect(r.all(6.3, 7, [&](const Say& q) { return isSay(O::notResponding, A::wait)(q) && q.quietUs > 250000 && q.fault == DeviceFault::none && q.peers[0].sound == Say::Sound::interrupted; }) &&
+                               r.all(7.05, back - 0.02, isSay(O::notResponding, A::reopen)), h + "does not respond, and that is no fault");
+                }
+                expect(then == (w.skip ? A::recover : A::reopen), h + "what helps when it is back");
+                expect(r.all(back + 2.2, 14, isSay(O::open, A::none)), h + "doing it opens the output");
+                const auto a = analyse(*x.second, 0, {1}, sec(back + 2.3), sec(13.5));
+                expect(clean(a.src[0]), h + "and the participant is heard");
+            }
+            {   // The owner's thread stood still: no command is taken any more.
+                int k = 0;
+                U id = 0;
+                const auto x = told(block, true, [](Sim& s) { s.seconds = 10; }, [&](double t, Sim& m) {
+                    auto& q = m.p[0];
+                    if (k == 0 && t >= 3) { ++k; q.own.recover(); }
+                    if (k == 1 && t >= 4) { ++k; q.opened = false; }
+                    if (k == 2 && t >= 5.5) { ++k; q.opened = true; }
+                    if (k == 3 && t >= 6) { ++k; id = q.own.nextId + 1; q.own.recover(); }
+                    if (k == 4 && t >= 6.5) { ++k; if (q.eng->restart() != OpenError::none) expect(false, n + "opened again"); }
+                    if (k == 5 && t >= 8) { ++k; q.own.recover(); }
+                });
+                expect(x.first.all(4, 4.9, isSay(O::open, A::none)) && x.first.all(5.1, 6.5, [&](const Say& q) { return isSay(O::locked, A::reopen)(q) && q.ownerLost && q.why == OutputEnd::stopped; }), n + "without a heartbeat for a second: open it again");
+                expect(!x.second->p[0].own.find(id, Outcome::applied) && x.first.all(7.5, 8, [&](const Say& q) { return isSay(O::locked, A::recover)(q) && !q.ownerLost && q.why == OutputEnd::none; }) && x.first.all(8.1, 10, isSay(O::open, A::none)), n + "a Recover does not help before that, and does after it");
+            }
+        };
+        // The time its sound waits here is the part of the delay the buffer makes.
+        tests["summary-waiting-" + std::to_string(block)] = [told, block] {
+            const std::string n = "summary-waiting " + std::to_string(block) + ": ";
+            double mean[2]{}, delay[2]{};
+            for (int i = 0; i < 2; ++i) {
+                double sum = 0;
+                U times = 0;
+                const auto x = told(block, true, [i](Sim& s) { s.seconds = 12; s.aooMs = i ? 32 : 11; s.p[0].recoverAt = 3; }, {});
+                for (const auto& q : x.first.at)
+                    if (q.first > 6) { sum += q.second.peers[0].waitingMs; ++times; }
+                mean[i] = sum / double(std::max<U>(times, 1));
+                const auto a = analyse(*x.second, 0, {1}, sec(6), sec(11.5));
+                expect(clean(a.src[0]), n + "heard");
+                delay[i] = double(a.src[0].lag) / 48;
+            }
+            std::printf("INFO %swaiting %.1f and %.1f ms, delay %.1f and %.1f ms\n", n.c_str(), mean[0], mean[1], delay[0], delay[1]);
+            expect(delay[1] - delay[0] > 15 && std::fabs(mean[0] - delay[0]) < 1 && std::fabs(mean[1] - delay[1]) < 1, n + "with no network between them it is the whole delay");
+        };
+    }
     // Research, not in CTest: B block. What each part of it does.
     tests["candidate-parts"] = [candidateRun] {
         const unsigned block = unsigned(std::atoi(std::getenv("B")));

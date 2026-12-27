@@ -133,6 +133,7 @@ public:
     bool heartbeat(Authority caller) noexcept { return control_.heartbeat(caller); }
     bool stop(Authority caller) noexcept { return control_.stop(caller); }
     bool revoke(Authority caller) noexcept { return control_.revoke(caller); }
+    bool owned() const noexcept { return control_.holds(authority_); }  // owner
 
     // Stage 4.4.2: repeat the same last check later in this callback, for a
     // host adapter that copies into driver memory after callback() returns.

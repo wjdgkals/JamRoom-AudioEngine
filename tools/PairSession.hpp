@@ -343,6 +343,15 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         if (yes) { from = counts(); countSince = t; }
         else { total += counts() - from; countS += t - countSince; }
     };
+    // BL-023: what an app would show, told once it has stayed so for a while.
+    struct { EngineSummary::Output output{}; EngineSummary::Action action{}; OutputEnd why{}; bool lost{}; double since{-1}; bool said{}; } app;
+    const auto tellApp = [&](double t) {
+        const auto r = e.summary();
+        if (app.since < 0 || r.output != app.output || r.action != app.action || r.why != app.why || r.ownerLost != app.lost) app = {r.output, r.action, r.why, r.ownerLost, t, false};
+        if (app.said || t - app.since < 0.25) return;
+        app.said = true;
+        log.line("PAIR t=%.1f app output=%s action=%s why=%s owner_lost=%d peer=%s\n", t, summaryName(r.output), summaryName(r.action), outputEndName(r.why), int(r.ownerLost), summaryName(r.peers[0].sound));
+    };
     const U t0 = steadyUs(nullptr);
     double t = 0;
     for (bool quit = false; !quit;) {
@@ -431,6 +440,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
             log.line("PAIR t=%.1f peer %s\n", t, there ? "answers" : "has not answered for 3 s");
         }
         if (answered && !there && !left) awayS += pause;
+        tellApp(t);
         const bool isOpen = e.session().outputOpen();
         if (isOpen != open) {
             open = isOpen;

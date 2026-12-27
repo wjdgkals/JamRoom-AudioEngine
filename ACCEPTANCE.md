@@ -84,6 +84,7 @@
 | 상대의 큰 장치 콜백 | D, F | `resync-bursts-*`, `resync-twice`, `recover-callbacks` |
 | 위 장애 여러 개가 동시에, 양방향으로 | A, C, D | `mixed-wireless-*`, `mixed-lossy-*`, `mixed-busy-*`, `mixed-everything-*`(`docs/MIXED_BL024.md`) |
 | 제품 후보 옵션을 모두 켠 조합(장애 동시, 내 장치 정지, 정상 회선) | A, C, D, H | `candidate-256/128/64`(`docs/OPTIONS_BL023.md`) |
+| 앱에 알리는 상태와 할 일(정지, 회선 두절, 드라이버 멈춤, 결함, 소유자 멈춤) | A, H | `summary-*`(`docs/INTEGRATION.md`) |
 | 장시간 지연 누적 | C | `engine_clock_hour`(long), 120 s·600 s 벤치 |
 | DAW의 버퍼·레이트 변경(플러그인, 본체, 엔진) | F | `life-daw-*`, `bridge_restart_epoch`, `bridge_restart_race`, `bridge_displaced` |
 | 장치를 다시 열기(크기·레이트 변경, 반복), 드라이버 멈춤 | A, F | `life-size-*`, `life-adapt`, `life-closed-*`, `life-often-*`, `life-hang-*`, `engine_pair_reopen`, `engine_pair_silent`, `engine_pair_stall` |

@@ -281,6 +281,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               drift-plain drift-adapt drift-conceal drift-stereo drift-sinc drift-all drift-reopen drift-bursts-128 drift-bursts-64 headroom-policy
               drift-blocks-64-256 drift-blocks-128-256 drift-blocks-64-128 drift-blocks-256-128  # APR-008
               life-stall-policy-256 life-stall-policy-128 life-stall-policy-64  # APR-009
+              summary-256 summary-128 summary-64 summary-device-256 summary-device-128 summary-device-64
+              summary-waiting-256 summary-waiting-128 summary-waiting-64  # BL-023
               candidate-256 candidate-128 candidate-64)  # BL-023
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)

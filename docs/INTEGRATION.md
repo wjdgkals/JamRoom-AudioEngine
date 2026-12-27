@@ -20,6 +20,51 @@ target_link_libraries(my_target PRIVATE jae_engine)   # 또는 jamroom_audio_cor
 - 사용하는 쪽에서 엔진 파일을 고치지 않는다. 필요한 변경은 이 저장소에 먼저 반영한다.
 - 공개 범위: 공개 저장소의 커밋을 비공개 저장소가 참조할 수 있다. 반대 방향(공개 저장소가 비공개 코드를 참조)은 하지 않는다.
 
+## 앱에서 엔진을 다루는 순서(BL-023)
+
+`src/engine/P2Engine.hpp`의 `P2Engine` 하나가 장치, 송수신, 참가자를 모두 맡는다. 아래 함수는 특별히 적지 않으면 **모두 한 스레드**(앱의 소유자 스레드)에서 부른다. 장치 콜백에서 부르지 않는다.
+
+1. **만들기.** `P2Config`를 채워 `P2Engine(장치, 설정)`을 만들고 `portsOpen()`을 확인한다.
+2. **장치 열기.** `open(DeviceRequest)`이 `OpenError::none`이면 `start()`로 작업 스레드를 시작한다. 출력은 잠긴 채 시작한다.
+3. **참가자.** `addRemote(받는 주소, 보내는 주소, 번호)`가 슬롯을 돌려준다. 나갈 때는 `removePeer(슬롯)`이고, 자리는 `reap()`이 비운다. 장치를 연 뒤에도 넣고 뺄 수 있다.
+4. **주기적으로(100 ms보다 자주).** `heartbeat()`, `service()`, `reap()`, `poll()`(명령 결과), `takeOutage()`(끊김 기록), `summary()`(화면에 보일 상태)를 부른다. `heartbeat()`가 0.25초 늦으면 송신이 꺼지고, 1초 늦으면 출력이 잠기며 장치를 다시 열어야 한다. 화면이 멈출 수 있는 스레드에서 부르지 않는다.
+5. **Recover.** 사용자가 누르면 `submitRecover(증가하는 번호)`를 부른다. `poll()`에서 같은 번호가 `applied`로 돌아온 뒤 `enableSend()`를 부른다. 그때부터 들리고 보낸다.
+6. **정지.** 사용자가 누르면 `emergencyStop()`을 부른다. 출력과 송신이 함께 멈춘다.
+7. **끝.** `close()`를 부른다. 장치 설정을 바꿀 때도 `close()` 뒤 새 요청으로 `open()`, `start()`를 부른다. 같은 설정으로 다시 열 때는 `restart()`를 부른다.
+
+**앱이 스스로 Recover하지 않는다.** 출력을 여는 것은 사용자의 명시적인 동작뿐이다(`ACCEPTANCE.md` S1·S2). 아래의 `action`은 화면에 보일 안내이며 자동으로 실행할 명령이 아니다.
+
+### 상태 요약: `summary()`
+
+값 하나에 지금 상태와 사용자가 할 일이 들어 있다. 읽기만 하며 소리에 영향을 주지 않는다. 여러 값을 차례로 읽으므로 콜백 한 번 정도는 서로 어긋날 수 있다. 화면에는 잠깐(예: 0.25초) 유지된 상태만 보이는 것이 좋다.
+
+| `output` | 뜻 | `action` |
+|---|---|---|
+| `closed` | 열린 장치가 없음 | `reopen` |
+| `fault` | 장치가 끝남. 이유는 `fault` | `reopen` |
+| `notResponding` | 장치는 열려 있는데 드라이버가 0.25초 넘게 부르지 않음(`quietUs`). 결함은 아니며 돌아올 수 있음 | 1초까지 `wait`, 그 뒤 `reopen` |
+| `locked` | Recover를 누를 때까지 무음. 이유는 `why` | 들을 소리가 있으면 `recover`, 없으면 `wait`, 다시 열어야만 되면 `reopen` |
+| `waiting` | 열려 있지만 잠깐 아무 소리도 오지 않음(`supplyHoldMs`를 켰을 때만) | `none` |
+| `open` | 정상 | `none` |
+
+- `wait`: 지금 Recover를 누르면 거부된다(`streamNotReady`).
+- `reopen`: `open()`이나 `restart()`를 먼저 부르고, 그다음 Recover가 필요하다.
+- `ownerLost`: `heartbeat()`가 1초 넘게 없었거나 `revoke()`를 불렀다. 그 뒤의 명령은 모두 거부되므로 다시 열어야 한다.
+- `why`가 `none`인 `locked`는 연 뒤 아직 Recover를 누르지 않았거나, 방금 잠겨 다음 콜백이 이유를 적기 전이다.
+- 멈췄던 드라이버가 돌아온 뒤: `skipStall`이 꺼져 있으면 멈춘 시간만큼 소리가 없으므로(`docs/LIFECYCLE_BL022.md` 6절) 1초 넘게 멈춘 경우 그동안 `reopen`을 안내한다. 켜져 있으면 Recover만으로 된다.
+- `sending`과 `sendOff`: 내 소리를 보내는지, 아니면 왜 안 보내는지. 출력이 열린 채 송신만 꺼질 수 있다(`heartbeat()`가 0.25초 늦었을 때 `lease`). 저절로 다시 켜지지 않으므로 사용자에게 알리고, 사용자가 확인하면 `enableSend()`를 부른다.
+
+참가자마다 `peers[슬롯]`:
+
+| `sound` | 뜻 |
+|---|---|
+| `none` / `leaving` | 빈 자리 / 나가는 중 |
+| `starting` | 추가하거나 장치를 연 뒤 아직 소리가 오지 않음 |
+| `playing` | 소리가 옴. 출력이 잠겼거나 음소거했어도 그렇다 |
+| `interrupted` | 오다가 끊김. `stream`이 네트워크 쪽의 단계(`gap`, `starved`, `resync`)를 말한다 |
+
+`waitingMs`는 도착했지만 아직 재생하지 않은 소리의 길이다. 패킷마다 오르내리므로 평균을 내서 보인다. **연주자에서 듣는 사람까지의 전체 지연이 아니다.** 상대 쪽 처리, 네트워크, 양쪽 장치의 지연이 빠져 있다. 전체 지연은 `tools/PathLatency.hpp`의 방법으로 잰다.
+
 ## 라이선스 영향
 
 엔진은 GPL-3.0-or-later(제안)다. 엔진을 링크한 실행 파일을 배포하면 그 실행 파일 전체가 GPLv3 조건을 따른다. 엔진을 별도 프로세스로 두고 IPC로 연결하는 구조라도, 배포 형태에 따라 결합 여부를 따로 검토해야 한다. 배포 전에 `docs/LICENSING.md`를 확인한다.

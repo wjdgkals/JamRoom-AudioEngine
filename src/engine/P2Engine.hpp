@@ -1174,6 +1174,7 @@ struct PeerStats {
     // 4.5.5f RX worker: AOO audio queue fill after each process (1/1000 of
     // its capacity; AOO counts whole blocks), summed for a mean.
     std::atomic<U> fillSum{}, fillN{};
+    std::atomic<U> waitingFrames{};  // BL-023: frames received and not played yet when the last block was handed on
     // 4.5.5f occupancy control (RX worker): correction now (ppm x 1000,
     // signed), its reference queue (samples), ticks at the bound.
     std::atomic<std::int64_t> corrMilliPpm{}, corrMaxMilliPpm{};
@@ -1193,7 +1194,7 @@ struct PeerStats {
                         &ticks, &playing, &late, &busy, &overflow, &aheadSum, &aheadMax, &aheadN, &arrivals, &aooRejected,
                         &aooLost, &aooReordered, &aooResent, &aooGap, &aooStop, &aooPlay, &gaps, &starves, &resyncs, &resumes,
                         &resets, &staleResets, &heldBlocks, &recoverTicksSum, &recoverTicksMax, &recoverN, &outageTicksMax,
-                        &faultDropped, &faultHeld, &faultReleased, &faultDiscarded, &arrivalResets, &fillSum, &fillN})
+                        &faultDropped, &faultHeld, &faultReleased, &faultDiscarded, &arrivalResets, &fillSum, &fillN, &waitingFrames})
             a->store(0);
         corrMilliPpm.store(0);
         corrMaxMilliPpm.store(0);
@@ -1320,6 +1321,66 @@ private:
     std::array<Outage, size> v_{};
     std::atomic<U> w_{0}, r_{0}, lost_{0};
 };
+
+// BL-023 (docs/INTEGRATION.md): what an app needs to show, in one read. Status
+// only: nothing in the engine reads it, and nothing in it is a reason to press
+// Recover without the user. Its parts are read one after the other, so for a
+// callback or so they may not belong to the same moment.
+struct EngineSummary {
+    enum class Output : std::uint8_t {
+        closed,         // no device open
+        fault,          // the device ended (`fault`)
+        notResponding,  // open, but its driver has not called for quietUs. Not a fault: it may come back
+        locked,         // silent until an explicit Recover (`why`: what ended it)
+        waiting,        // open, silent for a moment: nobody's sound is there (supplyHoldMs)
+        open
+    };
+    enum class Action : std::uint8_t {
+        none,
+        wait,     // a Recover would be refused now: nobody's sound is there, or the device does not call
+        recover,  // the user may press Recover
+        reopen    // open() or restart() first, then Recover
+    };
+    enum class Sound : std::uint8_t {
+        none,         // no participant in this slot
+        starting,     // not heard since it was added or the device opened
+        playing,      // its sound is there, also while the output is locked or it is muted
+        interrupted,  // it was
+        leaving       // removed, the slot is not free yet
+    };
+    struct Peer {
+        Sound sound{Sound::none};
+        U who{}, id{};                            // P2Engine::peerWho, peerId
+        StreamState stream{StreamState::absent};  // what the network side is doing about it
+        unsigned channels{};                      // of its stream, 0: not known yet
+        // Its sound that has come but not been played, now (ms). Goes up and
+        // down with every packet: average it to show it. Not the delay from
+        // player to listener, which has the peer's side, the network and both
+        // devices on top. Negative: not playing.
+        double waitingMs{-1};
+    };
+    Output output{Output::closed};
+    Action action{Action::reopen};
+    OutputEnd why{OutputEnd::none};  // locked, fault. none: not opened by a Recover yet, or ended this moment
+    DeviceFault fault{DeviceFault::none};
+    U quietUs{};                     // notResponding: for how long
+    bool ownerLost{};                // revoked, or no heartbeat() for a second
+    bool sending{};                  // own sound goes out
+    SendOff sendOff{SendOff::start}; // !sending: why
+    std::array<Peer, packetSources> peers{};  // by slot
+};
+inline const char* summaryName(EngineSummary::Output o) noexcept {
+    static const char* n[]{"closed", "fault", "not_responding", "locked", "waiting", "open"};
+    return std::size_t(o) < 6 ? n[std::size_t(o)] : "?";
+}
+inline const char* summaryName(EngineSummary::Action a) noexcept {
+    static const char* n[]{"none", "wait", "recover", "reopen"};
+    return std::size_t(a) < 4 ? n[std::size_t(a)] : "?";
+}
+inline const char* summaryName(EngineSummary::Sound s) noexcept {
+    static const char* n[]{"none", "starting", "playing", "interrupted", "leaving"};
+    return std::size_t(s) < 5 ? n[std::size_t(s)] : "?";
+}
 
 // Worker wait: until `us` on the engine clock. Injectable for virtual time.
 struct Sleeper {
@@ -1625,6 +1686,64 @@ public:
     bool takeOutage(Outage& o) noexcept { return outages_.take(o); }
     U outagesLost() const noexcept { return outages_.lost(); }
 
+    // BL-023, owner, as often as the app likes: see EngineSummary.
+    EngineSummary summary() const noexcept {
+        using Out = EngineSummary::Output;
+        using Act = EngineSummary::Action;
+        using Sound = EngineSummary::Sound;
+        EngineSummary r{};
+        const auto state = session_.state();
+        r.fault = state == DeviceState::closed ? DeviceFault::none : session_.fault();
+        const U quiet = session_.quietUs();
+        const bool calls = state == DeviceState::open && r.fault == DeviceFault::none && quiet <= statusFreshUs;
+        bool ready = false, anyone = false;
+        for (std::size_t i = 0; i < maxPeers; ++i) {  // those beyond cfg_.peers stay vacant
+            const auto& sl = (*slots_)[i];
+            const U c = sl.ctl.load(std::memory_order_acquire);
+            auto& p = r.peers[i];
+            if (PeerState(c & 3) == PeerState::vacant) continue;
+            p.who = peerWho(unsigned(i));
+            p.id = sl.peerId;
+            p.stream = peerStream(unsigned(i));
+            if (PeerState(c & 3) == PeerState::removing) { p.sound = Sound::leaving; continue; }
+            p.channels = peerChannels(unsigned(i));
+            const U h = sl.heard.load(std::memory_order_relaxed), bits = (h >> 2) == (c >> 2) ? h & 3 : 0;
+            const bool plays = calls && (bits & 1);
+            p.sound = plays ? Sound::playing : bits ? Sound::interrupted : Sound::starting;
+            if (plays) p.waitingMs = double(sl.stats.waitingFrames.load(std::memory_order_relaxed)) * 1000 / rate_;
+            ready |= plays;
+            anyone = true;
+        }
+        r.sending = state == DeviceState::open && r.fault == DeviceFault::none && input_.enabled();
+        if (!r.sending) r.sendOff = input_.enabled() ? SendOff::deviceFault : input_.offReason();
+        if (state == DeviceState::closed) return r;
+        r.ownerLost = state == DeviceState::open && !session_.owned();
+        r.why = session_.endSinceOpen();
+        if (state == DeviceState::faulted || r.fault != DeviceFault::none) {
+            r.output = Out::fault;
+            return r;
+        }
+        if (!calls) {
+            r.output = Out::notResponding;
+            r.quietUs = quiet;
+            r.action = quiet > stuckUs || r.ownerLost ? Act::reopen : Act::wait;
+            return r;
+        }
+        if (!r.ownerLost && session_.outputOpen()) {
+            r.output = session_.supplyHeld() ? Out::waiting : Out::open;
+            r.action = Act::none;
+            r.why = OutputEnd::none;
+            return r;
+        }
+        r.output = Out::locked;
+        // Without skipStall nobody is heard after a long stall for about as
+        // long as it was (docs/LIFECYCLE_BL022.md 6), unless opened again.
+        const auto gap = session_.longGap();
+        const bool behind = !cfg_.recovery.skipStall && anyone && gap.us > stuckUs && gap.agoUs < gap.us + stuckUs;
+        r.action = r.ownerLost ? Act::reopen : ready ? Act::recover : behind ? Act::reopen : Act::wait;
+        return r;
+    }
+
     // BL-013 C4, any thread, also while it plays (only if adaptive is on): the
     // RX worker follows at its next step. No stream restarts and nothing that
     // plays is cut: of a larger reserve what is not needed is handed back, what
@@ -1830,6 +1949,7 @@ public:
 
 private:
     static constexpr unsigned askBurst = 8;  // APR-005
+    static constexpr U stuckUs = 1000000;    // BL-023: a driver silent for longer is better opened again
     // BL-032: parts of lost blocks one participant is sent again: so many at
     // once, then two for every new block. This engine asks for far fewer; AOO's
     // own rule (aooResendLimit -1) for up to 99 at a time with a buffer of 100 ms.
@@ -1840,6 +1960,8 @@ private:
         std::atomic<U> ctl{0};
         std::atomic<U> txAck{0}, rxAck{0};  // epoch each worker has applied
         std::atomic<U> who{0};              // participant incarnation (engine-unique)
+        // BL-023, device thread: epoch << 2 | 2: has been heard since open() | 1: played in the last callback
+        std::atomic<U> heard{0};
         // Owner-written while the workers do not use the slot (vacant, or
         // before the activating ctl store).
         sockaddr_in peerRx{}, peerTx{};
@@ -2314,6 +2436,7 @@ private:
         const auto w = sl.queue.write(sl.k + cfg_.lead + sl.extra, pcm, heard, sl.rxSeen, &ahead, why, zeroed && heard, heard ? felt : Holes{}, sl.streams,
                                       heard && sl.stereo ? right : nullptr);
         if (w == FrameQueue::Write::ok) {
+            if (heard && fill >= 0.f) sl.stats.waitingFrames.store(ahead + cfg_.block + U(std::lround(double(fill) * sl.capacity)), std::memory_order_relaxed);
             sl.stats.aheadSum.fetch_add(ahead, std::memory_order_relaxed);
             sl.stats.aheadN.fetch_add(1, std::memory_order_relaxed);
             if (ahead > sl.stats.aheadMax.load(std::memory_order_relaxed)) sl.stats.aheadMax.store(ahead, std::memory_order_relaxed);
@@ -3682,6 +3805,8 @@ private:
             packet.stereo[i] = r.stereo;
             packet.who[i] = who;  // a new participant gets a fresh core source (VirtualDevice::renew)
             anyReady |= packet.ready[i];
+            const U was = sl.heard.load(std::memory_order_relaxed);
+            sl.heard.store((c >> 2) << 2 | (packet.ready[i] ? 3 : (was >> 2) == (c >> 2) ? was & 2 : 0), std::memory_order_relaxed);
             // APR-002: out for no longer than a hold may last. A stream that
             // ended long ago does not make another one's absence a brief outage.
             sl.unplayed = packet.ready[i] ? 0 : sl.unplayed + n;
@@ -3757,6 +3882,7 @@ private:
         for (auto& sl : *slots_) {
             sl.queue.reset(cfg_.block, adaptive_ ? FrameQueue::slots : FrameQueue::normal, cfg_.recovery.skipStall);
             sl.tail = FrameQueue::Tail{};
+            sl.heard.store(0, std::memory_order_relaxed);
             sl.unplayed = 0;
             sl.duringFilled = sl.duringGap = sl.duringSilent = 0;
         }

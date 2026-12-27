@@ -191,6 +191,8 @@ public:
         if (feed_.reset) feed_.reset(feed_.data);
         if (capture_.reset) capture_.reset(capture_.data);
         delivered_.store(0);
+        endsAtOpen_ = endsSeen();
+        longGapUs_.store(0, std::memory_order_relaxed);
         lastRender_.store(clock_.now(clock_.data));
         closing_.store(false);
         running_.store(false);
@@ -296,6 +298,30 @@ public:
     bool delivering() const noexcept { return delivered_.load() != 0; }
     // The same, and nothing has locked or stopped the output since.
     bool outputOpen() const noexcept { const auto r = delivered_.load(); return r != 0 && r == device_.revision() && fault_.load() == DeviceFault::none; }
+    // BL-023, owner thread, status only (P2Engine::summary()).
+    // Time since the last callback (since open() before the first), 0 if not open.
+    std::uint64_t quietUs() const noexcept {
+        if (state_ != DeviceState::open) return 0;
+        const auto last = lastRender_.load();  // before now(), as in service()
+        const auto now = clock_.now(clock_.data);
+        return now > last ? now - last : 0;
+    }
+    // The last time since open() that callbacks stayed away for longer than
+    // statusFreshUs and came back: for how long, and how long ago (0, 0: never).
+    struct LongGap { std::uint64_t us{}, agoUs{}; };
+    LongGap longGap() const noexcept {
+        const auto us = longGapUs_.load(std::memory_order_relaxed), end = longGapEnd_.load(std::memory_order_relaxed);
+        const auto now = clock_.now(clock_.data);
+        return us ? LongGap{us, now > end ? now - end : 0} : LongGap{};
+    }
+    // Why the output that was open is not any more. none: it has not been open
+    // since open(), or it is, or the next callback has yet to find out.
+    OutputEnd endSinceOpen() const noexcept {
+        if (state_ == DeviceState::open && delivered_.load()) return OutputEnd::none;  // stored after noteEnd()
+        return endsSeen() != endsAtOpen_ ? lastOutputEnd() : OutputEnd::none;
+    }
+    // False: revoked, or no heartbeat for ownerWatchdogUs. Only opening the device again helps.
+    bool owned() const noexcept { return device_.owned(); }
     std::uint64_t silenced() const noexcept { return silenced_.load(); }
     // Blocks copied into the driver buffer and zeroed again before returning.
     std::uint64_t zeroedAfterCopy() const noexcept { return zeroedAfterCopy_.load(); }
@@ -424,6 +450,10 @@ private:
         const auto start = captureSeen_ && captureAt_ <= entry ? captureAt_ : entry;  // this callback's start
         captureSeen_ = false;
         const auto last = lastRender_.exchange(entry);
+        if (number_ && entry > last && entry - last > statusFreshUs) {  // BL-023, status only
+            longGapEnd_.store(entry, std::memory_order_relaxed);
+            longGapUs_.store(entry - last, std::memory_order_relaxed);
+        }
         if (const auto limit = stallUs_.load(std::memory_order_relaxed); limit && entry > last && entry - last > limit)
             record(DeviceFault::stalled);
         if (!running_.load() || fault_.load() != DeviceFault::none) {
@@ -526,6 +556,11 @@ private:
         if (r.render == BlockStatus::noReadySources) return OutputEnd::noReadySources;
         return r.render == BlockStatus::locked || r.render == BlockStatus::notPermitted ? OutputEnd::stopped : OutputEnd::other;
     }
+    std::uint64_t endsSeen() const noexcept {
+        std::uint64_t n = 0;
+        for (const auto& e : ends_) n += e.load(std::memory_order_relaxed);
+        return n;
+    }
     void noteEnd(OutputEnd why, std::uint64_t frame, std::uint64_t us) noexcept {
         if (!delivering_) return;
         delivering_ = false;
@@ -576,6 +611,8 @@ private:
     std::array<std::atomic<std::uint64_t>, outputEnds> ends_{};
     std::atomic<std::uint64_t> lastEndFrame_{}, lastEndUs_{};
     std::atomic<OutputEnd> lastEnd_{OutputEnd::none};
+    std::uint64_t endsAtOpen_{};                              // BL-023, owner
+    std::atomic<std::uint64_t> longGapUs_{}, longGapEnd_{};  // BL-023, driver thread writes
     VirtualDevice device_;
     DeviceRequest request_{};
     Negotiated negotiated_{};

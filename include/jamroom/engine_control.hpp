@@ -76,6 +76,9 @@ public:
     bool bind(Authority authority) noexcept;
     bool heartbeat(Authority authority) noexcept;
     bool revoke(Authority authority) noexcept;
+    // Owner. False once revoked or without a heartbeat for ownerWatchdogUs: for
+    // good, no command of this authority is taken any more.
+    [[nodiscard]] bool holds(Authority authority) const noexcept { return owns(authority); }
     // Valid Stop changes the revision regardless of future completion capacity.
     bool stop(Authority authority) noexcept;
     Result submit(const Command& command) noexcept;

@@ -174,6 +174,7 @@ int main(int argc, char** argv) {
         expect(a.dev.d.peak > 0.01f && a.has("device_fault reason=disconnected") && a.has("state=faulted:disconnected") && a.has("stream=unknown"), "the peer is heard again after r");
         expect(a.has("state=faulted:disconnected output=locked sending=no") && b.has("peer_sending=no"), "neither side takes the closed device for one that sends");
         expect(a.value("locks", "fault") == 1, "the lock is counted as a fault");
+        expect(a.has("app output=fault action=reopen why=fault") && a.has("app output=closed action=reopen") && a.has("app output=open action=none"), "BL-023: the app's summary says to open it again");
         expect(a.value("quality", "locked_ms") > 1500 && a.value("quality", "original_pct") < 95 && a.value("quality_output", "output_silent_ms") >= 0,
                "BL-025: the time without the device until r is no time the peer was heard");
     } else if (s == "silent" || s == "stall") {
@@ -194,6 +195,7 @@ int main(int argc, char** argv) {
         if (limit) expect(a.has("device_fault reason=stalled") && a.value("locks", "fault") == 1 && peak == 0.f, "a fault: nothing is played when the driver comes back");
         else expect(a.has("device open but silent") && a.has("device calls again after") && !a.has("device_fault"), "a says that its driver does not call");
         expect(!b.has("device open but silent") && !b.has("device_fault"), "b does not");
+        expect(a.has(limit ? "app output=fault action=reopen why=fault" : "app output=not_responding action=reopen") && a.has("app output=open action=none") && !b.has("app output=not_responding"), "BL-023: nor does the app's summary");
         expect(peak >= 0 && a.value("time", "recovers") == 2 && a.dev.d.peak > 0.01f, "opened again only with r, and the peer is heard");
     } else if (s == "leave") {
         both(14, 10);
