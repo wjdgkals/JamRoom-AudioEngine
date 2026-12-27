@@ -8140,7 +8140,7 @@ int main(int argc, char** argv) {
         unsigned block{128}, sent{128}, size{128}, sizeAfter{0};
         int policy{-1};  // -1: defaults
         std::vector<double> at{30};
-        double lost{0.007}, after{60}, hostPpm{}, rough{};  // rough: up to so many ms late until 14 s
+        double lost{0.007}, after{60}, hostPpm{}, rough{}, roughFrom{8.5}, roughTo{14};  // rough: up to so many ms late, then
     };
     struct Again { double before{}, then{}, end{}; U out{}, ends{}, corrected{}; std::string line; };
     const auto againRun = [lateRun](const AgainCase& a) {
@@ -8152,7 +8152,7 @@ int main(int argc, char** argv) {
         if (a.rough > 0) {
             U x = 104729;
             const auto next = [&x] { x = x * 6364136223846793005ull + 1442695040888963407ull; return double((x >> 33) % 100000) / 100000; };
-            for (double t = 8.5; t < 14; t += 0.05 + 0.3 * next()) c.rules.push_back({0, t, t + a.rough / 1000 * next(), 2, 0});
+            for (double t = a.roughFrom; t < a.roughTo; t += 0.05 + 0.3 * next()) c.rules.push_back({0, t, t + a.rough / 1000 * next(), 2, 0});
         }
         c.more = [&](Sim& s) { s.p[1].block = a.sent; s.sizes[1] = {a.size}; s.p[1].hostPpm = a.hostPpm; };
         std::size_t done = 0;
@@ -8199,13 +8199,27 @@ int main(int argc, char** argv) {
         };
     };
     againLost("again-lost-128", {{"defaults", {}}, {"blocks of 64", {.sent = 64, .size = 64}}});
-    againLost("again-lost-64", {{"blocks of 256", {.block = 64, .sent = 256, .size = 256, .lost = 0.005}}, {"twice", {.block = 64, .sent = 256, .size = 256, .at = {30, 95}, .lost = 0.005, .after = 65}}});
+    againLost("again-lost-64", {{"blocks of 256", {.block = 64, .sent = 256, .size = 256, .lost = 0.005}}, {"twice", {.block = 64, .sent = 256, .size = 256, .at = {30, 95}, .lost = 0.005, .after = 65}}, {"clocks 20 ppm apart", {.block = 64, .sent = 256, .size = 256, .lost = 0.003, .after = 62, .hostPpm = 20}}});
     againLost("again-lost-uneven", {{"an uneven line at first, Stability", {.policy = 2, .after = 120, .rough = 25}}});
+    // Found by review: `adapt` holds blocks back when the sender starts anew, and hands them
+    // back later. The goal sank with each of them, for good. (Looked at once the drain is
+    // over: while it lasts the margin is not to be relied on, BL-044.)
+    tests["again-lost-extra"] = [againRun, againLine] {
+        AgainCase c{.policy = 1, .after = 200, .rough = 25, .roughFrom = 24, .roughTo = 29.5};
+        const auto lost = againRun(c);
+        c.lost = 0;
+        const auto calm = againRun(c);
+        againLine("again-lost-extra: ", lost);
+        againLine("again-lost-extra, nothing lost: ", calm);
+        expect(lost.out == calm.out && lost.ends == 0 && lost.then < calm.then - 1.4 * c.block / 48, "again-lost-extra: the reserve was used, nothing was heard of it");
+        expect(std::fabs(lost.end - calm.end) <= 1.05 * c.block / 48, "again-lost-extra: it ends like one that lost nothing");
+    };
     // Nothing lost: the delay stays, not a tick is corrected.
     tests["again-calm"] = [againRun, againLine] {
-        for (const auto& [block, sent, size] : {std::tuple<unsigned, unsigned, unsigned>{256, 256, 256}, {128, 128, 128}, {64, 64, 64}, {128, 256, 256}, {128, 128, 480}}) {
+        for (const auto& [block, sent, size] : {std::tuple<unsigned, unsigned, unsigned>{256, 256, 256}, {128, 128, 128}, {64, 64, 64}, {128, 256, 256}, {128, 128, 480}, {128, 128, 0}}) {
             AgainCase c;
             c.block = block; c.sent = sent; c.size = size; c.lost = 0; c.at = {25, 26}; c.after = 25;
+            if (!size) { c.size = 480; c.sizeAfter = 128; c.at = {25}; }  // large callbacks needed more; it is not needed any more
             const auto r = againRun(c);
             const std::string n = "again-calm " + std::to_string(block) + ", blocks of " + std::to_string(sent) + ", callbacks of " + std::to_string(size) + ": ";
             againLine(n, r);

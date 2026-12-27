@@ -289,7 +289,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               candidate-256 candidate-128 candidate-64  # BL-023
               stream-again-256 stream-again-128 stream-again-64
               stream-again-rough-256 stream-again-rough-128 stream-again-rough-64 account-blocks  # BL-042
-              again-lost-128 again-lost-64 again-lost-uneven again-calm)  # BL-043
+              again-lost-128 again-lost-64 again-lost-uneven again-lost-extra again-calm)  # BL-043
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()
