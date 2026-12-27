@@ -1895,7 +1895,7 @@ public:
                 if (sl.rxOn && Port::same(sl.rxEp.to, from)) {
                     if (fault_.verdict) {
                         if (fault_.behind) {
-                            const int32_t seq = dataSequence(x, l);
+                            const int32_t seq = header(x, l).seq;
                             fault_.behind(fault_.data, seq >= 0 && seq <= sl.newest);
                         }
                         const int v = fault_.verdict(fault_.data, i, clock_.now(clock_.data));
@@ -2043,7 +2043,9 @@ private:
         int32_t srcId{-1}; // AOO source id (from the sink's add event)
         U downSteps{};     // 4.5.5f: device axis steps when the outage began
         U downGen{};       // 4.5.5f: RX clock generation when the outage began
-        int32_t newest{-1};  // 4.5.5f: newest data sequence seen from this participant
+        int32_t newest{-1};  // 4.5.5f: newest data sequence seen of this participant's stream
+        int32_t salt{};      // BL-042: which stream that is (AOO's number for it), once one has begun
+        bool saltSet{};
         // BL-013 C1: block needSeq must be here by needUs (engine clock) or the
         // stream ends; every later one a period after the one before it.
         // needSteps: the axis that was computed on. The worst margin and the
@@ -2449,7 +2451,7 @@ private:
         const bool zeroed = playing && sl.zeros * 2 >= int(cfg_.block);
         Holes felt{};
         const Holes holes = playable ? takeHoles(sl, &felt) : Holes{};  // !playable: the sink kept its output
-        sl.zeros = playing ? sl.zeros - (zeroed ? int(cfg_.block) : 0) : holesDue(sl);
+        sl.zeros = playing ? sl.zeros - (zeroed ? int(cfg_.block) : 0) : zerosLeft(sl);
         sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
         sl.stats.playing.fetch_add(playing, std::memory_order_relaxed);
         if (trace_ && i == 0) trace_->log[trace::produced].add(trace::nowNs(), sl.k, trace_->produced.add(pcm, cfg_.block));
@@ -2457,7 +2459,7 @@ private:
         bool heard = playing;
         if (adaptive_) {
             const auto part = endWait(sl, holes);
-            if (part != Part::sound) sl.zeros = holesDue(sl);  // this block's share goes with it
+            if (part != Part::sound) sl.zeros = zerosLeft(sl);  // this block's share goes with it
             if (part == Part::skipped) {
                 aoo_sink_send(sl.sink);
                 return playing;
@@ -2647,6 +2649,9 @@ private:
         for (unsigned i = 0; i < sl.holesN; ++i) n += std::max(0, sl.holes[i].second - 1 - std::max(0, sl.holes[i].first + 1));
         return n;
     }
+    // What is not handed on takes its zeros with it. Not what whole blocks were
+    // counted too much before (< 0): that is still to be made up for (BL-042).
+    static int zerosLeft(const Slot& sl) noexcept { return holesDue(sl) + std::min(sl.zeros, 0); }
     // BL-015: the channels of the stream that has begun. More than two: the first two.
     void readFormat(Slot& sl) noexcept {
         aoo_format_storage f{};
@@ -2738,6 +2743,7 @@ private:
             sl.srcId = -1;
             sl.stereo = false;
             sl.newest = sl.missTo = sl.held = -1;
+            sl.saltSet = false;
             sl.holding = false;
             sl.lagWas = 0;
             sl.asks.fill({});
@@ -2781,38 +2787,57 @@ private:
             sl.rxAck.store(e, std::memory_order_release);
         }
     }
-    // 4.5.5f: the sequence number of an AOO data message ("/aoo/sink/<id>/data"
-    // <id> <salt> <seq> ..., or the compact "/d" <salt> <seq> ...), else -1.
-    // Reads the OSC address, type tags and one big-endian int32 only.
-    static int32_t dataSequence(const char* x, int l) noexcept {
-        if (l < 16 || x[0] != '/') return -1;
+    // What the engine reads of an AOO message itself: of data ("/aoo/sink/<id>/data"
+    // <id> <salt> <seq> ..., or the compact "/d" <salt> <seq> ...) the stream it is
+    // of and its sequence number (4.5.5f), of a format ("/aoo/sink/<id>/format" <id>
+    // <version> <salt> ...) the stream it begins (BL-042). The OSC address, type tags
+    // and big-endian int32 only. seq: -1 if it is not data.
+    struct Header { int32_t seq{-1}, salt{}; bool format{}; };
+    static Header header(const char* x, int l) noexcept {
+        if (l < 16 || x[0] != '/') return {};
         int a = 0;
         while (a < l && x[a]) ++a;
-        if (a >= l) return -1;
-        const bool compact = a == 2 && x[1] == 'd';
-        const bool full = a > 5 && std::memcmp(x + a - 5, "/data", 5) == 0;
-        if (!compact && !full) return -1;
-        int t = (a + 4) & ~3;  // type tags
-        if (t >= l || x[t] != ',') return -1;
-        const int idx = compact ? 1 : 2;
-        for (int i = 1; i <= idx + 1; ++i)
-            if (t + i >= l || x[t + i] != 'i') return -1;
+        if (a >= l) return {};
+        const auto ends = [&](const char* s, int n) { return a > n && std::memcmp(x + a - n, s, std::size_t(n)) == 0; };
+        const bool compact = a == 2 && x[1] == 'd', format = ends("/format", 7);
+        if (!compact && !format && !ends("/data", 5)) return {};
+        const int t = (a + 4) & ~3;  // type tags
+        if (t >= l || x[t] != ',') return {};
+        const int last = compact ? 1 : 2;  // the argument read last
+        for (int i = 1; i <= last + 1; ++i)
+            if (t + i >= l || x[t + i] != 'i') return {};
         int v = t;
         while (v < l && x[v]) ++v;
-        v = (v + 4) & ~3;      // arguments
-        const int at = v + 4 * idx;
-        if (at + 4 > l) return -1;
-        const auto* b = reinterpret_cast<const unsigned char*>(x + at);
-        const auto seq = int32_t((std::uint32_t(b[0]) << 24) | (std::uint32_t(b[1]) << 16) | (std::uint32_t(b[2]) << 8) | std::uint32_t(b[3]));
-        return seq == INT32_MAX ? -1 : seq;  // BL-032: the sink refuses it, too (there is none after it)
+        v = (v + 4) & ~3;  // arguments
+        if (v + 4 * last + 4 > l) return {};
+        const auto number = [&](int i) {
+            const auto* b = reinterpret_cast<const unsigned char*>(x + v + 4 * i);
+            return int32_t((std::uint32_t(b[0]) << 24) | (std::uint32_t(b[1]) << 16) | (std::uint32_t(b[2]) << 8) | std::uint32_t(b[3]));
+        };
+        if (format) return {-1, number(last), true};
+        const auto seq = number(last);
+        return {seq == INT32_MAX ? -1 : seq, number(last - 1), false};  // BL-032: the sink refuses it, too (there is none after it)
     }
     // ---- 4.5.5e RX worker: stream state
     void publish(Slot& sl, StreamState st) noexcept {
         sl.st = st;
         sl.stream.store((sl.rxSeen << 8) | U(st), std::memory_order_release);
     }
+    // BL-042: AOO has begun another stream of this participant, with an empty queue.
+    // Its blocks are numbered anew: nothing that was known by number holds.
+    // (Told by the number alone, a stream begun soon after another was not
+    // noticed until it had as many blocks, and one block of the old stream that
+    // came late was taken for the newest.)
+    static void newStream(Slot& sl) noexcept {
+        sl.newest = sl.missTo = -1;
+        sl.asks.fill({});
+        sl.headSet = sl.headNew = false;
+        sl.needSet = sl.marginOut = false;
+        sl.shift = nothing;
+        sl.marginExtra = 0;
+    }
     void deliver(Slot& sl, const char* x, int l) {
-        const int32_t seq = dataSequence(x, l);
+        const auto [seq, salt, format] = header(x, l);
         bool behind = false;
         if (seq >= 0) {
             // 4.5.5f fast resync: the first data after an outage, while the
@@ -2823,6 +2848,10 @@ private:
                 resetSource(sl);
                 sl.stats.arrivalResets.fetch_add(1, std::memory_order_relaxed);
             }
+        }
+        // BL-042: only of the stream AOO plays. What still comes of the one before
+        // it, or comes before its format, AOO refuses: it says nothing here either.
+        if (seq >= 0 && sl.saltSet && salt == sl.salt) {
             sl.stats.resendCame.fetch_add(seq <= sl.newest, std::memory_order_relaxed);
             behind = seq <= sl.newest;
             if (!behind) sl.askCredit = std::min(double(askBurst), sl.askCredit + 1.0 / 16);
@@ -2849,6 +2878,11 @@ private:
         const bool taken = aoo_sink_handle_message(sl.sink, x, l, &sl.rxEp, Port::reply);
         if (!taken) sl.stats.aooRejected.fetch_add(1, std::memory_order_relaxed);
         jamroom_aoo_resend(nullptr);
+        if (format && taken && !(sl.saltSet && salt == sl.salt)) {
+            sl.salt = salt;
+            sl.saltSet = true;
+            newStream(sl);
+        }
         if (behind) answered(sl, seq, taken);
         ++sl.arrived;
         if (streamLog_) sl.lastArrivalUs = clock_.now(clock_.data);
@@ -2920,7 +2954,7 @@ private:
     // ---- BL-013 C1: the margin of the data (RX worker, no effect on the audio)
     void measure(Slot& sl, int32_t seq) noexcept {
         auto& m = sl.stats.margin;
-        if (seq < sl.newest - 1000) {  // the sender started again
+        if (seq < sl.newest - 1000) {  // one far off was taken for the newest (a hostile sender)
             sl.newest = sl.missTo = -1;
             sl.headSet = false;
             sl.asks.fill({});  // the old stream's
@@ -3064,7 +3098,7 @@ private:
             sl.stats.resets.fetch_add(1, std::memory_order_relaxed);
         sl.holesN = 0;  // the sink's output was emptied with its queue
         sl.feltOn = 0;
-        sl.zeros = 0;
+        sl.zeros = std::min(sl.zeros, 0);
     }
     // One RX tick of one participant: playable = the AOO sink produced PCM.
     // Returns whether the block plays (only in `playing`).

@@ -7758,6 +7758,102 @@ int main(int argc, char** argv) {
                         double(out) / 48, (unsigned long long)n, (unsigned long long)gaps, reserve, (unsigned long long)dropped, (unsigned long long)bad);
         }
     };
+    // BL-042: the sender starts its stream anew twice, soon after another; or once,
+    // and what still comes of the old stream comes with the new one. On a calm line
+    // the margin and what is advised from it are as without that.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["stream-again-" + std::to_string(block)] = [lateRun, lagOf, block] {
+            for (const int k : {-1, 2}) {
+                int advised = 0;
+                double least = 0;
+                struct { const char* name; int times; double apart; bool late; } const cases[]{
+                    {"not at all", 0, 0, false}, {"once", 1, 0, false}, {"twice, 40 ms apart", 2, 0.04, false}, {"twice, 0.5 s apart", 2, 0.5, false}, {"three times, 0.2 s apart", 3, 0.2, false}, {"once, the line late", 1, 0, true}};
+                for (const auto& x : cases) {
+                    LateCase c;
+                    c.block = block; c.noise = true; c.ppm = 0; c.seconds = 16;
+                    if (k >= 0) c.policy = policies[k];
+                    if (x.late) c.rules = {{0, 10.997, 11.001, 2, 0}};
+                    int done = 0;
+                    c.fine = [&](double t, Sim& m) {
+                        if (t < 10.9) const_cast<PeerStats&>(m.p[0].eng->peerStats(0)).margin.reset();
+                        if (done >= x.times || t < 11 + done * x.apart) return;
+                        ++done;
+                        if (m.p[1].eng->restart() != OpenError::none || !m.p[1].eng->enableSend()) expect(false, "stream-again: started anew");
+                    };
+                    const auto r = lateRun(c, k >= 0);
+                    const auto& g = r.s->p[0].eng->peerStats(0).margin;
+                    const int now = int(r.s->p[0].eng->advisedBlocks(0));
+                    const double worst = double(g.worstUs) / 1000;
+                    if (!x.times) { advised = now; least = worst; }
+                    const std::string n = "stream-again " + std::to_string(block) + ", " + (k < 0 ? "defaults" : policyNames[k]) + ", " + x.name + ": ";
+                    std::printf("INFO %sworst margin %.2f ms, too late %llu, behind %llu, advised %d, out %.1f ms, ends %llu\n", n.c_str(), worst, (unsigned long long)g.tooLate, (unsigned long long)g.behind, now, double(r.out) / 48, (unsigned long long)r.ends);
+                    expect(done == x.times && r.ends == 0 && clean(lagOf(r, 13, 15.8)), n + "heard whole again, never locked");
+                    expect(g.tooLate == 0 && g.behind == 0 && worst > least - 1000.0 * block / 48000 - (x.late ? 4 : 0) && now <= advised + 1 + (x.late ? int(4 * 48 / block) : 0), n + "no block is taken for late, the advice stays");
+                }
+            }
+        };
+    // Research, not in CTest (BL-043): the format of the new stream is lost, `lost` s. The
+    // wait for the next one is taken from the reserve, or the lead, for good.
+    tests["again-late"] = [lateRun] {
+        const unsigned block = unsigned(std::atoi(std::getenv("B")));
+        const int k = std::atoi(std::getenv("K"));
+        for (const double at : {11.0, 60.0}) for (const double lost : {0.002, 0.007, 0.012, 0.017}) {
+            LateCase c;
+            c.block = block; c.ppm = 0; c.seconds = at + 62;
+            if (k >= 0) c.policy = policies[k];
+            c.rules = {{0, at - 0.0005, at + lost, 1, 0}};  // its format, too
+            bool done = false;
+            std::string line;
+            double next = at - 0.5;
+            c.fine = [&](double t, Sim& m) {
+                if (t >= next) {
+                    auto& g = const_cast<PeerStats&>(m.p[0].eng->peerStats(0)).margin;
+                    char x[40];
+                    std::snprintf(x, sizeof x, " %.1f", double(g.worstUs) / 1000 + double(m.p[0].eng->peerStats(0).extraNow * block) / 48);
+                    line += x;
+                    g.reset();
+                    next += next < at ? 2.5 : 15;
+                }
+                if (done || t < at) return;
+                done = true;
+                if (m.p[1].eng->restart() != OpenError::none || !m.p[1].eng->enableSend()) std::printf("INFO not restarted\n");
+            };
+            const auto r = lateRun(c, k >= 0);
+            std::printf("INFO again-late %u %d at %.0f, %.0f ms: out %.1f ms, ends %llu, extra %llu; spare before, 2 s after, then every 15 s:%s\n", block, k, at, lost * 1000, double(r.out) / 48, (unsigned long long)r.ends, (unsigned long long)r.now, line.c_str());
+        }
+    };
+    // BL-042: losses, late data, any callbacks, a sender with blocks of another length.
+    // Played, silent and filled frames fall short of the callbacks by half a block at most,
+    // however often it was interrupted. B, SENT, S0 to S1: other conditions.
+    tests["account-blocks"] = [lateRun, answerCase, uneven] {
+        const auto env = [](const char* n, unsigned v) { const char* e = std::getenv(n); return e ? unsigned(std::atoi(e)) : v; };
+        struct Case { unsigned block, sent; U from, to; };
+        const std::vector<Case> cases = std::getenv("B") ? std::vector<Case>{{env("B", 0), env("SENT", env("B", 0)), env("S0", 1), env("S1", 12)}}
+                                                         : std::vector<Case>{{256, 128, 37, 37}, {256, 128, 53, 55}, {128, 64, 27, 29}, {64, 128, 25, 27}, {128, 256, 25, 26}, {256, 256, 25, 26}};
+        for (const auto& [block, sent, first, last] : cases) for (U seed = first; seed <= last; ++seed) {
+            U x = seed * 104729 + 7;
+            const auto next = [&x] { x = x * 6364136223846793005ull + 1442695040888963407ull; return double((x >> 33) % 100000) / 100000; };
+            const double loss = next() < 0.25 ? 0 : 0.4 * next(), answer = 12 * next(), ms = next() < 0.3 ? 0 : 30 * next();
+            const int k = int(3 * next());
+            const bool conceal = next() < 0.6;
+            const int size = int(3 * next());
+            auto c = answerCase(block, answer, loss);
+            const auto late = uneven(seed, ms);
+            if (loss == 0) c.rules.clear();  // 0: all of it
+            c.rules.insert(c.rules.begin(), late.begin(), late.end());
+            c.policy = policies[k];
+            c.conceal = conceal;
+            if (size == 1) c.sizes = {block * 2};
+            if (size == 2) c.sizes = {block, block / 2, block * 2, block / 4};
+            c.more = [sent = sent, before = c.more](Sim& m) { before(m); m.p[1].block = sent; m.sizes[1] = {sent}; };
+            const auto r = lateRun(c, true);
+            const U sum = r.played + r.silent + r.concealed, all = r.z().size() - r.from;
+            const long long missing = (long long)all - (long long)sum;
+            std::printf("INFO account-blocks %u to %u, seed %llu, %s, loss %.2f, answer %.1f ms, late %.1f ms, conceal %d, callbacks %d: missing %lld, out %zu times, lost %llu, gaps %llu, ends %llu\n", sent, block, (unsigned long long)seed, policyNames[k],
+                        loss, answer, ms, int(conceal), size, missing, r.outages.size(), (unsigned long long)r.lost, (unsigned long long)r.gaps, (unsigned long long)r.ends);
+            expect(r.ends || missing <= (long long)block / 2, "account-blocks " + std::to_string(sent) + " to " + std::to_string(block) + ", " + std::to_string(seed) + ": all accounted but half a block");
+        }
+    };
     // Research, not in CTest: mode MDEV_OCC over start phases, stalls and their distance.
     tests["goal-sweep"] = [goalRun, goalLine] {
         const unsigned block = unsigned(std::atoi(std::getenv("B")));
