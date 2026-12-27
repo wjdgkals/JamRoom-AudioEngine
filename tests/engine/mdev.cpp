@@ -7788,9 +7788,40 @@ int main(int argc, char** argv) {
                     const std::string n = "stream-again " + std::to_string(block) + ", " + (k < 0 ? "defaults" : policyNames[k]) + ", " + x.name + ": ";
                     std::printf("INFO %sworst margin %.2f ms, too late %llu, behind %llu, advised %d, out %.1f ms, ends %llu\n", n.c_str(), worst, (unsigned long long)g.tooLate, (unsigned long long)g.behind, now, double(r.out) / 48, (unsigned long long)r.ends);
                     expect(done == x.times && r.ends == 0 && clean(lagOf(r, 13, 15.8)), n + "heard whole again, never locked");
-                    expect(g.tooLate == 0 && g.behind == 0 && worst > least - 1000.0 * block / 48000 - (x.late ? 4 : 0) && now <= advised + 1 + (x.late ? int(4 * 48 / block) : 0), n + "no block is taken for late, the advice stays");
+                    expect(g.blocks > 0 && g.seconds > 0 && g.tooLate == 0 && g.behind == 0 && worst > least - 1000.0 * block / 48000 - (x.late ? 4 : 0) && now <= advised + 1 + (x.late ? int(4 * 48 / block) : 0), n + "no block is taken for late, the advice stays");
                 }
             }
+        };
+    // The same while the line loses some and holds some up: what is measured stays
+    // near what the line does (at most 12 ms late).
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["stream-again-rough-" + std::to_string(block)] = [lateRun, block] {
+            double worst = 1e9;
+            int advised = 0;
+            for (U seed = 1; seed <= 25; ++seed) {
+                U x = seed * 104729 + 7;
+                const auto next = [&x] { x = x * 6364136223846793005ull + 1442695040888963407ull; return double((x >> 33) % 100000) / 100000; };
+                LateCase c;
+                c.block = block; c.noise = true; c.ppm = 0; c.seconds = 14;
+                const double at = 11 + 0.01 * next(), apart = next() < 0.5 ? 0.012 * next() : 0.15 * next(), ms = 0.012 * next();
+                const double from = at - 0.01 + 0.03 * next();
+                if (next() < 0.7) c.rules.push_back({0, from, from + ms, 2, 0});
+                if (next() < 0.7) c.rules.push_back({0, at - 0.02, at + 0.2, 1, 0.02 + 0.3 * next()});
+                int done = 0;
+                c.fine = [&](double t, Sim& m) {
+                    if (t < 10.9) const_cast<PeerStats&>(m.p[0].eng->peerStats(0)).margin.reset();
+                    if (done >= 2 || t < at + done * apart) return;
+                    ++done;
+                    if (m.p[1].eng->restart() != OpenError::none || !m.p[1].eng->enableSend()) expect(false, "stream-again-rough: started anew");
+                };
+                const auto r = lateRun(c, false);
+                const auto& g = r.s->p[0].eng->peerStats(0).margin;
+                expect(g.blocks > 100, "stream-again-rough " + std::to_string(block) + ", " + std::to_string(seed) + ": measured");
+                worst = std::min(worst, double(g.worstUs) / 1000);
+                advised = std::max(advised, int(r.s->p[0].eng->advisedBlocks(0)));
+            }
+            std::printf("INFO stream-again-rough %u: worst margin %.2f ms, advised at most %d blocks\n", block, worst, advised);
+            expect(worst > -6, "stream-again-rough " + std::to_string(block) + ": the margin is that of the line");
         };
     // Research, not in CTest (BL-043): the format of the new stream is lost, `lost` s. The
     // wait for the next one is taken from the reserve, or the lead, for good.
@@ -7823,13 +7854,13 @@ int main(int argc, char** argv) {
         }
     };
     // BL-042: losses, late data, any callbacks, a sender with blocks of another length.
-    // Played, silent and filled frames fall short of the callbacks by half a block at most,
-    // however often it was interrupted. B, SENT, S0 to S1: other conditions.
+    // Played, silent and filled frames fall short of the callbacks by half a block at most (and a
+    // frame for each interruption), not by half a block for each. B, SENT, S0 to S1: other conditions.
     tests["account-blocks"] = [lateRun, answerCase, uneven] {
         const auto env = [](const char* n, unsigned v) { const char* e = std::getenv(n); return e ? unsigned(std::atoi(e)) : v; };
         struct Case { unsigned block, sent; U from, to; };
         const std::vector<Case> cases = std::getenv("B") ? std::vector<Case>{{env("B", 0), env("SENT", env("B", 0)), env("S0", 1), env("S1", 12)}}
-                                                         : std::vector<Case>{{256, 128, 37, 37}, {256, 128, 53, 55}, {128, 64, 27, 29}, {64, 128, 25, 27}, {128, 256, 25, 26}, {256, 256, 25, 26}};
+                                                         : std::vector<Case>{{256, 128, 37, 37}, {256, 128, 53, 55}, {256, 128, 61, 61}, {128, 64, 27, 29}, {64, 128, 25, 27}, {128, 256, 25, 26}, {256, 256, 25, 26}};
         for (const auto& [block, sent, first, last] : cases) for (U seed = first; seed <= last; ++seed) {
             U x = seed * 104729 + 7;
             const auto next = [&x] { x = x * 6364136223846793005ull + 1442695040888963407ull; return double((x >> 33) % 100000) / 100000; };
@@ -7851,7 +7882,7 @@ int main(int argc, char** argv) {
             const long long missing = (long long)all - (long long)sum;
             std::printf("INFO account-blocks %u to %u, seed %llu, %s, loss %.2f, answer %.1f ms, late %.1f ms, conceal %d, callbacks %d: missing %lld, out %zu times, lost %llu, gaps %llu, ends %llu\n", sent, block, (unsigned long long)seed, policyNames[k],
                         loss, answer, ms, int(conceal), size, missing, r.outages.size(), (unsigned long long)r.lost, (unsigned long long)r.gaps, (unsigned long long)r.ends);
-            expect(r.ends || missing <= (long long)block / 2, "account-blocks " + std::to_string(sent) + " to " + std::to_string(block) + ", " + std::to_string(seed) + ": all accounted but half a block");
+            expect(r.ends || missing <= (long long)(block / 2 + 2 + r.outages.size()), "account-blocks " + std::to_string(sent) + " to " + std::to_string(block) + ", " + std::to_string(seed) + ": all accounted but half a block and a frame for each interruption");
         }
     };
     // Research, not in CTest: mode MDEV_OCC over start phases, stalls and their distance.

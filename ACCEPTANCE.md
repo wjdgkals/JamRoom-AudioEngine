@@ -81,6 +81,7 @@
 | 모노·스테레오 혼합, 형식 변경 | E | `stereo-mixed-*`, `stereo-change`, `stereo-same-*`(장애 여러 개), `stereo-loss-*`, `stereo-daw-*`, `stereo-stop` |
 | 버퍼 변경 중 장애, 복구 중 버퍼 변경 | C, D | `adapt-trouble`, `adapt-stop`, `adapt-long`, `adapt-lost` |
 | 들어오는 중의 회선 멈춤 | C, D | `first-late-*`, `adapt-first` |
+| 상대가 스트림을 다시 시작(짧은 간격으로 여러 번, 늦은 옛 데이터) | C, D | `stream-again-*`, `engine_remote_formats`, 통계 `account-blocks` |
 | 수신 대기열이 넘침(몰려온 데이터, 장치 정지와 함께) | C, D | `overrun-*`, `engine_remote_overrun`·`stale`·`bursts` |
 | 내 장치의 큰 콜백(리드보다 긴 것) | F | `callback-long-*`, `engine_pair_large` |
 | 큰 콜백과 흔들리는 회선, 시계 차이가 함께 | C, F | `uneven-callbacks-*` |

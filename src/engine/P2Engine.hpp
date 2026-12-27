@@ -2450,8 +2450,9 @@ private:
         // Two can be taken in one tick: the second is heard in the next.
         const bool zeroed = playing && sl.zeros * 2 >= int(cfg_.block);
         Holes felt{};
+        const int carried = sl.zeros - holesDue(sl);  // BL-042: whole blocks counted too much (< 0) or too little before
         const Holes holes = playable ? takeHoles(sl, &felt) : Holes{};  // !playable: the sink kept its output
-        sl.zeros = playing ? sl.zeros - (zeroed ? int(cfg_.block) : 0) : zerosLeft(sl);
+        sl.zeros = playing ? sl.zeros - (zeroed ? int(cfg_.block) : 0) : holesDue(sl) + carried;
         sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
         sl.stats.playing.fetch_add(playing, std::memory_order_relaxed);
         if (trace_ && i == 0) trace_->log[trace::produced].add(trace::nowNs(), sl.k, trace_->produced.add(pcm, cfg_.block));
@@ -2459,7 +2460,7 @@ private:
         bool heard = playing;
         if (adaptive_) {
             const auto part = endWait(sl, holes);
-            if (part != Part::sound) sl.zeros = zerosLeft(sl);  // this block's share goes with it
+            if (part != Part::sound) sl.zeros = holesDue(sl) + carried;  // this block's share goes with it
             if (part == Part::skipped) {
                 aoo_sink_send(sl.sink);
                 return playing;
@@ -2516,7 +2517,9 @@ private:
             top = nominal + 1.5 * B + queued - sl.lowest;
         }
         while (fill >= 0.f && double(fill) * nominal > top) {
+            const int carried = sl.zeros - holesDue(sl);
             (void)takeHoles(sl);  // of the block dropped now
+            sl.zeros = holesDue(sl) + carried;
             const U tag = oscAt(U(std::llround(nextTag(sl, 0, rate) * 1000.0)));
             if (toDeadline_) jamroom_aoo_deadline(true);  // a lost block is not waited for here either
             const bool produced = aoo_sink_process(sl.sink, out, int32_t(cfg_.block), tag) > 0;
@@ -2649,9 +2652,6 @@ private:
         for (unsigned i = 0; i < sl.holesN; ++i) n += std::max(0, sl.holes[i].second - 1 - std::max(0, sl.holes[i].first + 1));
         return n;
     }
-    // What is not handed on takes its zeros with it. Not what whole blocks were
-    // counted too much before (< 0): that is still to be made up for (BL-042).
-    static int zerosLeft(const Slot& sl) noexcept { return holesDue(sl) + std::min(sl.zeros, 0); }
     // BL-015: the channels of the stream that has begun. More than two: the first two.
     void readFormat(Slot& sl) noexcept {
         aoo_format_storage f{};
@@ -3096,9 +3096,9 @@ private:
         if (sl.srcId < 0) return;
         if (aoo_sink_set_sourceoption(sl.sink, &sl.rxEp, sl.srcId, aoo_opt_reset, nullptr, 0))
             sl.stats.resets.fetch_add(1, std::memory_order_relaxed);
-        sl.holesN = 0;  // the sink's output was emptied with its queue
+        sl.zeros -= holesDue(sl);  // the sink's output was emptied with its queue
+        sl.holesN = 0;
         sl.feltOn = 0;
-        sl.zeros = std::min(sl.zeros, 0);
     }
     // One RX tick of one participant: playable = the AOO sink produced PCM.
     // Returns whether the block plays (only in `playing`).
