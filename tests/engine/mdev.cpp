@@ -6836,7 +6836,8 @@ int main(int argc, char** argv) {
         }
     };
     // Research, not in CTest: two devices at other rates (B block, O mode, Q ppm of the
-    // sender's clock, RA listener, RB sender, ZA ZB their callbacks, L lead, S s, HOLD ms, J ms of jitter).
+    // sender's clock, RA listener, RB sender, ZA ZB their callbacks, L lead, S s, HOLD ms, J ms of jitter; MS each block up to so late,
+    // until CALM s; N seed; SKIP: only the sum from then on). MDEV_ADAPT as anywhere.
     tests["rate-drift-look"] = [] {
         const auto env = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
         auto s = build(2);
@@ -6858,13 +6859,26 @@ int main(int argc, char** argv) {
         Way w[2];  // MS: each block up to so late, both ways; N: seed
         for (unsigned i = 0; env("MS", 0) > 0 && i < 2; ++i) {
             w[i].most = env("MS", 0);
+            w[i].until = env("CALM", 1e9);
             w[i].n = U(env("N", 0) * 2 + i) * 1000003;
             s->p[i].eng->setRxFault({&w[i], &Way::verdict, nullptr, &Way::release});
         }
-        double next = 5;
+        double next = env("SKIP", 0) > 0 ? 1e9 : 5;  // SKIP: from then on into the sum line only
         U low[2]{~U(0), ~U(0)}, high[2]{};
+        double sum[2]{}, n[2]{};
+        U was[2][3]{};
+        bool begun = false;
+        const auto now3 = [](const PeerStats& q, U (&v)[3]) { v[0] = q.gaps; v[1] = q.waitBlocks; v[2] = q.framesPlayed; };
         s->fine = [&](double t, Sim& m) {
             for (int i = 0; i < 2; ++i) { const U v = m.p[i].eng->peerStats(0).waitingFrames; low[i] = std::min(low[i], v); high[i] = std::max(high[i], v); }
+            if (t >= env("SKIP", 5)) {
+                for (int i = 0; i < 2; ++i) {
+                    if (!begun) now3(m.p[i].eng->peerStats(0), was[i]);
+                    sum[i] += double(m.p[i].eng->peerStats(0).waitingFrames);
+                    ++n[i];
+                }
+                begun = true;
+            }
             if (t < next) return;
             next += env("STEP", 15);
             for (int i = 0; i < 2; ++i) {
@@ -6876,6 +6890,16 @@ int main(int argc, char** argv) {
             std::printf("\n");
         };
         run(*s, {0, 1});
+        // Heard by a, and by b: interruptions, blocks waited for, ms without the
+        // sender's sound, locks, mean of what waits to be played (ms), blocks in reserve at most.
+        for (int i = 0; i < 2; ++i) {
+            const auto& q = s->p[i].eng->peerStats(0);
+            U v[3]{};
+            now3(q, v);
+            const double rate = s->p[i].dev->rate, from = env("SKIP", 5);
+            std::printf("SUM %c gaps %llu waited %llu missing %.0f ms locks %llu delay %.1f ms reserve %llu\n", "ab"[i], (unsigned long long)(v[0] - was[i][0]), (unsigned long long)(v[1] - was[i][1]),
+                        std::max(0.0, (s->seconds - from) * 1000 - double(v[2] - was[i][2]) * 1000 / rate), (unsigned long long)s->p[i].eng->session().outputEndCount(OutputEnd::noReadySources), sum[i] / std::max(1.0, n[i]) * 1000 / rate, (unsigned long long)q.extraMax);
+        }
     };
     // BL-038: large callbacks (10 ms: what most devices give) leave next to nothing
     // in the queue before each delivery, but its mean is high, all the more at
@@ -6919,6 +6943,53 @@ int main(int argc, char** argv) {
                 expect(q.gaps == began && ends == 0 && s->p[0].eng->session().outputOpen() && double(q.framesPlayed) > 195 * c.hears, n + "heard to the end");
                 expect(top[1] <= top[0] + block, n + "no more delay than it began with");
             }
+        };
+    // BL-038: large callbacks (480) of the sender and a path up to 8 ms uneven, the
+    // clocks 60 ppm apart. What decides is how long a tick may wait for late data:
+    // the lead less the listener's own callback. With a lead leadFor() names nothing
+    // is interrupted, but for 480 at both ends with 128 frames: next to nothing is
+    // left to wait there, and `adaptive` has to put a little aside.
+    for (const unsigned block : {256u, 128u})
+        tests["uneven-callbacks-" + std::to_string(block)] = [block] {
+            struct { unsigned mine; bool adapt; } const cases[]{{block, false}, {480, false}, {480, true}};
+            for (const auto& c : cases)
+                for (const double ppm : {-60.0, 60.0}) {
+                    const bool tight = block == 128 && c.mine == 480;
+                    if (c.adapt && !tight) continue;
+                    U gaps = 0, waited = 0, ends = 0, least = ~U(0);
+                    for (const U seed : {0, 1, 2}) {
+                        auto s = build(2);
+                        s->block = block;
+                        s->lead = std::max(block == 256 ? 2u : 3u, P2Engine::leadFor(block, c.mine, c.mine, 48000));
+                        s->aooMs = block == 256 ? 10 : 5;
+                        s->seconds = 120;
+                        s->noRef = true;
+                        s->wakeTimes = true;
+                        s->adapt = c.adapt;
+                        s->sizes = {{c.mine}, {480}};
+                        for (auto& q : s->p) q.rec.supplyHoldMs = 500;
+                        s->p[1].hostPpm = ppm;
+                        make(*s, 1);
+                        mesh(*s, 2);
+                        Way w;
+                        w.most = 8;
+                        w.n = seed * 1000003;
+                        s->p[0].eng->setRxFault({&w, &Way::verdict, nullptr, &Way::release});
+                        const auto& q = s->p[0].eng->peerStats(0);
+                        U before = 0;
+                        s->fine = [&](double t, Sim&) { if (t < 10) before = q.gaps; };
+                        run(*s, {0, 1});
+                        gaps += q.gaps - before;
+                        waited += q.waitBlocks;
+                        ends += s->p[0].eng->session().outputEndCount(OutputEnd::noReadySources);
+                        least = std::min<U>(least, q.framesPlayed);
+                    }
+                    const std::string n = "uneven-callbacks " + std::to_string(block) + ", heard in " + std::to_string(c.mine) + ", " + std::to_string(int(ppm)) + " ppm" + (c.adapt ? ", adaptive: " : ": ");
+                    std::printf("INFO %sinterrupted %llu times, waited for %llu blocks, locked %llu times, played at least %.1f s\n", n.c_str(), (unsigned long long)gaps, (unsigned long long)waited, (unsigned long long)ends, double(least) / 48000);
+                    expect(ends == 0, n + "never locked");
+                    // Known (BL-038), reported only: 480 at both ends, 128 frames, nothing put aside.
+                    if (!tight || c.adapt) expect(gaps == 0 && waited <= (c.adapt ? 6 : 0) && double(least) > 115 * 48000.0, n + "heard to the end");
+                }
         };
     // Found by review: a first version of the fix above did not drain what an uneven
     // path at first, or one late moment, seemed to need. It stayed for good, up to
