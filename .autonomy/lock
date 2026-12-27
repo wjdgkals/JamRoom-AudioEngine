@@ -1,5 +1,5 @@
-state=held
-holder=run-20261227-1957
-started=2026-12-27T19:57:57Z
-heartbeat=2026-12-27T21:20:32Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261227-1957 2026-12-27T21:20:34Z BL-047 implemented, CI 52168704220 and 52170949809 running
