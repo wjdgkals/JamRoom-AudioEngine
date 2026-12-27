@@ -1,5 +1,5 @@
-state=held
-holder=run-20261227-1557
-started=2026-12-27T15:57:35Z
-heartbeat=2026-12-27T16:46:23Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261227-1557 2026-12-27T16:46:25Z BL-044 margin report fixed, CI 52134812018 and 52134814858 running
