@@ -302,7 +302,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               stream-again-rough-256 stream-again-rough-128 stream-again-rough-64 account-blocks  # BL-042
               again-lost-128 again-lost-64 again-lost-uneven again-lost-extra again-calm  # BL-043
               margin-drain-256 margin-drain-128 margin-drain-64  # BL-044
-              goal-gap-256 goal-gap-128 goal-gap-128-slow goal-gap-64 band-256 band-128 band-64)  # BL-046
+              goal-gap-256 goal-gap-128 goal-gap-128-slow goal-gap-64 band-256 band-128 band-64  # BL-046
+              goal-lent goal-lent-used goal-lent-again)  # BL-047
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()

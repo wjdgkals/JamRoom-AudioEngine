@@ -8638,6 +8638,95 @@ int main(int argc, char** argv) {
                 expect(r.after <= std::min(calm.after + 1, r.before + c.block / 48.0), n + "nothing of it stays as delay");
             }
         };
+    // BL-047: the listener's device stands still once; while that is drained the line holds everything
+    // up for a moment that what is queued just bridges. `pauses`: when and how long (s, ms).
+    struct SpareRun { double before{}; std::vector<double> delay; U times{}, frames{}, locks{}; bool clean{true}; std::size_t hash{}; };
+    const auto spareRun = [](unsigned block, double ppm, double ownMs, std::vector<std::pair<double, double>> pauses, double seconds, std::vector<double> look, unsigned holdMs, bool adapt = false, double jitterMs = 0, U seed = 1, std::vector<double> ownAt = {30}) {
+        auto sp = build(2);
+        auto& s = *sp;
+        s.block = block; s.lead = block == 256 ? 2 : block == 128 ? 3 : 4; s.aooMs = block == 256 ? 10 : 5;
+        s.seconds = seconds;
+        s.wakeTimes = true;
+        s.adapt = adapt;
+        s.sizes.assign(2, {block});
+        for (auto& q : s.p) {
+            q.rec.supplyHoldMs = holdMs;
+            q.paths = std::make_unique<Paths>();
+            q.paths->at.resize(1);
+        }
+        const double until = std::exchange(Path::until, seconds);
+        auto& l = s.p[0].paths->at[0];
+        l.seed = seed;
+        l.jitterMs = jitterMs;
+        for (const auto& w : pauses) l.paused.push_back({w.first, w.first + w.second / 1000});
+        make(s, 1);
+        for (auto& q : s.p) q.dev->stallMode = 2;  // the frame axis goes on
+        s.p[0].dev->ppm = ppm;
+        if (ownMs > 0) for (const double t : ownAt) s.p[0].dev->stalls.push_back({t, ownMs});
+        mesh(s, 2);
+        s.event = [](double t, Sim& m) {  // a lock is counted, and opened again half a second later
+            static thread_local double shut;
+            auto& q = m.p[0];
+            if (t < 11) { shut = 0; return; }
+            if (q.eng->session().lastOutputEnd() == OutputEnd::none) shut = 0;
+            else if (shut == 0) shut = t;
+            else if (t > shut + 0.5) { q.own.recover(); shut = 0; }
+        };
+        run(s, {0, 1});
+        Path::until = until;
+        SpareRun r;
+        r.hash = hashOut(s);
+        const auto lag = [&](double t) {
+            const auto a = analyse(s, 0, {1}, sec(t - 2), sec(t));
+            r.clean = r.clean && clean(a.src[0]);
+            return double(a.src[0].lag) / 48 - ppm * (t - 29) / 1000;  // the frame axes move apart: not delay
+        };
+        r.before = lag(29);
+        for (const double t : look) r.delay.push_back(lag(t));
+        s.p[0].eng->close();
+        s.p[0].own.tick();
+        r.locks = s.p[0].eng->session().outputEndCount(OutputEnd::noReadySources);
+        for (const auto& o : s.p[0].own.outages) if (o.heard && o.from >= sec(29)) { ++r.times; r.frames += o.frames; }
+        return r;
+    };
+    // Lent, not given: 160 s in which the goal before would have done as well, and the delay is what it was.
+    tests["goal-lent"] = [spareRun] {
+        for (const double jitter : {0.0, 10.0}) {
+            const std::string n = "goal-lent, " + std::to_string(int(jitter)) + " ms of jitter: ";
+            const auto r = spareRun(256, 60, 40, {{33, 40}}, 420, {60, 180, 419}, 500, true, jitter);
+            std::printf("INFO %s%.1f -> %.1f, %.1f, %.1f ms; interrupted %llu times\n", n.c_str(), r.before, r.delay[0], r.delay[1], r.delay[2], (unsigned long long)r.times);
+            expect(r.clean && !r.locks && !r.times && r.delay[1] > r.before + 15, n + "the moment is bridged, and what bridged it is kept at first");
+            expect(r.delay[2] <= r.before + 256 / 48.0, n + "unused, it does not stay as delay");
+        }
+        const auto held = spareRun(256, 60, 40, {{33, 40}}, 420, {419}, 500);
+        std::printf("INFO goal-lent, without the reserve: %.1f -> %.1f ms\n", held.before, held.delay[0]);
+        expect(held.delay[0] > held.before + 15, "goal-lent: without `adapt`, which would make up for it, it stays (known, D-098)");
+    };
+    tests["goal-lent-used"] = [spareRun] {  // every 100 s a pause that the goal before would not have bridged
+        const auto r = spareRun(256, 60, 40, {{33, 40}, {133, 30}, {233, 30}, {333, 30}, {433, 30}}, 520, {180, 519}, 500, true);
+        std::printf("INFO goal-lent-used: %.1f -> %.1f, %.1f ms; interrupted %llu times\n", r.before, r.delay[0], r.delay[1], (unsigned long long)r.times);
+        expect(r.clean && !r.locks && !r.times && r.delay[1] > r.delay[0] - 1, "goal-lent-used: what is used stays, and nothing is interrupted");
+    };
+    tests["goal-lent-again"] = [spareRun] {  // needed once more just after it was given back: twice as long
+        const auto r = spareRun(256, 60, 40, {{33, 40}, {233, 30}}, 760, {232, 460, 540, 759}, 500, true);
+        std::printf("INFO goal-lent-again: %.1f -> %.1f; again %.1f, %.1f, %.1f ms; interrupted %llu times\n", r.before, r.delay[0], r.delay[1], r.delay[2], r.delay[3], (unsigned long long)r.times);
+        expect(r.clean && !r.locks && !r.times && r.delay[0] < 48, "goal-lent-again: being given back, nothing interrupted");
+        expect(r.delay[1] > r.before + 10 && r.delay[2] > r.delay[1] - 1 && r.delay[3] <= r.before + 256 / 48.0, "goal-lent-again: kept for 320 s the second time, then given back");
+    };
+    // Research, not in CTest: B block, HOLD ms, PPM, OWN ms, AT s, MS, then every EVERY s one of AGAIN ms; J jitter (ms); OWN2 s: its own device once more.
+    tests["spare-look"] = [spareRun] {
+        const auto env = [](const char* k, double v) { const char* e = std::getenv(k); return e ? std::atof(e) : v; };
+        const double at = env("AT", 33), end = env("SEC", 130), every = env("EVERY", 0), from = env("FROM", at + every), to = env("TO", end);
+        std::vector<std::pair<double, double>> w{{at, env("MS", 40)}};
+        if (every > 0) for (double t = from; t < to - 3; t += every) w.push_back({t, env("AGAIN", 20)});
+        std::vector<double> look;
+        for (double t = 60; t < end; t += env("STEP", 60)) look.push_back(t);
+        look.push_back(end - 1);
+        const auto r = spareRun(unsigned(env("B", 256)), env("PPM", 60), env("OWN", 40), w, end, look, unsigned(env("HOLD", 500)), env("ADAPT", 0) != 0, env("J", 0), U(env("SEED", 1)), {30, env("OWN2", 1e6)});
+        std::printf("INFO spare-look B %g ppm %g hold %g own %g at %g ms %g every %g again %g adapt %g jitter %g seed %g: %.1f ->", env("B", 256), env("PPM", 60), env("HOLD", 500), env("OWN", 40), at, env("MS", 40), every, env("AGAIN", 20), env("ADAPT", 0), env("J", 0), env("SEED", 1), r.before);
+        for (const double d : r.delay) std::printf(" %.1f", d);
+        std::printf(" ms; out %llu times, %.1f ms, locks %llu%s hash %zx\n", (unsigned long long)r.times, double(r.frames) / 48, (unsigned long long)r.locks, r.clean ? "" : ", some of it not whole", r.hash);
+    };
     // BL-046: four participants, the product candidate, everything at once on every line and at
     // every one; then all of it on one line only, and the others do not hear any of it.
     for (const unsigned block : {256u, 128u, 64u})

@@ -964,6 +964,7 @@ struct P2Config {
         double lowBlocks{0};
         double lowFrames{64};      // mode 5
         double lowMaxPpm{150};     // mode 5: bound of the refill. Clocks are less than 100 ppm apart
+        double lendSec{160};       // mode 4, 5, with `adaptive` and the hold: a goal raised by one late moment, unused this long, is given back (BL-047)
         double headSettleSec{10};  // mode 5: playing without a break this long before its goal is taken
         double slewPpmPerSec{20};  // rate of change of the correction
         // The same for mode 4, where AOO's filter does not smooth it: slower, so
@@ -2149,6 +2150,10 @@ private:
         TagShaper shaper{};  // mode 4
         double occGoal{-1};  // mode 4: queue mean to drain to; kept through outages (-1: not yet)
         double occBefore{-1};  // BL-046: the goal before an almost empty queue raised it (-1: it stands)
+        // BL-047, with `adapt` and the hold: a goal raised like that and bridged is lent. The goal before
+        // (-1: none lent), ticks until it is that again, and how many that takes (0: 160 s).
+        double occLower{-1};
+        U occLent{}, occLend{};
         double occStop{};    // mode 4: where the drain going on ends (the goal, or what was queued before blocks were handed back)
         unsigned occStreams{};  // mode 4: the sender's stream the goal belongs to
         // Mode 5, the headroom (frames): when the last block queued after the
@@ -2469,7 +2474,7 @@ private:
         if (trim && !jamroom_aoo_discard(false)) {
             sl.stats.startTrims.fetch_add(1, std::memory_order_relaxed);
             sl.occN = 0;  // the guard's reference is taken again
-            sl.occRef = sl.occGoal = sl.occBefore = -1;
+            forgetGoal(sl);
             forgetHeadroom(sl);
         }
         const unsigned streams = sl.streams;
@@ -2838,7 +2843,7 @@ private:
             sl.marginTicks = 0;
             sl.marginExtra = 0;
             sl.marginOut = sl.guarding = sl.marginHolds = false;
-            sl.occRef = sl.occGoal = sl.occBefore = -1;
+            forgetGoal(sl);
             sl.occN = 0;
             sl.occDir = 0;
             sl.occWait = 0;
@@ -3463,6 +3468,10 @@ private:
     // The best of the last seconds: late blocks do not count, so jitter does not either.
     static double headroom(const Slot& sl) noexcept { return *std::max_element(sl.head.begin(), sl.head.end()); }
     bool headroomNow(const Slot& sl) const noexcept { return cfg_.occupancy.mode == 5 && sl.headKnown && sl.headN >= sl.head.size(); }
+    static void forgetGoal(Slot& sl) noexcept {
+        sl.occRef = sl.occGoal = sl.occBefore = sl.occLower = -1;
+        sl.occLend = 0;
+    }
     static void forgetHeadroom(Slot& sl) noexcept {
         measureHeadroom(sl);
         sl.headWas = -1e18;
@@ -3565,6 +3574,8 @@ private:
             // shorter pauses, though, and without the hold one of those locks the output
             // (D-076): there the raised goal stays.
             if (const double was = std::exchange(sl.occBefore, -1); was >= 0 && cfg_.recovery.supplyHoldMs) sl.occGoal = was;
+            if (sl.occGoal <= sl.occLower) sl.occLower = -1;
+            sl.occLent = sl.occLend;  // BL-047: not a quiet time
             if (goalMode() && sl.u != 0) correct(sl, 0);  // no jump in the tags; what it still drains is seen after
             return;
         }
@@ -3574,7 +3585,7 @@ private:
         // interruption: how much it needs is not known yet.
         if (goalMode() && sl.occGoal >= 0 && sl.occStreams != sl.streams) {
             sl.occN = 0;
-            sl.occRef = sl.occGoal = sl.occBefore = -1;
+            forgetGoal(sl);
             sl.occDir = 0;
             measureHeadroom(sl);
         }
@@ -3592,6 +3603,8 @@ private:
             // came with a backlog) the reference.
             if (goalMode() && (sl.occGoal < 0 || sl.occStreams != sl.streams)) {
                 sl.occGoal = sl.occF > sl.occRef + (1 + O.marginBlocks) * double(cfg_.block) ? sl.occRef : sl.occF;
+                sl.occLower = -1;
+                sl.occLend = 0;
                 if (sl.occStreams != sl.streams) measureHeadroom(sl);  // a new stream after an outage
                 sl.occStreams = sl.streams;
             }
@@ -3636,6 +3649,7 @@ private:
             if (const double burst = steadyBurst(sl); burst > 0) {
                 sl.occGoal = std::max(sl.occGoal, sl.capacity + burst);
                 sl.occStop = std::max(sl.occStop, sl.capacity + burst);
+                if (sl.occLower >= 0) sl.occLower = std::max(sl.occLower, sl.capacity + burst);
             }
             // Whatever the reason, less than half a block left after a tick is
             // the end of the drain, and the goal was too low.
@@ -3643,7 +3657,20 @@ private:
             if (sl.occDir > 0 && occ < B / 2) {
                 sl.occDir = 0;
                 if (sl.occBefore < 0) sl.occBefore = sl.occGoal;
+                if (adaptive_ && cfg_.recovery.supplyHoldMs && sl.occLower < 0 && sl.occF > sl.occGoal) {
+                    sl.occLower = sl.occGoal;
+                    sl.occLend = sl.occLend ? 2 * sl.occLend : U(O.lendSec * tps);  // given back too early before
+                    sl.occLent = sl.occLend;
+                }
                 sl.occGoal = std::max(sl.occGoal, sl.occF);
+            }
+            // BL-047: one late moment is no reason for more delay for good; that reserve is
+            // for `adapt` to keep. Nothing that the goal before would not have bridged as
+            // well for so long: that one again, and the drain goes on. Only with `adapt` and
+            // the hold (D-076): else nobody makes up for it, or the next such moment locks.
+            if (sl.occLower >= 0) {
+                if (occ - (sl.occGoal - sl.occLower) < B / 2) sl.occLent = sl.occLend;
+                else if (!--sl.occLent) sl.occGoal = std::exchange(sl.occLower, -1);
             }
             // The correction, slewing back from here, still drains u^2 / (2 slew).
             const double rest = sl.u * std::fabs(sl.u) / (2 * O.goalSlewPpmPerSec) * (rate_ > 0 ? rate_ : 48000.0) * 1e-6;
