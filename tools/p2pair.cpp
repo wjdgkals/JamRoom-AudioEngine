@@ -16,6 +16,7 @@
 //                   never interrupted
 //   start_s=0       wait this long first
 //   quiet=0         1: only the log file; the keyboard is not read
+#include "EngineHost.hpp"
 #include "PairSession.hpp"
 #ifdef _WIN32
 #include "WinTimer.hpp"
@@ -49,12 +50,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "bad argument: buffer=, ppm=, clock_ppm=, auto=, check=, start_s= or quiet=\n");
         return 2;
     }
-#ifdef _WIN32
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { std::fprintf(stderr, "winsock\n"); return 2; }
-    const wintimer::TimerResolution timerResolution;
-#endif
-    aoo_initialize();
+    const EngineHost engineHost;  // as a program that uses the engine (docs/INTEGRATION.md)
+    if (!engineHost.ok()) { std::fprintf(stderr, "winsock\n"); return 2; }
     pair::Log log;
     if (!log.open(o.log)) { std::fprintf(stderr, "log file exists already or cannot be written\n"); return 2; }
     if (quiet == 1) log.quiet();
@@ -64,9 +61,7 @@ int main(int argc, char** argv) {
     dev.setPpm(ppm);
     o.cfg.input = InputSource::device;  // the virtual device's own signal
     pair::Host host;
-#ifdef _WIN32
-    host.sleeper = {nullptr, wintimer::winSleep};
-#endif
+    host.sleeper = EngineHost::sleeper();
     static double fast;
     static U origin;
     fast = 1 + clockPpm * 1e-6;
@@ -103,8 +98,5 @@ int main(int argc, char** argv) {
     log.line("PAIR virtual peak=%.4f over_ceiling=%llu device_schedule_slips=%llu\n", double(dev.peak.load()), pair::ull(dev.overCeiling.load()), pair::ull(dev.late.load()));
     const bool ok = v.ran && v.contact && v.everOpen && v.ends == 0 && v.outages == 0 && v.sentAll && safe && dev.peak > o.cfg.amp / 2;
     if (check == 1) log.line("PAIR check %s\n", ok ? "PASS" : "FAIL");
-#ifdef _WIN32
-    WSACleanup();
-#endif
     return !v.ran ? 2 : check == 1 && !ok ? 3 : 0;
 }

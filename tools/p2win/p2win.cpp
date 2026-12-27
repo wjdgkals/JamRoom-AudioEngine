@@ -80,12 +80,7 @@ using U = std::uint64_t;
 
 namespace {
 
-// Worker waits: wintimer::winSleep (tools/WinTimer.hpp).
-using wintimer::winSleep;
-int joinMmcss() {
-    DWORD task = 0;
-    return AvSetMmThreadCharacteristicsW(L"Pro Audio", &task) != nullptr ? 1 : 0;
-}
+// Worker waits and MMCSS: EngineHost, as a program that uses the engine.
 
 struct Log {
     std::FILE* f{};
@@ -197,10 +192,8 @@ int runPair(int argc, char** argv) {
     if (!log.open(o.log)) { std::fprintf(stderr, "log file exists already or cannot be written\n"); return 1; }
     auto type = makeType(kv["type"]);
     if (!type) { log.line("PAIR error=type %s not available in this build\n", kv["type"].c_str()); return 1; }
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { std::fprintf(stderr, "winsock\n"); return 1; }
-    const wintimer::TimerResolution timerResolution;
-    aoo_initialize();
+    const EngineHost engineHost;
+    if (!engineHost.ok()) { std::fprintf(stderr, "winsock\n"); return 1; }
     wl::JuceBackend dev(std::move(type));
     static std::atomic<char> key{0};
     std::thread([] {
@@ -208,8 +201,8 @@ int runPair(int argc, char** argv) {
         while (std::getline(std::cin, s)) if (!s.empty()) key = s[0];
     }).detach();
     pair::Host host;
-    host.sleeper = {nullptr, winSleep};
-    host.threadInit = joinMmcss;
+    host.sleeper = EngineHost::sleeper();
+    host.threadInit = EngineHost::threadInit;
     host.command = [] { return key.exchange(0); };
     host.deviceIsFree = [] { return !jamroom::bridge::bridgePluginActive(); };
     host.latency = [&] { return std::pair{dev.inputLatency(), dev.outputLatency()}; };
@@ -219,7 +212,6 @@ int runPair(int argc, char** argv) {
     };
     const wl::DeviceRequest req{kv["device"], 48000, int(buffer), int(firstOut), int(inputs), int(firstIn), kv["input_device"]};
     const auto v = pair::run(dev, req, o, host, log);
-    WSACleanup();
     return v.ran ? 0 : 1;
 }
 
@@ -272,10 +264,8 @@ int main(int argc, char** argv) {
     if (cfg.input == InputSource::device && inputs != 1) { std::fprintf(stderr, "input=device needs inputs=1\n"); return 1; }
     const double seconds = std::clamp(std::atof(kv["seconds"].c_str()), 10.0, 3600.0);
 
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { std::fprintf(stderr, "winsock\n"); return 1; }
-    timeBeginPeriod(1);
-    aoo_initialize();
+    const EngineHost engineHost;
+    if (!engineHost.ok()) { std::fprintf(stderr, "winsock\n"); return 1; }
 
     auto type = makeType(kv["type"]);
     if (!type) {
@@ -295,10 +285,10 @@ int main(int argc, char** argv) {
     ca.seed = 1001;
     cb.seed = 2002;
     cb.input = InputSource::device;  // the virtual device's identification input
-    P2Engine A(real, ca, {nullptr, steadyUs}, {nullptr, winSleep});
-    P2Engine B(virt, cb, {nullptr, steadyUs}, {nullptr, winSleep});
-    A.setThreadInit(joinMmcss);
-    B.setThreadInit(joinMmcss);
+    P2Engine A(real, ca, {nullptr, steadyUs}, EngineHost::sleeper());
+    P2Engine B(virt, cb, {nullptr, steadyUs}, EngineHost::sleeper());
+    A.setThreadInit(EngineHost::threadInit);
+    B.setThreadInit(EngineHost::threadInit);
     A.setTrace(&trA);
     B.setTrace(&trB);
     if (!A.connect(B) || !B.connect(A)) { log.line("P2WIN error=loopback setup\n"); return 1; }
@@ -466,7 +456,5 @@ int main(int argc, char** argv) {
                  "(peer assumed on the same driver and buffer; network delay not included)\n", m.p50 + il + ol, m.p50, il, ol);
     }
     if (log.f) std::fclose(log.f);
-    timeEndPeriod(1);
-    WSACleanup();
     return 0;
 }

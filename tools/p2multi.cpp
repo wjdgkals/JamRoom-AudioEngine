@@ -175,12 +175,6 @@ static SlotSnap snapSlot(const Side& s, int slot) {
     return {p.notReady.load(), p.framesMissing.load(), p.late.load(), p.busy.load(), p.overflow.load(), p.aheadSum.load(), p.aheadN.load(),
             p.framesZeroed.load(), p.framesPlayed.load()};
 }
-#ifdef _WIN32
-static int joinMmcss() {
-    DWORD task = 0;
-    return AvSetMmThreadCharacteristicsW(L"Pro Audio", &task) != nullptr ? 1 : 0;
-}
-#endif
 static double pct(std::vector<double>& v, double q) {
     if (v.empty()) return measure::Summary::unavailable;
     return v[std::min(v.size() - 1, std::size_t(double(v.size()) * q))];
@@ -338,7 +332,7 @@ int main(int argc, char** argv) {
         s.streamLog = std::make_unique<StreamLog>(4096);
         s.eng->setStreamLog(s.streamLog.get());
 #ifdef _WIN32
-        if (mmcss) s.eng->setThreadInit(joinMmcss);
+        if (mmcss) s.eng->setThreadInit(EngineHost::threadInit);
 #endif
         if (faultMode) s.eng->setRxFault({&s.plan, &Plan::verdict, nullptr, &Plan::release});
         s.slotOf.assign(std::size_t(engines), -1);

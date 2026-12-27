@@ -98,6 +98,9 @@ endif()
 add_library(jae_engine INTERFACE)
 target_include_directories(jae_engine INTERFACE src/engine platform/windows tools)
 target_link_libraries(jae_engine INTERFACE jae_device jae_aoo)
+if(WIN32)
+    target_link_libraries(jae_engine INTERFACE winmm avrt)  # platform/windows/EngineHost.hpp
+endif()
 
 set(jae_warnings $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wshadow>)
 
@@ -216,6 +219,14 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     foreach(s late restart strangers ports clock messages hostile cut garbled greedy jump formats overrun stale bursts)
         add_test(NAME engine_remote_${s} COMMAND remote_test ${s})
         set_tests_properties(engine_remote_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
+    endforeach()
+    # BL-045: what a program sets up for the workers (platform/windows/EngineHost.hpp).
+    add_executable(host_test tests/engine/host_test.cpp)
+    target_link_libraries(host_test PRIVATE jae_engine)
+    target_compile_options(host_test PRIVATE ${jae_warnings})
+    foreach(s waits engine)
+        add_test(NAME engine_host_${s} COMMAND host_test ${s})
+        set_tests_properties(engine_host_${s} PROPERTIES TIMEOUT 60 LABELS realtime)
     endforeach()
     # Stage 4.5.5e: per-participant faults, resync and concealment (docs/RECOVERY_455E.md).
     foreach(s gap1 gap2 gap5 gap10 gap50ms gap100ms gap500ms gap3s conceal1 conceal10 conceal500ms conceal-shape loss5

@@ -24,7 +24,8 @@ target_link_libraries(my_target PRIVATE jae_engine)   # 또는 jamroom_audio_cor
 
 `src/engine/P2Engine.hpp`의 `P2Engine` 하나가 장치, 송수신, 참가자를 모두 맡는다. 아래 함수는 특별히 적지 않으면 **모두 한 스레드**(앱의 소유자 스레드)에서 부른다. 장치 콜백에서 부르지 않는다.
 
-1. **만들기.** `P2Config`를 채워 `P2Engine(장치, 설정)`을 만들고 `portsOpen()`을 확인한다.
+0. **프로그램 준비(BL-045).** `EngineHost`(`platform/windows/EngineHost.hpp`) 하나를 첫 엔진보다 먼저 만들고 모든 엔진이 끝날 때까지 둔다. `ok()`가 거짓이면 네트워크를 쓸 수 없다. 아래 "작업 스레드 준비"를 본다.
+1. **만들기.** `P2Config`를 채워 `P2Engine(장치, 설정, {nullptr, steadyUs}, EngineHost::sleeper())`을 만들고 `portsOpen()`을 확인한다. 이어서 `setThreadInit(EngineHost::threadInit)`을 부른다.
 2. **장치 열기.** `open(DeviceRequest)`이 `OpenError::none`이면 `start()`로 작업 스레드를 시작한다. 출력은 잠긴 채 시작한다. 장치가 한 번에 가져가는 양에 비해 `lead`가 모자라면 엔진이 필요한 만큼만 늘려 쓴다(APR-010, `lead()`로 확인). 맞는 리드가 없으면 `OpenError::callback`이며 장치는 시작되지 않는다(DAW는 열리지만 실제 블록이 너무 길면 Recover가 `outputUnavailable`로 거부된다). 장치 버퍼를 줄이거나 `block`을 키우도록 안내한다. 미리 알고 싶으면 `P2Engine::leadFor(block, 버퍼, 버퍼, 레이트)`를 부른다(0: 없음).
 3. **참가자.** `addRemote(받는 주소, 보내는 주소, 번호)`가 슬롯을 돌려준다. 나갈 때는 `removePeer(슬롯)`이고, 자리는 `reap()`이 비운다. 장치를 연 뒤에도 넣고 뺄 수 있다.
 4. **주기적으로(100 ms보다 자주).** `heartbeat()`, `service()`, `reap()`, `poll()`(명령 결과), `takeOutage()`(끊김 기록), `summary()`(화면에 보일 상태)를 부른다. `heartbeat()`가 0.25초 늦으면 송신이 꺼지고, 1초 늦으면 출력이 잠기며 장치를 다시 열어야 한다. 화면이 멈출 수 있는 스레드에서 부르지 않는다.
@@ -33,6 +34,32 @@ target_link_libraries(my_target PRIVATE jae_engine)   # 또는 jamroom_audio_cor
 7. **끝.** `close()`를 부른다. 장치 설정을 바꿀 때도 `close()` 뒤 새 요청으로 `open()`, `start()`를 부른다. 같은 설정으로 다시 열 때는 `restart()`를 부른다.
 
 **앱이 스스로 Recover하지 않는다.** 출력을 여는 것은 사용자의 명시적인 동작뿐이다(`ACCEPTANCE.md` S1·S2). 아래의 `action`은 화면에 보일 안내이며 자동으로 실행할 명령이 아니다.
+
+### 작업 스레드 준비: `EngineHost` (Windows에서 필수)
+
+엔진의 송신·수신 작업 스레드는 짧은 간격으로 깨어야 한다(수신은 256에서 5.3 ms, 128에서 2.7 ms마다). Windows의 기본 대기는 타이머 틱(약 15.6 ms) 단위라 그대로 쓰면 제때 깨지 못하고 소리가 끊길 수 있다. `P2Engine`의 기본 대기는 이것을 고치지 않는다.
+
+```cpp
+#include "EngineHost.hpp"
+using namespace jamroom::audio::p2;
+
+EngineHost host;                              // 첫 엔진보다 먼저, 마지막 엔진보다 나중까지
+if (!host.ok()) return;                       // 네트워크를 쓸 수 없음
+P2Engine engine(device, config, {nullptr, steadyUs}, EngineHost::sleeper());
+engine.setThreadInit(EngineHost::threadInit); // start() 전에
+```
+
+| 하는 일 | Windows | 그 밖 |
+|---|---|---|
+| 네트워크(Winsock)와 AOO 초기화 | 함 | AOO만 |
+| 정밀 대기 `sleeper()` | 고해상도 타이머 | 기본 대기 그대로 |
+| 작업 스레드를 오디오용으로 등록 `threadInit()` | MMCSS "Pro Audio" | 하지 않음 |
+| 1 ms 프로세스 타이머 | 함 | 해당 없음 |
+| 창이 가려졌을 때 속도와 타이머를 낮추지 말라는 요청 | 함. 받아들였는지는 `unthrottled()` | 해당 없음 |
+
+- 확인: `start()`를 부를 때마다 `threadInitOk()`가 2씩 늘어야 한다(Windows). 늘지 않으면 등록에 실패한 것이고, 소리는 나지만 다른 프로그램에 밀리기 쉽다.
+- DAW 브릿지의 `HostBackend`도 자기 스레드가 있다. 그쪽 옵션의 `threadInit`에서도 `EngineHost::threadInit()`을 부른다.
+- 마지막 줄은 연주 중에 DAW가 앞에 있고 이 앱의 창이 가려지는 경우를 위한 것이다. Windows가 요청을 받는지만 알 수 있고, 실제로 효과가 있는지는 확인하지 않았다(BL-202).
 
 ### 상태 요약: `summary()`
 

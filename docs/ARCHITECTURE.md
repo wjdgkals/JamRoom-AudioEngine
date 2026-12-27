@@ -67,7 +67,7 @@ P2 엔진은 오디오 장치 콜백과 AOO 송수신을 분리한 저지연 합
 - A의 출력은 사용자가 `r`을 입력할 때만 열린다. `s`는 비상 정지, `t`는 명시적 재시작(새 generation, 다시 잠김)이다.
 - 출력 레벨은 −60…−12 dBFS로 제한된다(기본 −30).
 - MSVC 빌드는 Windows CI에서 확인했다. 실제 장치 실행은 **NOT TESTED**다. 시험 절차는 `docs/PC_TEST_GUIDE.md`에 있다.
-- Windows에서 작업자 대기는 고해상도 대기 타이머(`tools/WinTimer.hpp`)를 쓴다. 기본 타이머 틱(약 15.6 ms)으로는 5.3 ms 주기를 지킬 수 없다.
+- Windows에서 작업자 대기는 고해상도 대기 타이머(`platform/windows/EngineHost.hpp`)를 쓴다. 엔진의 기본값이 아니라 쓰는 프로그램이 넘겨야 한다(`docs/INTEGRATION.md`). 기본 타이머 틱(약 15.6 ms)으로는 5.3 ms 주기를 지킬 수 없다.
 
 ## 7. 다중 참가자(Stage 4.5.5d)
 
