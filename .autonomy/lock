@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261227-0757 2026-12-27T08:24:55Z BL-038 reclassified (listener's lead, tests 0ae0df5), Linux CI 52078199644 and Windows CI 52079721971 in progress, APR-010 waits for the user
+state=held
+holder=run-20261227-0857
+started=2026-12-27T08:57:42Z
+heartbeat=2026-12-27T08:57:42Z
+note=-
