@@ -1,5 +1,5 @@
-state=held
-holder=run-20261227-0057
-started=2026-12-27T00:57:48Z
-heartbeat=2026-12-27T01:35:22Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261227-0057 2026-12-27T01:35:25Z BL-039 fixed, BL-023 options proposed; CI 52034825923 and 52038811114 in progress
