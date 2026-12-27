@@ -278,7 +278,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               stereo-daw-256 stereo-daw-128 stereo-daw-64 stereo-balance stereo-change stereo-stop stereo-load
               sinc-same-256 sinc-same-128 sinc-same-64 sinc-quality sinc-rates rate-ticks rate-far-256 rate-far-128 rate-far-64 rate-blocks rate-fold  # BL-016
               pair-callbacks-256 pair-callbacks-128 pair-callbacks-64 pair-resend pair-rough pair-late pair-rates pair-advice pair-change pair-start  # BL-037
-              drift-plain drift-adapt drift-conceal drift-stereo drift-sinc drift-all drift-reopen drift-bursts-128 drift-bursts-64 drift-callbacks-256 drift-callbacks-128 headroom-policy
+              drift-plain drift-adapt drift-conceal drift-stereo drift-sinc drift-all drift-reopen drift-bursts-128 drift-bursts-64 drift-callbacks-256 drift-callbacks-128 drift-calms headroom-policy
               drift-blocks-64-256 drift-blocks-128-256 drift-blocks-64-128 drift-blocks-256-128  # APR-008
               overrun-late-128 overrun-late-64 overrun-stall-128 overrun-stall-64  # BL-040
               life-stall-policy-256 life-stall-policy-128 life-stall-policy-64  # APR-009

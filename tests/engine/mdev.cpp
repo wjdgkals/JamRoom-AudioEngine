@@ -6919,6 +6919,35 @@ int main(int argc, char** argv) {
                 expect(top[1] <= top[0] + block, n + "no more delay than it began with");
             }
         };
+    // Found by review: a first version of the fix above did not drain what an uneven
+    // path at first, or one late moment, seemed to need. It stayed for good, up to
+    // 17 ms. An uneven path that calms down after 14 s; a device that stood still
+    // at 3 s, and one hold of the network while its backlog is drained.
+    tests["drift-calms"] = [hostRun, hostLine] {
+        struct Pause : Way {
+            double from{}, to{};  // s: nothing comes through
+            static bool letGo(void* d, unsigned i, U now) {
+                auto& h = *static_cast<Pause*>(d);
+                const double t = double(now - g_t0) / 1e6;
+                return !(t >= h.from && t < h.to) && Way::release(static_cast<Way*>(d), i, now);
+            }
+        };
+        for (const bool stall : {false, true}) {
+            Pause w;
+            w.most = stall ? 0 : 20;
+            w.n = 4 * 1000003;
+            w.until = 14;
+            if (stall) { w.from = 40; w.to = 40.03; }
+            const auto b = hostRun(stall ? 256 : 128, 5, 0, stall ? 180 : 90, 500, 0, 0, [&](Sim& s) {
+                s.p[0].eng->setRxFault({static_cast<Way*>(&w), &Way::verdict, nullptr, stall ? &Pause::letGo : &Way::release});
+                if (stall) { s.p[0].dev->stallMode = 1; s.p[0].dev->stalls.push_back({3, 35}); }
+            });
+            const std::string n = stall ? "drift-calms, a backlog and one late moment: " : "drift-calms, uneven at first: ";
+            hostLine(n, b);
+            expect(b.gaps <= 1 && b.ends == 0 && b.end > 0, n + "heard");
+            expect(stall ? b.end <= b.before - 700 : b.end <= b.before - 400, n + "what is not needed does not stay");
+        }
+    };
     // BL-040: a burst on an uneven path filled AOO's queue, and it dropped all of it,
     // 10 to 13 blocks: an interruption with the sound already there. The seeds are
     // some where that happened. With `stall` the listener's device stands still, too:
