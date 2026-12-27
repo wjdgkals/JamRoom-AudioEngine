@@ -7535,7 +7535,7 @@ int main(int argc, char** argv) {
             for (auto& q : m.p)
                 for (unsigned k = 0; k + 1 < n; ++k) {
                     const auto& p = q.eng->peerStats(k);
-                    base.push_back({q.dev->left.size(), p.framesPlayed, p.framesSilent, p.framesConcealed, p.framesZeroed, p.aooLost});
+                    base.push_back({q.dev->left.size() - q.dev->skippedFrames, p.framesPlayed, p.framesSilent, p.framesConcealed, p.framesZeroed, p.aooLost});
                 }
         };
         std::vector<std::size_t> ids(n);
@@ -7557,7 +7557,7 @@ int main(int argc, char** argv) {
                 x.dropped = l.dropped; x.late = l.late; x.overtaken = l.overtaken; x.waited = l.waited; x.reordered = p.aooReordered + p.aooResent;
                 x.falseGaps = p.falseGaps; x.extra = p.extraNow; x.lost = p.aooLost - b.lost;
                 x.played = p.framesPlayed - b.played; x.silent = p.framesSilent - b.silent; x.concealed = p.framesConcealed - b.concealed; x.zeroed = p.framesZeroed - b.zeroed;
-                x.all = q.dev->left.size() - b.frames;
+                x.all = q.dev->left.size() - q.dev->skippedFrames - b.frames;  // of a skip (stallMode 2) the engine was never asked
                 x.over = q.dev->overCeiling + q.dev->nonFinite;
             }
             e.close();
@@ -7670,6 +7670,83 @@ int main(int argc, char** argv) {
     tests["mixed-repeat"] = [troubleRun] {  // the same again: a failure can be looked into
         const auto a = troubleRun(128, 2, mixes[3], 1, true), b = troubleRun(128, 2, mixes[3], 1, true), c = troubleRun(128, 2, mixes[3], 2, true);
         expect(a.hash == b.hash && a.hash != c.hash, "mixed-repeat: the same samples for the same seed, others for another");
+    };
+    // BL-023 (docs/OPTIONS_BL023.md): the set proposed for the product, everything
+    // in it at once and in both directions, against today's defaults, which lock
+    // (one other participant: contract S7). The device of each stands still, too.
+    static constexpr Trouble strikes[]{
+        {},
+        {"wireless", 6, 0.02, 0.03, 4, 0, 0, 1.5, 25, 0, 0, 0, 0, 4, 60, 60, 0},
+        {"everything", 5, 0.02, 0.03, 5, 2, 40, 2, 30, 1.5, 15, 1.5, 15, 3, 60, 100, -60}};
+    enum Part23 : unsigned { holds = 1, conceals = 2, adapts = 4, skips = 8, sincs = 16, stereos = 32, whole = 63 };
+    const auto candidateRun = [troubleRun](unsigned block, const Trouble& f, U seed, unsigned parts) {
+        return troubleRun(block, 2, f, seed, false, false, [parts](Sim& s, bool made) {
+            s.adapt = parts & adapts;
+            if (parts & skips) s.stallMs = 5000;
+            for (auto& q : s.p) {
+                if (made) {  // both sides the same sound, which the analysis takes together
+                    q.dev->stallMode = 2;
+                    q.dev->genRight = [d = q.dev.get()](U at) { return trace::ident(d->seed, at, d->amp); };
+                    continue;
+                }
+                q.rec.supplyHoldMs = parts & holds ? 500 : 0;
+                q.rec.conceal = parts & conceals;
+                q.rec.skipStall = parts & skips;
+                q.sinc = parts & sincs;
+                q.channels = parts & stereos ? 2 : 1;
+                q.inputs = int(q.channels);
+            }
+        });
+    };
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["candidate-" + std::to_string(block)] = [candidateRun, troubleLine, troubleJudge, block] {
+            U ends[2]{}, skipped = 0, faults = 0;
+            for (std::size_t k = 1; k < std::size(strikes); ++k)
+                for (U seed = 1; seed <= 3; ++seed)
+                    for (const bool all : {false, true}) {
+                        const auto r = candidateRun(block, strikes[k], seed, all ? unsigned(whole) : 0u);
+                        for (const auto& q : r.s->p) {
+                            skipped += q.eng->stats().stallSkips;
+                            faults += q.eng->service() == DeviceState::faulted;
+                        }
+                        for (std::size_t i = 0; i < r.side.size(); ++i) {
+                            const std::string n = "candidate " + std::to_string(block) + ", " + strikes[k].name + " " + std::to_string(seed) + (all ? ", the candidate, p" : ", the defaults, p") + std::to_string(i) + ": ";
+                            troubleLine(n, r.side[i]);
+                            ends[all] += r.side[i].ends > 0;
+                            if (all) troubleJudge(n, strikes[k], block, r.side[i]);
+                        }
+                    }
+            const std::string n = "candidate " + std::to_string(block) + ": ";
+            std::printf("INFO %slocked %llu of 12 with the defaults, %llu with the candidate; %llu stalls skipped\n", n.c_str(), (unsigned long long)ends[0], (unsigned long long)ends[1], (unsigned long long)skipped);
+            expect(ends[0] >= 6 && skipped >= 6 && faults == 0, n + "the faults are such that the defaults lock; stalls are skipped, not a fault of the device");
+            // With nothing wrong it costs the delay of the resampler and no more.
+            const auto a = candidateRun(block, strikes[0], 1, 0), b = candidateRun(block, strikes[0], 1, whole);
+            for (std::size_t i = 0; i < 2; ++i) {
+                const std::string m = n + "nothing wrong, p" + std::to_string(i) + ": ";
+                troubleLine(m + "the defaults, ", a.side[i]);
+                troubleLine(m + "the candidate, ", b.side[i]);
+                expect(b.side[i].clean && b.side[i].times == 0 && b.side[i].played == b.side[i].all && b.side[i].lag1 == a.side[i].lag1 + jamroom::SincTable::delay, m + "heard whole, 7 frames later");
+            }
+        };
+    // Research, not in CTest: B block. What each part of it does.
+    tests["candidate-parts"] = [candidateRun] {
+        const unsigned block = unsigned(std::atoi(std::getenv("B")));
+        const struct { const char* name; unsigned parts; } sets[]{
+            {"defaults", 0}, {"hold", holds}, {"hold conceal", holds | conceals}, {"hold skip", holds | skips}, {"hold adapt", holds | adapts}, {"hold conceal adapt", holds | conceals | adapts}, {"hold conceal skip", holds | conceals | skips},
+            {"hold conceal skip adapt", holds | conceals | skips | adapts}, {"all", whole}, {"all but hold", whole & ~holds}, {"adapt skip", adapts | skips}};
+        for (const auto& x : sets) {
+            U locked = 0, times = 0, out = 0, silent = 0;
+            double delay = 0;
+            for (std::size_t k = 1; k < std::size(strikes); ++k)
+                for (U seed = 1; seed <= 3; ++seed)
+                    for (const auto& q : candidateRun(block, strikes[k], seed, x.parts).side) {
+                        locked += q.ends > 0; times += q.times; out += q.out; silent += q.silent;
+                        delay += double(q.lag1 - q.lag0) / 48 / 12;
+                    }
+            std::printf("INFO candidate-parts %u, %s: locked %llu of 12; interruptions %llu, silent %.0f ms in all", block, x.name, (unsigned long long)locked, (unsigned long long)times, double(silent) / 48);
+            if (locked) std::printf("\n");  // no delay of what is not heard
+            else std::printf("; delay %+.1f ms after it\n", delay);
+        }
     };
     // Research, not in CTest: B block, N seeds, K the mix (none: all).
     tests["mixed-sweep"] = [troubleRun, troubleLine] {

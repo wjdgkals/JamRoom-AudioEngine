@@ -12,7 +12,7 @@
 | 활성 브랜치 | `research/autonomous-audio` |
 | 출발 커밋 | `76248c2`(`research/stage455j1-bridge`, 4.5.5j.1 승인) |
 | 검증된 기준선 | `b640865`(run-20261226-0857에서 승격. BL-015 스테레오, BL-032, BL-016, 모두 기본값은 전과 같음): Linux 51918635055 전체 성공(결정적·실시간, 새니타이저 2종 각 3묶음, multi, 벤치 30 s 8/8). Windows 51908517847 전체 성공(4명 600 s, 6명 3/3, 벤치 8/8). **예외:** 120 s 벤치는 `8bc3099`에서만 돌렸고, 앞선 커밋의 BL-002·BL-028 실패는 미해결 그대로다. 개발 기준선이며 최종 제품 설정도, 128·64 장시간 안정 기준선도 아니다. 이전: `1b20a70`, `3ec9297`, `8bc3099`, `4cb0ec4`, `71552d0`, `80d471f` |
-| 후보 커밋 | `e8a87e7`(BL-032 형식을 받는 과정: 접속 때 패킷 하나의 유실로 상대가 끝까지 들리지 않던 결함 수정, 기본 경로). CI 진행 중. 앞 후보 `37faf20`(시험 수정 `bddeba1`): Windows 52026885977(msvc)과 52024534444(bridge) 성공, Linux 52024532475 TSan 1개만 진행 중, 나머지 전부 성공. **기준선으로 올리지 않는다:** 모드 3보다 나쁜 조건이 남아 있다(BL-038) |
+| 후보 커밋 | `e8a87e7`(BL-032 형식을 받는 과정: 접속 때 패킷 하나의 유실로 상대가 끝까지 들리지 않던 결함 수정, 기본 경로). CI 진행 중. 앞 후보 `37faf20`(시험 수정 `bddeba1`): Windows 52026885977(msvc)과 52024534444(bridge) 성공, Linux 52024532475 전체 성공. **기준선으로 올리지 않는다:** 모드 3보다 나쁜 조건이 남아 있다(BL-038) |
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | Development Strategy V3(D-029) + **2026-12-25 우선순위 조정(D-040, D-041)**: Phase C·D 연계, 예방과 복구의 분리, BL-010 앞당김. 목표 구조 `docs/AUDIO_ENGINE_TARGET_ARCHITECTURE.md` 3.2–3.3절, 순서 `ROADMAP.md` 3절 |
 | 진행 단계 | **Phase C·D 연계 개발 중.** Phase A의 BL-028은 분류 완료. Phase B 구현 완료. 완료: BL-010 R1, BL-013 C1, BL-029(APR-005로 기본 적용). 128·64 브릿지 언더런은 미해결이고 최적화는 실제 장치 측정 뒤로 보류(BL-002) |
@@ -24,27 +24,28 @@
 ## 현재 작업
 
 ```
-id: BL-032 스트림의 형식을 받는 과정(Level 3, 기본 경로의 결함 수정)과 BL-007(Level 1) — 구현 완료, CI 확인 중. 코드 = e8a87e7
-why: 순서상 BL-007이 먼저라 함께 끝냄. BL-032의 남은 항목을 조사하다 정상 상대에게도 생기는 무음 결함을 찾아 핵심 작업으로 삼음
-done: 결함 3건 수정(docs/HOSTILE_BL032.md 3a절), 시험 engine_remote_formats, D-084, 독립 리뷰 1명 반영, CI 벤치 기본 묶음 단축
-checkpoint: 결정적 553/554(실패 1은 garbled: 답하는 상대가 없던 시험. 고친 뒤 engine_remote_* 12/12). 전체 554개를 최종 시험 코드로 한 번에 다시 돌리지는 않음(엔진 코드는 같고 주석만 바뀜) → CI가 확인. 실시간 17/17. garbled·formats는 최종 코드로, 나머지 관련 시험 6개는 시험 수정 전 코드로 ASan/UBSan·TSan 보고 0
-next_command: gh api "repos/wjdgkals/JamRoom-AudioEngine/actions/runs/52031499251/jobs?per_page=100"; Linux는 52024532475가 끝난 뒤 시작: sanitizers=true, bridge=true(기본 벤치)
-then: ① 성공이면 BL-032·BL-007 완료 처리 ② BL-039 ③ BL-023 제안 정리
+id: BL-039 보완의 크기 상한(Level 2, 옵션 conceal의 결함 수정)과 BL-023 자율 부분(옵션·기본값 제안, 시험 candidate-*) — 구현 완료, 검증 중
+why: 순서상 BL-039가 다음이고 작아서 끝낸 뒤 BL-023의 제안을 이어서 함. 제안의 근거가 될 "후보 전부 + 장애 동시" 시험이 없어 만듦
+done: 수정 전 재현(engine_conceal_seams) → 수정, D-085·D-086, docs/OPTIONS_BL023.md
+checkpoint: 로컬 결정적 회귀와 새니타이저 진행 중(아래 실행 이력에 결과)
+next_command: Windows 52031499251, Linux 52034825923의 결과 확인. 둘 다 끝나면 새 커밋으로 Linux(sanitizers=true, bridge=true)와 Windows(bridge=true) 시작
+then: ① e8a87e7이 성공이면 BL-032·BL-007 완료 처리 ② BL-023의 상태 요약 API(추가만, docs/OPTIONS_BL023.md 4절)와 INTEGRATION.md
 baseline: b640865 유지
-open: SYNCROOM 매뉴얼 원문은 네트워크 정책에 막혀 미확인. APR-009 보류. BL-038의 조건 4가지 미해결. 기본값의 접힘 잡음은 BL-104 승인 전까지 남음
+open: SYNCROOM 매뉴얼 원문은 네트워크 정책에 막혀 미확인. APR-009 보류. BL-038의 조건 4가지 미해결. 기본값의 접힘 잡음은 BL-104 승인 전까지 남음. 기본값 변경은 사용자 두 컴퓨터 비교(BL-203) 뒤
 ```
 
 ## 진행 중 CI
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Linux | 52024532475 | `37faf20` | sanitizers(5분할), bridge, bench 30 s 256·128 direct·bridge | TSan 1개만 진행 중, 나머지 전부 성공 | 2026-12-26 23:24 |
+| Linux | 52034825923 | `dba1f6d`(코드 `e8a87e7`) | sanitizers(5분할), bridge(기본 벤치) | BL-032 형식, BL-007 | 2026-12-27 00:59 |
 | Windows | 52031499251 | `e8a87e7` | bridge, bench 기본값(30 s 256·128 direct·bridge) | BL-032 형식, BL-007의 새 기본 묶음. bridge는 성공, msvc 진행 중 | 2026-12-27 00:27 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-27 | Linux | 52024532475 | `37faf20` | sanitizers(5분할), bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(build-test, bridge, ASan/UBSan 5/5, TSan 5/5). BL-032 나머지 메시지, BL-018 |
 | 2026-12-26 | Windows | 52026885977 | `bddeba1`(엔진 `37faf20`) | 기본(msvc만) | **전체 성공**(결정적 552, JUCE 3, 실시간 17). BL-032 나머지 메시지 |
 | 2026-12-26 | Windows | 52024534444 | `37faf20` | bridge, bench 30 s 256·128 direct·bridge | bridge 성공(벤치 4/4 P, 언더런 0). **msvc F, 컴파일 실패**(시험의 변수 이름 `far`가 Windows 매크로와 충돌. `bddeba1`에서 수정, 52026885977이 다시 확인) |
 | 2026-12-26 | Linux | 52012846658 | `d3c505c`(코드 `ac0a27c`) | sanitizers(5분할), bridge, bench 30 s 256·128 direct·bridge | **전체 성공**(build-test, bridge, ASan/UBSan 5/5, TSan 5/5). BL-017 DAW 시험 로그 |

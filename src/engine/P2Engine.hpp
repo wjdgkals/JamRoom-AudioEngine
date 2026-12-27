@@ -526,11 +526,13 @@ private:
         for (; i < n && t.rampLeft; ++i, --t.rampLeft) {
             float w = float(t.ramp - t.rampLeft + 1) / float(t.ramp);
             if (t.cross) w = Concealer::bend(w);
-            t.fill.original(x[i], w);  // before the cross-fade changes it
-            x[i] = x[i] * w + t.fill.next() * (1.f - w);
+            const float left = x[i] * w + t.fill.next() * (1.f - w);
+            t.fill.original(x[i], w, left);
+            x[i] = left;
             if (!y) continue;
-            t.fillRight.original(y[i], w);
-            y[i] = y[i] * w + t.fillRight.next() * (1.f - w);
+            const float right = y[i] * w + t.fillRight.next() * (1.f - w);
+            t.fillRight.original(y[i], w, right);
+            y[i] = right;
         }
         for (std::size_t j = i; y && j < n; ++j) t.fillRight.original(y[j]);
         for (; i < n; ++i) t.fill.original(x[i]);

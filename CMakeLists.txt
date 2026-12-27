@@ -199,7 +199,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_executable(conceal_test tests/engine/conceal_test.cpp)
     target_link_libraries(conceal_test PRIVATE jae_engine)
     target_compile_options(conceal_test PRIVATE ${jae_warnings})
-    foreach(s quality drums callbacks limits stereo work)
+    foreach(s quality drums callbacks limits stereo seams work)
         add_test(NAME engine_conceal_${s} COMMAND conceal_test ${s})
     endforeach()
     # BL-016: the sink's resampler alone (docs/RESAMPLER_BL016.md).
@@ -280,7 +280,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               pair-callbacks-256 pair-callbacks-128 pair-callbacks-64 pair-resend pair-rough pair-late pair-rates pair-advice pair-change pair-start  # BL-037
               drift-plain drift-adapt drift-conceal drift-stereo drift-sinc drift-all drift-reopen drift-bursts-128 drift-bursts-64 headroom-policy
               drift-blocks-64-256 drift-blocks-128-256 drift-blocks-64-128 drift-blocks-256-128  # APR-008
-              life-stall-policy-256 life-stall-policy-128 life-stall-policy-64)  # APR-009
+              life-stall-policy-256 life-stall-policy-128 life-stall-policy-64  # APR-009
+              candidate-256 candidate-128 candidate-64)  # BL-023
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()

@@ -16,7 +16,7 @@
 // What it may use and for how long:
 // - Only original frames that were played, of the last `memory` frames. Holes
 //   in them stay marked as holes: neither its own output nor zeros are ever
-//   taken for sound. Never louder than what it uses.
+//   taken for sound. Never louder than what it uses was heard.
 // - At most `longest` frames for one hole, and never more in all than original
 //   frames were played since: `longest` at once, one frame back per original.
 // - reset() forgets everything (another participant, a stream that stopped and
@@ -51,13 +51,18 @@ public:
     // sender: what it played before serves only the cross-fade going on.
     void returned() noexcept { known_ = 0; }
 
-    // An original frame, played at this level (it may be fading in). A sample
-    // that is no number must not spread from here (the core skips it), and one
-    // too small to hear would only make the search slow (denormals).
-    // Far above full scale it is held there, so that no sum overflows.
-    void original(float x, float level = 1.f) noexcept {
+    // An original frame, played at this level (it may be fading in) as part of
+    // what the device was given, `heard`. A sample that is no number must not
+    // spread from here (the core skips it), and one too small to hear would only
+    // make the search slow (denormals). Far above full scale it is held there,
+    // so that no sum overflows.
+    void original(float x) noexcept { original(x, 1.f, x); }
+    void original(float x, float level, float heard) noexcept {
         const float a = std::fabs(x);
-        put(a > 1e-9f && a <= std::numeric_limits<float>::max() ? std::clamp(x, -16.f, 16.f) : 0.f, 1.f, level);
+        const float kept = a > 1e-9f && a <= std::numeric_limits<float>::max() ? std::clamp(x, -16.f, 16.f) : 0.f;
+        // BL-039: in a cross-fade the fill may take away from it (then `heard`
+        // is less) or add to it, but what it adds is not the sender's sound.
+        put(kept, 1.f, std::min(std::fabs(kept) * level, std::fabs(heard)));
         credit_ += credit_ < longest;
     }
     // Frames without an original went by, `filled` of them filled.
@@ -144,9 +149,9 @@ private:
         float level{};
         float at(unsigned i) const noexcept { return level * bend(1.f - float(i + 1) / float(join)); }
     };
-    void put(float x, float have, float level) noexcept {
+    void put(float x, float have, float loud) noexcept {
         past_[at_] = x;
-        level_[at_] = level;
+        loud_[at_] = loud;
         have_[at_] = have;
         at_ = at_ + 1 == memory ? 0 : at_ + 1;
         known_ += known_ < memory;
@@ -198,8 +203,7 @@ private:
                 }
                 y = x[t] + (left ? seam.at(join - left) : 0.f);
                 left -= left > 0;
-                const unsigned was = (at_ + t) % memory;  // as it was played: a part of a sound can be louder than the sound
-                peak_ = std::max(peak_, std::fabs(past_[was]) * level_[was]);
+                peak_ = std::max(peak_, loud_[(at_ + t) % memory]);  // as it was heard: a part of a sound can be louder than the sound
                 from = t;
             }
             cycle_[j] = y;
@@ -275,7 +279,7 @@ private:
         }
         return {at, w * d, n * d, top > 0.5f, top};
     }
-    Past past_{}, have_{}, level_{};      // the last frames; have_: 1 original, 0 a hole; level_: how loud they were played
+    Past past_{}, have_{}, loud_{};       // the last frames; have_: 1 original, 0 a hole; loud_: the most a fill may take from each
     std::array<float, maxLag> cycle_{};   // the cycle being repeated
     Joint start_{}, wrap_{};
     float peak_{};

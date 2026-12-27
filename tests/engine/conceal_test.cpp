@@ -6,6 +6,7 @@
 //   callbacks  the same output for every callback size, holes at any offset
 //   limits     length, level, silence, and a new participant
 //   stereo     two sides, filled together (BL-015)
+//   seams      a second hole right after the first one's seam (BL-039)
 //   work       holes as often as a sender likes: bounded work in the callback (BL-033)
 #include "P2Engine.hpp"
 
@@ -437,6 +438,50 @@ Sides playSides(const std::vector<float>& l, const std::vector<float>& r, const 
     }
     return y;
 }
+// BL-039: a fill is no louder than what the device was given of the sound
+// before it. Where the fill before and the originals after it cancel out in the
+// cross-fade, that is less than the originals alone. Waves that grow and turn
+// over, so that the loudest of them is in a cross-fade.
+void seams() {
+    constexpr std::size_t rounds = 400, each = 4096;
+    for (const unsigned block : {48u, 64u, 128u}) {
+        const std::size_t first = 2048 / block * block;
+        std::vector<float> x(rounds * each), right(rounds * each);
+        std::vector<Lost> lost;
+        std::mt19937 rng(block);
+        for (std::size_t k = 0; k < rounds; ++k) {
+            const double hz = 100 + double(rng() % 400), turn = double(rng() % 628) / 100, grow = 1.5 + double(rng() % 40) / 10;
+            const std::size_t at = k * each / block * block + first, back = at + block * (1 + rng() % 2), again = back + block;
+            for (std::size_t i = 0; i < again - k * each; ++i) {
+                const std::size_t f = k * each + i;
+                const double t = tau * hz * double(i) / 48000;
+                x[f] = float(f < at ? 0.08 * std::sin(t) : 0.08 * grow * std::sin(t + turn));
+                right[f] = float(f < at ? 0.06 * std::sin(1.5 * t) : 0.06 * grow * std::sin(1.5 * t - turn));
+            }
+            lost.push_back({at, back});
+            lost.push_back({again, again + 480});
+        }
+        const Sides y = playSides(x, right, lost, block, 64, {64, 480});
+        const auto mono = play(x, lost, block, {64}, {64, 480});
+        unsigned holes = 0, louder = 0, softer = 0;
+        float worst = 0;
+        const std::vector<float>* const outputs[]{&mono, &y.left, &y.right};
+        for (const auto* out : outputs)
+            for (std::size_t k = 1; k + 2 < lost.size(); k += 2) {
+                float before = 0, during = 0, sent = 0;
+                for (std::size_t i = lost[k].from - Concealer::memory; i < lost[k].from; ++i) before = std::max(before, std::fabs((*out)[i]));
+                for (std::size_t i = lost[k].from; i < lost[k].to; ++i) during = std::max(during, std::fabs((*out)[i]));
+                for (std::size_t i = lost[k - 1].to; i < lost[k].from; ++i) sent = std::max(sent, std::fabs((out == &y.right ? right : x)[i]) * std::min(1.f, float(i - lost[k - 1].to + 1) / 64.f));
+                ++holes;
+                softer += before < 0.98f * sent;  // the seam did take something away
+                louder += during > before;
+                worst = std::max(worst, during / before);
+            }
+        std::printf("INFO seams %u: %u of %u fills louder than what was heard, at most %.3f times; %u seams cancelled\n", block, louder, holes, double(worst), softer);
+        expect(louder == 0 && (block > Concealer::join || softer > 20), "seams: no louder than the device was given, blocks of " + std::to_string(block));
+    }
+}
+
 void stereo() {
     const std::size_t frames = 48000 * 4;
     const auto one = instrument(0, frames), other = instrument(5, frames), beat = kit(5, frames);
@@ -661,6 +706,7 @@ int main(int argc, char** argv) {
     if (s == "callbacks" || s.empty()) callbacks();
     if (s == "limits" || s.empty()) limits();
     if (s == "stereo" || s.empty()) stereo();
+    if (s == "seams" || s.empty()) seams();
     if (s == "work" || s.empty()) work();
     std::printf("SUMMARY failures=%d\n", failures);
     return failures ? 1 : 0;
