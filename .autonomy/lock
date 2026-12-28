@@ -1,5 +1,5 @@
-state=held
-holder=run-20261228-0257
-started=2026-12-28T02:57:46Z
-heartbeat=2026-12-28T03:37:08Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261228-0257 2026-12-28T03:37:10Z BL-049 implemented, CI in progress
