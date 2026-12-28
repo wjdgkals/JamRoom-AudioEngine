@@ -328,7 +328,7 @@ static void rates(const std::string& dir) {
     o.seconds = 60;
     std::atomic<char> key{0};
     std::atomic<bool> ok{true};
-    bool told = false;
+    unsigned told = 0;
     body::Host host;
 #ifdef _WIN32
     host.sleeper = {nullptr, wintimer::winSleep};
@@ -365,7 +365,8 @@ static void rates(const std::string& dir) {
             key = rate == 48000 ? '1' : '2';
             play(rate, 6, 2, recover);
         }
-        play(96000, 0.5, 0, [&](double) { const auto s = plugin.status(); told |= s.hostRefusal == std::uint32_t(br::Refusal::rate) && s.hostRefusedRate == 96000; });
+        for (const unsigned rate : {96000u, 88200u})
+            play(rate, 0.5, 0, [&](double) { const auto s = plugin.status(); told += rate == 96000 && s.hostRefusal == std::uint32_t(br::Refusal::rate) && s.hostRefusedRate == 96000; });
         key = 'q';
     });
     {
@@ -398,14 +399,16 @@ static void rates(const std::string& dir) {
         expect(d.num("calls") > 900 && d.num("other_size") == 0, n + "its calls are counted");
         if (opened.size() == 2) {  // else some calls went to nobody
             expect(std::fabs(d.num("send_off_s") - 2) < 0.15, n + "bypassed for 2 s");
-            expect(std::fabs(d.num("one_channel_s") - 4) < 0.3, n + "a one-channel track for 4 s");
+            expect(std::fabs(d.num("one_channel_s") - 4) < 0.15, n + "a one-channel track for 4 s");
         }
-        // Original, lost and missing frames together are the time it was open.
-        const double heard = q.num("listened_s") * 1000, original = heard * q.num("original_pct") / 100;
-        expect(heard > 2000 && std::fabs(original + q.num("lost_ms") + q.num("gap_ms") + q.num("locked_ms") - heard) < 250, n + "the parts of what was heard add up to the time");
+        // Original, lost and missing frames, by the project's rate, are the time by the
+        // clock. 48 for 44.1 kHz is 8 % off.
+        const double heard = q.num("listened_s") * 1000, original = q.num("original_s") * 1000;
+        expect(heard > 2000 && std::fabs(original + q.num("lost_ms") + q.num("gap_ms") + q.num("locked_ms") - heard) < 0.04 * heard, n + "the parts of what was heard add up to the time");
         expect(by(step, " underruns=").num("output_open_s") > 2, n + "open after Recover");
     }
     expect(told && all.find("bridge_refused reason=rate_not_supported rate=96000") != std::string::npos, "96 kHz is refused, in the log and to the plugin");
+    expect(t.with("bridge_refused ").size() == 2 && t.with("bridge_refused ").back().num("rate") == 88200, "each refused rate is said once");
     if (failures) std::printf("%s\n", all.c_str());
     else std::remove(file.c_str());
 }

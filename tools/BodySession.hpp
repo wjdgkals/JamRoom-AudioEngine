@@ -127,7 +127,7 @@ inline void report(pair::Log& log, int i, const Step& s) {
     log.line("BODY step=%d daw calls=%llu other_size=%llu bunched=%llu late=%llu send_off_s=%.1f one_channel_s=%.1f peak_at_peer=%.4f\n", i, n(C::calls), n(C::otherSize), n(C::bunched), n(C::late),
              s.sendOffS, s.oneChannelS, double(s.dawPeak));
     if (s.tone.seconds() > 0)
-        log.line("quality step=%d peer->daw %s ticks_cut=%llu ticks_start=%llu\n", i, playing::soundText(s.tone, s.toneBreaks, 48000).c_str(), n(C::ticksCut), n(C::ticksStart));
+        log.line("quality step=%d peer->daw %s original_s=%.2f ticks_cut=%llu ticks_start=%llu\n", i, playing::soundText(s.tone, s.toneBreaks, 48000).c_str(), double(s.tone.frames().original) / 48000, n(C::ticksCut), n(C::ticksStart));
     if (s.daw.seconds() > 0) log.line("quality step=%d daw->peer %s\n", i, playing::soundText(s.daw, s.dawBreaks, 48000).c_str());
 }
 
@@ -173,6 +173,7 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
     struct { bool bArr, bPlay, aArr, aPlay, aOut; } seen{};
     U bRecoverId = 0, bNextTry = 0, nextLine = t0, cmd = 10, recoverId = 0;
     br::Refusal lastRefusal = br::Refusal::none;
+    unsigned lastRefusedRate = 0;
     std::array<Step, 8> steps{};
     int step = 0;
     steps[0].used = true;
@@ -317,8 +318,9 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
                     bridge.refuseBlock();
                     ++now.refused;
                     log.line("BODY t=%.1f %s\n", t, silence::leadText(a).c_str());
-                } else if (bridge.refusal() != lastRefusal) {
+                } else if (bridge.refusal() != lastRefusal || bridge.refusedRate() != lastRefusedRate) {
                     lastRefusal = bridge.refusal();
+                    lastRefusedRate = bridge.refusedRate();
                     ++now.refused;
                     log.line("bridge_refused reason=%s rate=%u\n", br::refusalName(lastRefusal), bridge.refusedRate());
                 }
