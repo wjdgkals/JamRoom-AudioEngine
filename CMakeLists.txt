@@ -291,7 +291,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               resend-load-256-10 resend-load-128-10 resend-load-64-5 resend-load-64-10 resend-follows resend-zeros resend-spell resend-again resend-needless
               resend-options-256 resend-options-128 resend-options-64 resend-buffer  # APR-005
               repeat-loss-256-10 repeat-loss-128-5 repeat-loss-128-10 repeat-loss-64-5 repeat-loss-64-10
-              repeat-same-256 repeat-same-128 repeat-same-64 repeat-stop repeat-back-256 repeat-back-128 repeat-back-64 repeat-answers repeat-stall repeat-options-256 repeat-options-128 repeat-options-64 repeat-parts  # BL-050
+              repeat-same-256 repeat-same-128 repeat-same-64 repeat-stop repeat-back-256 repeat-back-128 repeat-back-64 repeat-back-512 repeat-answers repeat-stall repeat-options-256 repeat-options-128 repeat-options-64 repeat-parts repeat-parts-swapped  # BL-050
               repeat-auto-loss-256 repeat-auto-loss-128 repeat-auto-loss-64 repeat-auto-narrow-256 repeat-auto-narrow-128 repeat-auto-narrow-64
               repeat-auto-narrow-256-queue repeat-auto-narrow-128-queue repeat-auto-narrow-64-queue repeat-auto-options repeat-auto-stop repeat-auto-four repeat-auto-spike repeat-auto-device repeat-auto-both repeat-auto-leave  # BL-051
               six-256 six-128 six-64 six-mixed-256 six-mixed-128 six-mixed-64 six-mixed-256-options six-mixed-128-options six-mixed-64-options

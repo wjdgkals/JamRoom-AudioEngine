@@ -2052,8 +2052,8 @@ public:
                 if (sl.rxOn && Port::same(sl.rxEp.to, from)) {
                     if (fault_.verdict) {
                         if (fault_.behind) {
-                            const int32_t seq = header(x, l).seq;
-                            fault_.behind(fault_.data, seq >= 0 && seq <= sl.newest);
+                            const Header h = header(x, l);
+                            fault_.behind(fault_.data, h.seq >= 0 && h.seq <= sl.newest && !restOfNewest(sl, h.seq, h.part));
                         }
                         const int v = fault_.verdict(fault_.data, i, clock_.now(clock_.data));
                         if (v == 1) { sl.stats.faultDropped.fetch_add(1, std::memory_order_relaxed); return; }
@@ -2251,6 +2251,7 @@ private:
         U downSteps{};     // 4.5.5f: device axis steps when the outage began
         U downGen{};       // 4.5.5f: RX clock generation when the outage began
         int32_t newest{-1};  // 4.5.5f: newest data sequence seen of this participant's stream
+        U newestParts{};     // BL-015: which parts of it have come (one bit each)
         int32_t salt{};      // BL-042: which stream that is (AOO's number for it), once one has begun
         bool saltSet{};
         // BL-013 C1: block needSeq must be here by needUs (engine clock) or the
@@ -3198,9 +3199,13 @@ private:
         sl.needSet = sl.marginOut = false;
         sl.shift = nothing;
     }
+    // BL-015: a part of the newest block that had not come yet, in any order.
+    static bool restOfNewest(const Slot& sl, int32_t seq, int32_t part) noexcept {
+        return seq >= 0 && seq == sl.newest && !(sl.newestParts & (U(1) << part));
+    }
     void deliver(Slot& sl, const char* x, int l) {
         const auto [seq, salt, format, part] = header(x, l);
-        bool behind = false, back = false;
+        bool behind = false, back = false, more = false;
         // BL-050: a copy of what AOO was given already. Nothing here may count it
         // as data that came: not as a backlog, a late block or the return of the stream.
         // Not a block that was asked for: its answers are counted, and teach (APR-005).
@@ -3229,7 +3234,7 @@ private:
                 resetSource(sl);
                 sl.stats.arrivalResets.fetch_add(1, std::memory_order_relaxed);
                 back = sl.copied;
-            } else if (sl.backSeq >= 0 && salt == sl.salt) {
+            } else if (sl.backSeq >= 0 && salt == sl.salt && seq != sl.backSeq) {  // not its other parts
                 // BL-050: it returned with a copy, the block sent just before
                 // that being lost: from the copy on, it would play later for good
                 // by as much as copies are late. It starts anew with this block.
@@ -3241,12 +3246,13 @@ private:
         // BL-042: only of the stream AOO plays. What still comes of the one before
         // it, or comes before its format, AOO refuses: it says nothing here either.
         if (seq >= 0 && sl.saltSet && salt == sl.salt) {
-            const bool more = part > 0 && seq == sl.newest;  // BL-015: the rest of the newest block
+            more = restOfNewest(sl, seq, part);
             behind = seq <= sl.newest && !more;
             sl.stats.resendCame.fetch_add(behind, std::memory_order_relaxed);
             if (seq > sl.newest) sl.askCredit = std::min(double(askBurst), sl.askCredit + 1.0 / 16);
             if (!more) measure(sl, seq);
             if (sl.newest >= 0 && seq > sl.newest + 1) sl.missTo = seq - 1;
+            sl.newestParts = (seq > sl.newest ? 0 : sl.newestParts) | (seq >= sl.newest ? U(1) << part : 0);
             if (seq > sl.newest) {
                 sl.newest = seq;
                 if (adaptive_) {
@@ -3278,8 +3284,8 @@ private:
             newStream(sl);
         }
         if (behind) answered(sl, seq, part, taken);
-        // Blocks, not datagrams: in parts each was taken for as many (BL-015).
-        sl.arrived += part == 0 && !(behind && sl.copied);
+        // Blocks, not datagrams (BL-015): a new one with whichever part is first.
+        sl.arrived += !more && !(behind && (sl.copied || part > 0));
         if (streamLog_) sl.lastArrivalUs = clock_.now(clock_.data);
         sl.stats.arrivals.fetch_add(1, std::memory_order_relaxed);
     }

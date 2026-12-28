@@ -322,7 +322,7 @@ struct FaultPlan {
     // cutAt: of the first two datagrams from then on, the first is dropped
     // (cutFirst) or passes, the second arrives swapUs late.
     U delayUs{}, swapEvery{}, swapUs{}, passed{}, cutAt{};
-    unsigned cutN{};
+    unsigned cutN{}, cutParts{1};  // cutParts: so many datagrams are one block (BL-015)
     bool cutFirst{};
     // APR-005: a bottleneck that lets through this many datagrams a second,
     // `room` at once, and drops the rest: resent blocks take room from others.
@@ -359,8 +359,8 @@ struct FaultPlan {
             if (level < 1) { ++squeezed; return 1; }
             level -= 1;
         }
-        if (cutAt && now >= g_t0 + cutAt && cutN < 2) {
-            if (++cutN == 1) return cutFirst ? 1 : 0;
+        if (cutAt && now >= g_t0 + cutAt && cutN <= cutParts) {
+            if (++cutN <= cutParts) return cutFirst ? 1 : 0;
             if (!swapUs) return 0;
             due.push_back(now + swapUs);
             return 2;
@@ -2538,6 +2538,7 @@ int main(int argc, char** argv) {
         double mineRate{48000}, theirsRate{48000};
         double jitterMs{}, jitterSec{};  // until then
         unsigned seed{1};
+        bool single{};        // loss: one datagram by itself, not a block
         double rateLater{};   // from 12 s on, the sender's device opened again (0: not)
         unsigned channels{1};  // the sender's
     };
@@ -2558,7 +2559,7 @@ int main(int argc, char** argv) {
         s.p[0].rec.supplyHoldMs = 500;
         s.p[0].fault = std::make_unique<FaultPlan>();
         auto& f = *s.p[0].fault;
-        f.lossByTime = true;
+        f.lossByTime = !c.single;
         f.answerUs = U(c.rttMs * 1000);
         f.rules = c.late;
         if (c.loss > 0) f.rules.push_back({0, 11.0, c.seconds, 1, c.loss});
@@ -2753,7 +2754,17 @@ int main(int argc, char** argv) {
             const auto r = pairRun(c);
             const std::string n = pairName("stereo-parts-rough", c) + "one block of nineteen lost: ";
             pairLine(n, r);
-            expect(r.gaps == 0 && r.used > 400 && r.lost * 20 < r.used, n + "asked for and repaired");
+            expect(r.gaps == 0 && r.used > 2 * 200 && r.lost * 10 < r.used / 2, n + "asked for and repaired");  // used: parts
+        }
+        for (const unsigned mine : {512u, 256u, 128u}) {  // one part of a block, the other is there
+            Pair c;
+            c.mine = mine; c.theirs = 512; c.channels = 2; c.seconds = 60; c.aooMs = 60; c.rttMs = 4; c.loss = 0.02; c.single = true;
+            const auto r = pairRun(c);
+            c.channels = 1; c.loss = 0.04;  // as many blocks
+            const auto one = pairRun(c);
+            const std::string n = pairName("stereo-parts-rough", c) + "single parts lost: ";
+            pairLine(n + "mono ", one); pairLine(n + "stereo ", r);
+            expect(r.gaps == 0 && r.used > 100 && r.lost * 5 < r.used && r.lost <= one.lost + 10, n + "asked for and repaired, as in mono");
         }
     };
     // The sender comes back with blocks of another length: nothing counted in the
@@ -4061,13 +4072,14 @@ int main(int argc, char** argv) {
     };
     // An outage, and the first block after it is lost as well: the copy that
     // comes first must not begin the stream, or it plays that much later for good.
-    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}})
+    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}, {512, 3, 20}})  // 512: stereo, in two parts
         tests["repeat-back-" + std::to_string(block)] = [twiceRun, twiceLine, block = block, lead = lead, aoo = aoo] {
             for (const bool more : {false, true}) {  // more: ten outages with random loss after them
                 Twice c{block, lead, aoo, 0};
                 c.rttMs = 0;
-                c.with = [more](Sim& s) {
+                c.with = [more, block](Sim& s) {
                     auto& f = *s.p[0].fault;
+                    if (block > 256) { f.cutParts = 2; for (auto& q : s.p) q.channels = 2; }
                     for (int i = 0; i < (more ? 10 : 1); ++i) f.rules.push_back({0, 14.0 + i * 0.7, 14.06 + i * 0.7, 1, 0});
                     if (more) f.rules.push_back({0, 14.0, 21.0, 1, 0.2});
                     else { f.cutAt = 14060000; f.cutFirst = true; }
@@ -4146,6 +4158,27 @@ int main(int argc, char** argv) {
         const auto on = twiceRun(c);
         twiceLine("repeat-parts: ", c, on);
         expect(off.lost > 10 && on.twice > 1000 && on.lost * 4 <= off.lost && on.gaps <= off.gaps && on.ends == 0 && on.clean && on.lag1 == off.lag1, "repeat-parts: a block of two datagrams is mended part by part");
+    };
+    // Every third datagram overtaken by the next one, so also a block's first part by its second: nothing is late.
+    tests["repeat-parts-swapped"] = [twiceRun, twiceLine] {
+        for (const unsigned k : {0u, 1u}) {
+            Twice c{512, 3, 20, k, 0};
+            c.rttMs = 0;
+            std::size_t hash[2]{};
+            for (const bool swapped : {false, true}) {
+                c.with = [swapped](Sim& s) {
+                    for (auto& q : s.p) q.channels = 2;
+                    if (swapped) { s.p[0].fault->swapEvery = 3; s.p[0].fault->swapUs = 300; }
+                };
+                const auto r = twiceRun(c);
+                twiceLine("repeat-parts-swapped: ", c, r);
+                hash[swapped] = hashOut(*r.s);
+                const auto& p = r.s->p[0].eng->peerStats(0);
+                std::printf("INFO repeat-parts-swapped: overtaken %llu, behind %llu\n", (unsigned long long)p.aooReordered.load(), (unsigned long long)p.margin.behind.load());
+                expect(r.lost == 0 && r.gaps == 0 && p.margin.behind == 0 && p.resendCame == 0, "repeat-parts-swapped: a part of the newest block is not behind it, in whichever order they come");
+            }
+            expect(hash[0] == hash[1], "repeat-parts-swapped: the same output");
+        }
     };
     // BL-051 (section 8 of the same document): copies only while they are of use. The line to
     // participant 0: random loss, bursts, and a bottleneck that queues (or, with
