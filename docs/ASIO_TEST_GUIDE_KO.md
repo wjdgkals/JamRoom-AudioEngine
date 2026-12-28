@@ -26,7 +26,9 @@ PowerShell에서 SDK 해시 확인:
 Get-FileHash -Algorithm SHA256 C:\Downloads\asiosdk.zip
 ```
 
-## 2. ASIO 빌드 (CI의 `asio.yml`과 같은 절차)
+## 2. ASIO 빌드
+
+**명령 하나로 한다:** `tools\windows\build.cmd -AsioSdkZip <받은 ZIP>`(`docs/START_HERE_KO.md` 1절). 프로그램은 `out\JamRoomTest\p2win.exe`에 생긴다. 아래는 같은 일을 손으로 하는 방법이며, 앞의 명령이 실패했을 때만 쓴다.
 
 ```bat
 git clone https://github.com/wjdgkals/JamRoom-AudioEngine.git && cd JamRoom-AudioEngine
@@ -37,7 +39,7 @@ rem SDK ZIP을 C:\asio\asiosdk.zip 에 두고 C:\asio 에 압축을 푼다 (C:\a
 python tools\asio\asio_compat.py sonobus C:\asio\ASIOSDK C:\asio\asiosdk.zip
 cmake -S . -B build-asio -G "Visual Studio 17 2022" -A x64 -DJAE_WINDOWS_DEVICE=ON -DJAE_ASIO=ON -DJAE_ASIO_SDK=C:\asio\ASIOSDK -DJAE_SONOBUS_SOURCE=%CD%\sonobus
 cmake --build build-asio --config Release
-ctest --test-dir build-asio -C Release -LE "realtime|long" --output-on-failure
+ctest --test-dir build-asio -C Release -R "^(control_|core_|session_|timeline_|bridge_)" -LE realtime --output-on-failure
 ```
 
 - `asio_compat.py`는 "retyped 7 declarations (9 IASIO calls) and 3 callbacks"를 출력해야 한다.
@@ -113,7 +115,7 @@ A6(장치 입력): 처음에는 입력 단자에 아무것도 연결하지 않�
 | `P2WIN config` | 요청한 설정 |
 | `P2WIN device_open`, `P2WIN driver` | 실제 협상된 레이트·버퍼, 드라이버 보고 입출력 지연 |
 | `P2WIN status`(마지막 3줄) | 콜백 수, 콜백 크기 범위, 누락, TX/RX 지연, 클록 |
-| `P2WIN e2e a->b` | 엔진 경로 지연(p50/p99/max)과 식별률(`identified_pct`) |
+| `P2WIN e2e a->b` | 엔진 경로 지연(p50/p99/max)과 식별률(`identified_pct`). 처음 `r`을 누르고 1초 뒤부터 센다. 도중에 `s`, `t`, `b`를 누르면 그만큼 낮아진다(A5) |
 | `P2WIN callbacks` | 콜백 간격 p50/p99/p999/max, 1.5배 넘게 늦은 콜백 수 |
 | `P2WIN estimate` | 한쪽 방향 추정 = 엔진 경로 + 드라이버 입력 지연 + 드라이버 출력 지연(상대도 같은 장치·버퍼라고 가정, 네트워크 제외) |
 

@@ -1,6 +1,6 @@
 # SYNCROOM과 같은 방법으로 비교하기 (`p2rec`)
 
-BL-018. JamRoom과 SYNCROOM의 지연과 끊김을 **같은 녹음, 같은 계산**으로 잰다. **실제 장치와 SYNCROOM으로는 아직 한 번도 하지 않았다(NOT TESTED).** 실측은 사용자의 몫이다(BL-203). 연결과 안전 수칙은 `docs/PAIR_TEST_GUIDE_KO.md`를 먼저 읽는다.
+BL-018. JamRoom과 SYNCROOM의 지연과 끊김을 **같은 녹음, 같은 계산**으로 잰다. **실제 장치와 SYNCROOM으로는 아직 한 번도 하지 않았다(NOT TESTED).** 실측은 사용자의 몫이다(BL-203). 연결과 안전 수칙은 `docs/PAIR_TEST_GUIDE_KO.md`를 먼저 읽는다. `p2rec`는 `docs/START_HERE_KO.md` 1절의 명령이 함께 만든다.
 
 ## 1. 왜 외부 녹음인가
 

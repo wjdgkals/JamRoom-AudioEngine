@@ -20,12 +20,16 @@
 | ASIO(선택) | Steinberg 공식 ASIO SDK를 사용자가 직접 받아 로컬에 둔다. 저장소에 넣거나 배포하지 않는다. 장치 드라이버는 제조사 설치 프로그램으로만 설치한다 |
 | 청취 | 헤드폰은 쓰지 않거나 귀에서 떼고, 스피커 볼륨은 최소에서 시작한다. 시험 신호는 −30 dBFS 광대역 잡음이다. Audio Core 천장은 0.5(−6 dBFS)이다 |
 
+**`tools\windows\build.cmd` 하나로 아래를 대신한다**(`docs/START_HERE_KO.md` 1절).
+
 ```bat
-git clone <이 저장소> JamRoom-AudioEngine && cd JamRoom-AudioEngine
+git clone -b research/autonomous-audio <이 저장소> JamRoom-AudioEngine && cd JamRoom-AudioEngine
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_WINDOWS_DEVICE=ON
 cmake --build build --config Release
-ctest --test-dir build -C Release -LE realtime --output-on-failure
+ctest --test-dir build -C Release -R "^(control_|core_|session_|timeline_|bridge_)" -LE realtime --output-on-failure
 ```
+
+전체 결정적 시험은 한 시간이 넘게 걸리고 CI가 이미 한다. 자기 PC에서는 위의 짧은 묶음이면 된다.
 
 ASIO 빌드(선택, 별도 폴더). 고정 JUCE의 ASIO 코드는 공식 SDK 헤더와 형식이 맞지 않아, 로컬 SonoBus 사본에 `tools/asio/asio_compat.py`를 먼저 적용해야 한다(사본만 수정, 배포 금지):
 

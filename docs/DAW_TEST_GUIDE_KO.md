@@ -34,6 +34,8 @@ Stage 4.5.5j. 이 안내의 단계는 **아직 실제 DAW에서 실행된 적이
 
 ## 2. 빌드
 
+**`tools\windows\build.cmd`로 이미 만들었으면(`docs/START_HERE_KO.md` 1절) 이 절은 건너뛴다.** `out\JamRoomTest\JamRoom Bridge.vst3` 폴더를 아래의 VST3 폴더에 복사하고, 본체는 `out\JamRoomTest\p2bridge.exe`를 쓴다.
+
 ```bat
 git clone https://github.com/wjdgkals/JamRoom-AudioEngine.git && cd JamRoom-AudioEngine
 git checkout research/autonomous-audio
