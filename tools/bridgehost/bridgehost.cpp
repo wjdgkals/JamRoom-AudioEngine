@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Stage 4.5.5j CP4: a minimal VST3 test host for the JamRoom Bridge plugin
 // binary. Not a DAW: it loads the .vst3 through JUCE's VST3 hosting, calls
-// processBlock on its own thread at the real-time pace of 48 kHz, and checks
+// processBlock on its own thread at the real-time pace of the rate, and checks
 // what a DAW user would hear. The JamRoom body runs as a separate process
 // (`p2bridge ... mode=body`), so plugin and body really are two processes.
 // Nothing is played: the host has no audio device.
 //
-//   bridgehost <path to JamRoom Bridge.vst3> <phase> [seconds] [block]
-//     phase=locked    48 kHz: the body serves, output stays dry (locked) until Recover
-//     phase=recover   48 kHz: presses Recover (as the plugin's button does), expects remote audio
-//     phase=rate      44.1 kHz: the body refuses; output = input exactly
+//   bridgehost <path to JamRoom Bridge.vst3> <phase> [seconds] [block] [rate]
+//     phase=locked    the body serves, output stays dry (locked) until Recover
+//     phase=recover   presses Recover (as the plugin's button does), expects remote audio
+//     phase=rate      96 kHz: the body refuses; output = input exactly
 //     phase=nobody    no body: output = input exactly, nothing remote
 //
 // The test-only "press" of Recover writes the plugin's own request counter in
@@ -36,14 +36,14 @@ static float ident(br::U f) {  // the bench identification noise (any broadband 
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: bridgehost <JamRoom Bridge.vst3> locked|recover|rate|nobody [seconds] [block]\n");
+        std::fprintf(stderr, "usage: bridgehost <JamRoom Bridge.vst3> locked|recover|rate|nobody [seconds] [block] [rate]\n");
         return 2;
     }
     const juce::String path = juce::CharPointer_UTF8(argv[1]);
     const std::string phase = argv[2];
     const double seconds = argc > 3 ? std::atof(argv[3]) : 6.0;
     const int block = argc > 4 ? std::atoi(argv[4]) : 256;
-    const double rate = phase == "rate" ? 44100.0 : 48000.0;
+    const double rate = argc > 5 ? std::atof(argv[5]) : phase == "rate" ? 96000.0 : 48000.0;
     juce::ScopedJuceInitialiser_GUI juceInit;
     juce::VST3PluginFormat vst3;
     juce::OwnedArray<juce::PluginDescription> types;
@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
     if (phase == "locked") ok = served && remoteFrames == 0;            // body serves, output locked: dry only
     else if (phase == "recover") ok = served && remoteFrames > dryFrames / 4 && maxAbs <= 0.5 + 0.11 &&
                                       rg && rg->recoverRequests.load() > 0;  // remote tone after Recover
-    else if (phase == "rate") ok = remoteFrames == 0 && (!rg || rg->hostRefusal.load() == 2);  // refused at 44.1 kHz: dry only
+    else if (phase == "rate") ok = remoteFrames == 0 && (!rg || rg->hostRefusal.load() == 2);  // refused: dry only
     else if (phase == "nobody") ok = remoteFrames == 0;
     if (phase == "recover")
         std::printf("recover press_abs_us=%llu first_remote_abs_us=%llu press_to_remote_ms=%.3f press_call=%llu first_remote_call=%llu\n",

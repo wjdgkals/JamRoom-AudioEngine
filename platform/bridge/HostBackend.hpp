@@ -77,10 +77,9 @@ inline const char* wakeName(WakeMode w) noexcept {
 }
 
 struct HostOptions {
-    // Sample rates at which the P2 engine has been verified. 44.1 kHz is
-    // refused: the engine's AOO buffer arithmetic assumes 48 frames per ms
-    // and no 44.1 kHz run has been made (docs/VST3_BRIDGE_IO.md 4).
-    unsigned rates[4]{48000, 0, 0, 0};  // 0: unused
+    // Sample rates of a project that are served; any other is refused and the
+    // plugin says so. 44.1 kHz since BL-055 (docs/VST3_BRIDGE_IO.md 4).
+    unsigned rates[4]{48000, 44100, 0, 0};  // 0: unused
     U recordStaleUs{200000};
     unsigned underrunFault{8};     // underruns within 128 records that stall the session (0: count only)
     U pollUs{100};
@@ -241,7 +240,9 @@ public:
         const unsigned rate = r_->pluginRate.load();
         bool rateOk = false;
         for (unsigned v : o_.rates) rateOk |= v != 0 && v == rate;
-        if (!rateOk) { refusedRate_ = rate; return refuse(Refusal::rate); }
+        // BL-055: the DAW sets the rate. An owner that asks for a certain one does
+        // not get another; 0 takes the DAW's (Negotiated::rate says which).
+        if (!rateOk || (req.rate && req.rate != rate)) { refusedRate_ = rate; return refuse(Refusal::rate); }
         const unsigned maxBlock = r_->pluginMaxBlock.load();
         if (maxBlock == 0 || maxBlock > kMaxBlock || maxBlock > jamroom::audio::maxFrames) return refuse(Refusal::block);
         served_ = epoch;

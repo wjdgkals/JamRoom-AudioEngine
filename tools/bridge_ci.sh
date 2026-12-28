@@ -37,12 +37,15 @@ fi
 
 # Two processes: the body (p2bridge mode=body) and the test host loading the
 # plugin binary. The body runs long enough for every phase.
-"$BODY" --allow-loopback-and-recover 120 mode=body block=256 lead=2 aoo_ms=10 > body.log 2>&1 &
+"$BODY" --allow-loopback-and-recover 180 mode=body block=256 lead=2 aoo_ms=10 > body.log 2>&1 &
 bp=$!
 sleep 3
 step host_locked "$HOST" "$VST" locked 6
 step host_recover_256 "$HOST" "$VST" recover 8 256
-step host_rate_44k1 "$HOST" "$VST" rate 4
+step host_rate_96k "$HOST" "$VST" rate 4
+# BL-055: a project at 44.1 kHz, then back at 48 kHz.
+step host_recover_256_44k1 "$HOST" "$VST" recover 8 256 44100
+step host_recover_128_44k1 "$HOST" "$VST" recover 8 128 44100
 step host_recover_128 "$HOST" "$VST" recover 8 128
 step host_recover_64 "$HOST" "$VST" recover 8 64
 if [ "$PV" != "-" ]; then

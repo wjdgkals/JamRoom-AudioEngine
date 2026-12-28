@@ -186,7 +186,7 @@ private:
         else if (s.offline) st = "Offline render: audio passes through; nothing is sent.";
         else if (s.localStop) st = "Stopped: remote audio muted. Press Recover to resume.";
         else if (!s.hostAlive && s.hostRefusal == 2)
-            st = "Not connected: JamRoom needs 48 kHz (this project: " + juce::String(s.hostRefusedRate) + " Hz).";
+            st = "Not connected: JamRoom needs 48 or 44.1 kHz (this project: " + juce::String(s.hostRefusedRate) + " Hz).";
         else if (!s.hostAlive && s.hostRefusal == 3) st = "Not connected: the DAW block size is too large. Choose a smaller one.";
         else if (!s.hostAlive) st = "Waiting for JamRoom (start the JamRoom body).";
         else if (!s.serving) st = "JamRoom is reconnecting...";

@@ -101,25 +101,26 @@ struct Daw {
     }
 };
 
-static wl::DeviceRequest req(int inputs = 2) { return {HostBackend::kName, 48000, 0, 0, inputs, 0, ""}; }
+static wl::DeviceRequest req(int inputs = 2, unsigned rate = 48000) { return {HostBackend::kName, rate, 0, 0, inputs, 0, ""}; }  // rate 0: the DAW's
 
 // ------------------------------------------------------------------ cases
 
 // Fixed blocks: output at position p+L is exactly the input of position p, both channels.
 static void integrityFixed() {
+    for (unsigned rate : {48000u, 44100u})  // BL-055
     for (int B : {64, 128, 256}) {
         Pair pr("fixed");
         BridgeClient c(pr.plugin.get(), 11);
         c.setMonitorInput(false);
-        CHECK(c.activate(48000, B, 2, true));
+        CHECK(c.activate(rate, B, 2, true));
         HostOptions o; o.manual = true;
         HostBackend h(pr.body.get(), o);
         EchoSink sink;
         wl::Negotiated nego{};
-        CHECK(h.open(req(), nego));
-        CHECK(nego.rate == 48000 && nego.buffer == B && nego.inputs == 2);
+        CHECK(h.open(req(2, rate == 48000 ? 48000 : 0), nego));
+        CHECK(nego.rate == rate && nego.buffer == B && nego.inputs == 2);
         CHECK(h.start(sink));
-        CHECK(sink.rate == 48000 && sink.buffer == B);
+        CHECK(sink.rate == rate && sink.buffer == B);
         Daw d(B);
         U checked = 0, bad = 0, nonzeroBefore = 0;
         const U first = d.pos;  // the first record's position (body prefill: L zeros)
@@ -137,7 +138,7 @@ static void integrityFixed() {
             }
             h.pump();
         }
-        std::printf("integrity_fixed B=%d latency_frames=%u checked=%llu bad=%llu underruns=%llu stale=%llu\n", B, h.latencyFrames(),
+        std::printf("integrity_fixed rate=%u B=%d latency_frames=%u checked=%llu bad=%llu underruns=%llu stale=%llu\n", rate, B, h.latencyFrames(),
                     (unsigned long long)checked, (unsigned long long)bad, (unsigned long long)pr.body.get()->downUnderrun.load(),
                     (unsigned long long)pr.body.get()->hostStale.load());
         CHECK(h.latencyFrames() == unsigned(B));
@@ -280,25 +281,30 @@ static void stereo() {
     }
 }
 
-// Rates: only 48 kHz is accepted (engine-verified); 44.1 / 96 kHz refused.
+// Rates: 48 and 44.1 kHz (BL-055) are accepted, others refused. An owner that
+// asks for one gets no other; one that asks for none (0) gets the DAW's.
 // The plugin keeps passing the DAW input through, with no remote PCM.
 static void rates() {
-    for (unsigned rate : {44100u, 48000u, 96000u}) {
+    for (unsigned rate : {44100u, 48000u, 96000u, 88200u, 32000u, 0u})
+    for (unsigned asked : {0u, 48000u, 44100u}) {
         Pair pr("rate");
         BridgeClient c(pr.plugin.get(), 16);
         CHECK(c.activate(rate, 128, 2, true));
         HostOptions o; o.manual = true;
         HostBackend h(pr.body.get(), o);
         wl::Negotiated nego{};
-        const bool ok = h.open(req(), nego);
-        std::printf("rate %u open=%d refusal=%s\n", rate, int(ok), refusalName(h.refusal()));
-        CHECK(ok == (rate == 48000));
+        const bool ok = h.open(req(2, asked), nego);
+        std::printf("rate %u asked %u open=%d refusal=%s\n", rate, asked, int(ok), refusalName(h.refusal()));
+        CHECK(ok == ((rate == 48000 || rate == 44100) && (!asked || asked == rate)));
+        CHECK(!ok || (nego.rate == rate && pr.plugin.get()->hostRate.load() == rate));
         if (!ok) CHECK(h.refusal() == Refusal::rate && h.refusedRate() == rate);
         // Through DeviceSession too: a refused open is OpenError::backend, nothing runs.
         if (!ok) {
             HostBackend h2(pr.body.get(), o);
             wl::DeviceSession s(h2, jamroom::audio::MonotonicClock{nullptr, [](void*) noexcept { return nowUs(); }});
-            CHECK(s.open(req()) == wl::OpenError::backend);
+            CHECK(s.open(req(2, asked)) == wl::OpenError::backend);
+            const auto st = c.status();
+            CHECK(!st.hostAlive && st.hostRefusal == std::uint32_t(Refusal::rate) && st.hostRefusedRate == rate);
         }
         // Plugin output while no body serves: the dry input only.
         Daw d(128);
@@ -490,13 +496,35 @@ static void restartEpoch() {
         h->pump();
     }
     CHECK(checked > 0 && bad == 0);
-    // Rate change to 44.1 kHz: restarted, and the reopen is refused (not supported).
+    // Rate change to 44.1 kHz: restarted.
     CHECK(c.activate(44100, 256, 2, true));
     h->pump();
     CHECK(h->lastFault() == wl::DeviceFault::restarted);
     h->close();
     HostBackend h3(pr.body.get(), o);
-    CHECK(!h3.open(req(), nego) && h3.refusal() == Refusal::rate);
+    CHECK(!h3.open(req(), nego) && h3.refusal() == Refusal::rate);  // the owner asked for 48 kHz
+    // BL-055: one that takes the DAW's rate serves it, and the next change ends that too.
+    CHECK(h3.open(req(2, 0), nego) && nego.rate == 44100 && c.status().hostRefusal == 0);
+    EchoSink sink3;
+    CHECK(h3.start(sink3) && sink3.rate == 44100);
+    d.pos = 0;
+    U bad3 = 0, checked3 = 0;
+    for (int k = 0; k < 50; ++k) {
+        const U p = d.pos;
+        d.call(c, 256);
+        for (int i = 0; i < 256; ++i)
+            if (p + U(i) >= 256) {
+                ++checked3;
+                bad3 += d.outL[i] != sigL(p + U(i) - 256) || d.outR[i] != sigR(p + U(i) - 256);
+            }
+        h3.pump();
+    }
+    CHECK(checked3 > 0 && bad3 == 0);
+    CHECK(c.activate(96000, 256, 2, true));
+    h3.pump();
+    CHECK(h3.lastFault() == wl::DeviceFault::restarted);
+    h3.close();
+    CHECK(!h3.open(req(2, 0), nego) && h3.refusal() == Refusal::rate && h3.refusedRate() == 96000);
     std::printf("restart_epoch reopen_checked=%llu bad=%llu rate_change_refused=%s\n", (unsigned long long)checked,
                 (unsigned long long)bad, refusalName(h3.refusal()));
 }

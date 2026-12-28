@@ -298,6 +298,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               life-size-256 life-size-128 life-size-64 life-closed-256 life-closed-128 life-closed-64 life-often-256 life-often-128 life-often-64  # BL-022
               life-daw-size-256 life-daw-size-128 life-daw-size-64 life-daw-closed-256 life-daw-closed-128 life-daw-closed-64
               life-daw-often-256 life-daw-often-128 life-daw-often-64
+              daw-rate-same-256 daw-rate-same-128 daw-rate-same-64 daw-rate-other-256 daw-rate-other-128 daw-rate-other-64  # BL-055
               life-adapt life-hang-256 life-hang-128 life-hang-64
               life-short-256 life-short-128 life-short-64 life-short-slip-256 life-short-slip-128 life-short-slip-64
               life-short-same-256 life-short-same-128 life-short-same-64 life-short-long-256 life-short-long-128 life-short-long-64
@@ -386,6 +387,8 @@ if(JAE_BUILD_TOOLS)
         set_tests_properties(body_log_steps PROPERTIES TIMEOUT 60)
         add_test(NAME body_log_session COMMAND body_session_test session ${CMAKE_CURRENT_BINARY_DIR})
         set_tests_properties(body_log_session PROPERTIES TIMEOUT 120 LABELS realtime)
+        add_test(NAME body_log_rates COMMAND body_session_test rates ${CMAKE_CURRENT_BINARY_DIR})
+        set_tests_properties(body_log_rates PROPERTIES TIMEOUT 120 LABELS realtime)
         add_test(NAME body_log_refused COMMAND body_session_test refused ${CMAKE_CURRENT_BINARY_DIR})
         set_tests_properties(body_log_refused PROPERTIES TIMEOUT 120 LABELS realtime)
     endif()

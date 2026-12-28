@@ -4,6 +4,7 @@
 //
 //   body_session_test steps          how time and counts go to the steps (no clock)
 //   body_session_test refused DIR   a DAW whose block is too long for any lead
+//   body_session_test rates DIR     BL-055: the project's rate changes, in real time
 //   body_session_test session DIR    a scripted DAW (BridgeClient on a thread of
 //                                    its own) against the body, in real time,
 //                                    loopback only, nothing played
@@ -45,6 +46,20 @@ static void steps() {
     expect(s.longestCleanS == 20, "the longest time with nothing missing: 10 to 30 s, not 30.5 to 50 s");
     s.time(5, false, false, true);
     expect(s.cleanS == 0 && s.connectedS == 50 && s.seconds == 55, "a closed output is no clean time");
+
+    // BL-055: 48 kHz as it is, 44.1 kHz by its length, and a new count adds nothing.
+    body::At48 at48;
+    playing::Frames f;
+    const auto is = [](const playing::Frames& x, U original, U zeroed, U gap, U blocks) { return x.original == original && x.zeroed == zeroed && x.gap == gap && x.lostBlocks == blocks; };
+    f.original = 12345; f.zeroed = 256; f.lostBlocks = 1;
+    expect(is(at48(f, 48000), 12345, 256, 0, 1), "frames at 48 kHz are counted as they are");
+    for (int i = 0; i < 44100; i += 147) { f.original += 146; f.gap += 1; (void)at48(f, 44100); }  // a second, in 300 parts
+    expect(is(at48(f, 44100), 12345 + 47673, 256, 327, 1), "a second at 44.1 kHz is a second, however it was cut");
+    f = {};
+    f.original = 100;
+    expect(is(at48(f, 44100), 60018, 256, 327, 1), "a count that began again adds nothing by that");
+    f.original += 480;
+    expect(is(at48(f, 48000), 60498, 256, 327, 1), "and goes on from there");
 }
 
 struct Line {
@@ -297,6 +312,104 @@ static void refused(const std::string& dir) {
     else std::remove(file.c_str());
 }
 
+// BL-055: a project at 48 kHz, then at 44.1 kHz, then at a rate that is not
+// served. What the log says in seconds is right at both.
+static void rates(const std::string& dir) {
+#ifdef _WIN32
+    const std::string id = std::to_string(_getpid());
+    const wintimer::TimerResolution timerResolution;
+#else
+    const std::string id = std::to_string(::getpid());
+#endif
+    const std::string file = dir + "/body_rates_" + id + ".log";
+    std::remove(file.c_str());
+    body::Options o;
+    o.shared = "jamroom-bridge-rates-" + id;
+    o.seconds = 60;
+    std::atomic<char> key{0};
+    std::atomic<bool> ok{true};
+    bool told = false;
+    body::Host host;
+#ifdef _WIN32
+    host.sleeper = {nullptr, wintimer::winSleep};
+#endif
+    host.command = [&] { return key.exchange(0); };
+    std::thread daw([&] {
+        br::SharedRegion map;
+        if (!map.open(o.shared)) { ok = false; key = 'q'; return; }
+        br::BridgeClient plugin(map.get(), 0xDA19);
+        plugin.setMonitorInput(false);
+        std::vector<float> l(256), rr(256);
+        float* io[2]{l.data(), rr.data()};
+        // So many seconds of the project, bypassed for the last of them.
+        const auto play = [&](unsigned rate, double seconds, double bypassed, auto each) {
+            if (!plugin.activate(rate, 256, 1, true)) { ok = false; return; }
+            const U t0 = br::nowUs(), calls = U(seconds * rate / 256), off = U((seconds - bypassed) * rate / 256);
+            for (U k = 0; k < calls; ++k) {
+                while (br::nowUs() < t0 + k * 256 * 1000000 / rate) br::preciseSleepUs(200);
+                plugin.setBypassed(k >= off);
+                for (auto& x : l) x = 0.05f;
+                plugin.process(io, 1, io, 2, 256);
+                each(double(k) * 256 / rate);
+            }
+            plugin.setBypassed(false);
+            plugin.deactivate();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        };
+        double pressed = 0;
+        const auto recover = [&](double t) {  // as a user: again if nothing happened
+            if (t > pressed + 1 && t < 3 && !map.get()->hostOutputOn.load()) { pressed = t; plugin.requestRecover(); }
+        };
+        for (const unsigned rate : {48000u, 44100u}) {
+            pressed = 0;
+            key = rate == 48000 ? '1' : '2';
+            play(rate, 6, 2, recover);
+        }
+        play(96000, 0.5, 0, [&](double) { const auto s = plugin.status(); told |= s.hostRefusal == std::uint32_t(br::Refusal::rate) && s.hostRefusedRate == 96000; });
+        key = 'q';
+    });
+    {
+        pair::Log log;
+        expect(log.open(file), "log opened");
+        log.quiet();
+        expect(body::run(o, host, log) == 0, "the body went on");
+    }
+    daw.join();
+    br::SharedRegion::unlink(o.shared);
+    Text t;
+    std::string all;
+    {
+        std::ifstream in(file);
+        for (std::string x; std::getline(in, x);) { t.lines.push_back({x}); all += x + "\n"; }
+    }
+    expect(ok, "the script went through");
+    // A busy computer may end a connection in between; then it is opened again.
+    const auto opened = t.with("bridge_open "), ended = t.with("BODY session=");
+    expect(opened.size() >= 2 && opened.front().num("rate") == 48000 && opened.back().num("rate") == 44100, "connected at 48 kHz, then at 44.1 kHz");
+    expect(ended.size() == opened.size() && ended.front().num("rate") == 48000 && ended.front().num("bridge_latency_ms") == 5.33 && ended.back().num("rate") == 44100 && ended.back().num("bridge_latency_ms") == 5.80,
+           "a block of 256 is 5.33 ms, then 5.80 ms");
+    const auto by = [&](int step, const std::string& has) {
+        for (const auto& x : t.with((has[0] == 'q' ? "quality step=" : "BODY step=") + std::to_string(step) + " ")) if (x.text.find(has[0] == 'q' ? has.substr(1) : has) != std::string::npos) return x;
+        return Line{};
+    };
+    for (const int step : {1, 2}) {
+        const std::string n = step == 1 ? "48 kHz: " : "44.1 kHz: ";
+        const auto d = by(step, " daw calls="), q = by(step, "q peer->daw ");
+        expect(d.num("calls") > 900 && d.num("other_size") == 0, n + "its calls are counted");
+        if (opened.size() == 2) {  // else some calls went to nobody
+            expect(std::fabs(d.num("send_off_s") - 2) < 0.15, n + "bypassed for 2 s");
+            expect(std::fabs(d.num("one_channel_s") - 4) < 0.3, n + "a one-channel track for 4 s");
+        }
+        // Original, lost and missing frames together are the time it was open.
+        const double heard = q.num("listened_s") * 1000, original = heard * q.num("original_pct") / 100;
+        expect(heard > 2000 && std::fabs(original + q.num("lost_ms") + q.num("gap_ms") + q.num("locked_ms") - heard) < 250, n + "the parts of what was heard add up to the time");
+        expect(by(step, " underruns=").num("output_open_s") > 2, n + "open after Recover");
+    }
+    expect(told && all.find("bridge_refused reason=rate_not_supported rate=96000") != std::string::npos, "96 kHz is refused, in the log and to the plugin");
+    if (failures) std::printf("%s\n", all.c_str());
+    else std::remove(file.c_str());
+}
+
 int main(int argc, char** argv) {
     const std::string k = argc > 1 ? argv[1] : "";
 #ifdef _WIN32
@@ -307,7 +420,8 @@ int main(int argc, char** argv) {
     if (k == "steps") steps();
     else if (k == "session" && argc > 2) session(argv[2]);
     else if (k == "refused" && argc > 2) refused(argv[2]);
-    else { std::fprintf(stderr, "usage: body_session_test steps | session DIR | refused DIR\n"); return 2; }
+    else if (k == "rates" && argc > 2) rates(argv[2]);
+    else { std::fprintf(stderr, "usage: body_session_test steps | session DIR | refused DIR | rates DIR\n"); return 2; }
     std::printf("%s %s\n", k.c_str(), failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

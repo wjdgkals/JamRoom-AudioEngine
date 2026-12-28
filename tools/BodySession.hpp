@@ -71,9 +71,33 @@ struct Counters {
     Counters& operator+=(const Counters& b) { for (int i = 0; i < count; ++i) v[i] += b.v[i]; return *this; }
 };
 
+// BL-055: the plugin's frames are the project's, whose rate can change within a
+// step. Counted here as frames of 48 kHz, so that they can be added up.
+class At48 {
+public:
+    playing::Frames operator()(const playing::Frames& now, double rate) {
+        static constexpr U playing::Frames::*of[parts]{&playing::Frames::original, &playing::Frames::zeroed, &playing::Frames::gap, &playing::Frames::filled, &playing::Frames::silent};
+        bool back = now.lostBlocks < was_.lostBlocks;  // counted from 0 again: nothing to add
+        for (const auto m : of) back |= now.*m < was_.*m;
+        for (std::size_t i = 0; i < parts; ++i) {
+            if (!back) sum_[i] += double(now.*of[i] - was_.*of[i]) * 48000 / rate;
+            out_.*of[i] = U(sum_[i] + 0.5);
+        }
+        if (!back) out_.lostBlocks += now.lostBlocks - was_.lostBlocks;
+        was_ = now;
+        return out_;
+    }
+
+private:
+    static constexpr std::size_t parts = 5;
+    playing::Frames was_{}, out_{};
+    double sum_[parts]{};
+};
+
 // One step of the guide. 0: before the first key.
 struct Step {
     bool used{};
+    double sendOffS{}, oneChannelS{};
     double seconds{}, connectedS{}, openS{}, cleanS{}, longestCleanS{};
     Counters n;
     U recoverPressed{}, recoverApplied{}, stopPressed{}, marks{}, opened{}, refused{};
@@ -101,7 +125,7 @@ inline void report(pair::Log& log, int i, const Step& s) {
              i, ull(s.opened), ull(s.recoverPressed), ull(s.recoverApplied), ull(s.stopPressed), ull(s.refused), n(C::secondPlugin), fault(DeviceFault::restarted),
              fault(DeviceFault::disconnected), fault(DeviceFault::stopped), fault(DeviceFault::stalled), fault(DeviceFault::view));
     log.line("BODY step=%d daw calls=%llu other_size=%llu bunched=%llu late=%llu send_off_s=%.1f one_channel_s=%.1f peak_at_peer=%.4f\n", i, n(C::calls), n(C::otherSize), n(C::bunched), n(C::late),
-             double(n(C::sendOffFrames)) / 48000, double(n(C::monoFrames)) / 48000, double(s.dawPeak));
+             s.sendOffS, s.oneChannelS, double(s.dawPeak));
     if (s.tone.seconds() > 0)
         log.line("quality step=%d peer->daw %s ticks_cut=%llu ticks_start=%llu\n", i, playing::soundText(s.tone, s.toneBreaks, 48000).c_str(), n(C::ticksCut), n(C::ticksStart));
     if (s.daw.seconds() > 0) log.line("quality step=%d daw->peer %s\n", i, playing::soundText(s.daw, s.dawBreaks, 48000).c_str());
@@ -140,7 +164,7 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
     };
     log.line("BODY config block=%u lead=%u aoo_ms=%d seconds=%.0f axis=%s wake=%s bridge_version=%u %s\n", o.cfg.block, o.cfg.lead, o.cfg.aooBufferMs, o.seconds, o.dawAxis ? "daw" : "body",
              br::wakeName(o.wake), br::kVersion, optionsText(o.cfg).c_str());
-    log.line("body waiting for the JamRoom Bridge plugin (48 kHz, blocks up to 1024)\n");
+    log.line("body waiting for the JamRoom Bridge plugin (48 or 44.1 kHz, blocks up to 1024)\n");
     log.line("BODY keys, then Enter: 1..7=this step of the guide begins, x=something sounded wrong, q=end with a summary\n");
 
     bool aOpen = false, aHears = false, bApplied = false, bPending = false, aAppliedSeen = false;
@@ -158,6 +182,8 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
     std::string tooLong;  // BL-041: as told
     U refusedEpoch = 0;   // APR-010: the DAW's setting that is too long for any lead. Not tried again until it changes
     U resizedEpoch = 0;   // the one that was opened again for its real blocks
+    double rate = 48000;  // BL-055: the project's, of the connection open now or the last one
+    At48 at48;
     const auto counters = [&] {
         const auto& d = bridge.dawCalls();
         Counters c;
@@ -169,7 +195,7 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
     std::array<U, 3> missing{};  // of A's stream: lost, interrupted, breaks
     const auto takeOutages = [&] {
         Outage x{};
-        while (a.takeOutage(x)) steps[std::size_t(step)].toneBreaks.add(x, 1.0 / 48);
+        while (a.takeOutage(x)) steps[std::size_t(step)].toneBreaks.add(x, 1000 / rate);
         while (b.takeOutage(x)) if (bApplied) steps[std::size_t(step)].dawBreaks.add(x, 1.0 / 48);
     };
     // Everything since the last call belongs to the step going on.
@@ -179,15 +205,18 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
         const auto d = now.since(was);
         was = now;
         s.n += d;
+        s.sendOffS += double(d.v[Counters::sendOffFrames]) / rate;
+        s.oneChannelS += double(d.v[Counters::monoFrames]) / rate;
         sessionTotal += d;
         const auto& pa = a.peerStats(0);
         const std::array<U, 3> m{pa.framesZeroed, pa.framesMissing + pa.framesHeld, pa.gaps};
         const bool whole = m == std::exchange(missing, m) && !d.v[Counters::underruns] && !d.v[Counters::overflows];
         const double passed = t - std::exchange(lastT, t);
         s.time(passed, aOpen, aOpen && a.session().outputOpen(), whole);
+        const auto heard = at48(playing::framesOf(pa), rate);
         for (auto& x : steps) {  // each follows the streams, one of them counts
             const bool on = &x == &s;
-            x.tone.step(passed, on && aHears && !bridge.faulted(), a.session().outputOpen(), playing::framesOf(pa));
+            x.tone.step(passed, on && aHears && !bridge.faulted(), a.session().outputOpen(), heard);
             x.daw.step(passed, on && bApplied, b.session().outputOpen(), playing::framesOf(b.peerStats(0)));
         }
         const float peak = peerDevice.peak.exchange(0.f);
@@ -200,9 +229,9 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
         const auto& d = bridge.dawCalls();
         const auto n = [&](int k) { return ull(sessionTotal.v[std::size_t(k)]); };
         using C = Counters;
-        log.line("BODY session=%u from_s=%.1f to_s=%.1f ended=%s daw_max_block=%u bridge_latency_ms=%.2f records=%llu underruns=%llu dropped_blocks=%llu daw_calls=%llu size_min=%u size_max=%u other_size=%llu "
+        log.line("BODY session=%u from_s=%.1f to_s=%.1f ended=%s rate=%.0f daw_max_block=%u bridge_latency_ms=%.2f records=%llu underruns=%llu dropped_blocks=%llu daw_calls=%llu size_min=%u size_max=%u other_size=%llu "
                  "bunched=%llu late=%llu longest_ms=%.2f body_wake_us p50=%.0f p99=%.0f max=%llu late_records=%llu\n",
-                 sessions, sessionSince, t, why.c_str(), bridge.latencyFrames(), double(bridge.latencyFrames()) / 48, n(C::records), n(C::underruns), n(C::overflows), n(C::calls),
+                 sessions, sessionSince, t, why.c_str(), rate, bridge.latencyFrames(), double(bridge.latencyFrames()) * 1000 / rate, n(C::records), n(C::underruns), n(C::overflows), n(C::calls),
                  d.smallest.load(), d.largest.load(), n(C::otherSize), n(C::bunched), n(C::late), double(d.longestUs.load()) / 1e3, bridge.wake().q(0.5), bridge.wake().q(0.99),
                  ull(bridge.wake().maxUs), ull(bridge.lateRecords()));
         for (std::size_t k = underrunsShown; k < std::min(underrunsShown + 40, bridge.underrunLogged()); ++k) log.line("%s\n", br::underrunText(bridge.underrun(k), t0Abs).c_str());
@@ -268,8 +297,9 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
         }
         if (!aOpen) {
             if (const U epoch = region.pluginEpoch.load(std::memory_order_acquire); !bridge.outputs().empty() && epoch != refusedEpoch) {
-                const auto e = a.open(DeviceRequest{br::HostBackend::kName, 48000, 0, 0, int(o.cfg.sendChannels), 0, ""});
+                const auto e = a.open(DeviceRequest{br::HostBackend::kName, 0, 0, 0, int(o.cfg.sendChannels), 0, ""});
                 if (e == OpenError::none) {
+                    rate = a.rate();  // the project's
                     was = counters();  // the calls are counted from 0 again; none came yet
                     a.start();
                     aOpen = true;
@@ -278,7 +308,7 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
                     sessionSince = t;
                     unsigned st = 0, rc = 0;
                     bridge.takeRequests(st, rc);  // baseline: earlier presses do nothing
-                    log.line("bridge_open rate=48000 daw_max_block=%u bridge_latency_frames=%u output=locked (press Recover in the plugin)\n", region.pluginMaxBlock.load(), bridge.latencyFrames());
+                    log.line("bridge_open rate=%.0f daw_max_block=%u bridge_latency_frames=%u output=locked (press Recover in the plugin)\n", rate, region.pluginMaxBlock.load(), bridge.latencyFrames());
                     event("a_open");
                     log.line("BODY t=%.1f %s\n", t, silence::leadText(a).c_str());
                     lastRefusal = br::Refusal::none;

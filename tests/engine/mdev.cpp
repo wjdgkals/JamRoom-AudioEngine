@@ -544,7 +544,7 @@ struct Sim {
     void body(Part& q) {
         unsigned stops = 0, recovers = 0;
         if (!q.opened) {
-            if (q.daw->host->outputs().empty() || q.eng->open({br::HostBackend::kName, 48000, 0, 0, q.inputs, 0, ""}) != OpenError::none) return;
+            if (q.daw->host->outputs().empty() || q.eng->open({br::HostBackend::kName, 0, 0, 0, q.inputs, 0, ""}) != OpenError::none) return;
             q.opened = true;
             ++q.daw->opens;
             q.daw->host->takeRequests(stops, recovers);  // what was pressed before does nothing
@@ -11023,14 +11023,14 @@ int main(int argc, char** argv) {
             s->block = block;
             if (block == 64) s->autoLead = 0;  // APR-010: with 64 no Recover opens the output over callbacks of 1024 (autolead-refused)
             s->aooMs = block == 256 ? 10 : 5;
-            s->seconds = 32;
+            s->seconds = 33.5;
             s->wakeTimes = true;
             s->sizes = {{block}, {block}};
             s->p[0].daw = std::make_unique<Daw>();
             make(*s, 1);
             mesh(*s, 2);
             struct Change { unsigned size; double rate; unsigned most; };
-            const std::vector<Change> changes{{64, 48000, 0}, {1024, 48000, 0}, {128, 48000, 1024}, {480, 44100, 0}, {480, 48000, 0}, {256, 48000, 0}, {block, 48000, 0}};
+            const std::vector<Change> changes{{64, 48000, 0}, {1024, 48000, 0}, {128, 48000, 1024}, {480, 44100, 0}, {480, 96000, 0}, {480, 48000, 0}, {256, 48000, 0}, {block, 48000, 0}};
             std::size_t k = 0;
             double at = -1;
             bool early = false, refused = false, heard = true, last = false;
@@ -11040,7 +11040,7 @@ int main(int argc, char** argv) {
                 auto& e = *m.p[0].eng;
                 if (k < changes.size() && t >= 10 + 1.5 * double(k)) {
                     const auto& c = changes[k];
-                    if (k > 0 && changes[k - 1].rate == 48000) heard &= e.session().outputOpen() && e.peerStats(0).framesPlayed.load() > before + 4800;
+                    if (k > 0 && changes[k - 1].rate != 96000) heard &= e.session().outputOpen() && e.peerStats(0).framesPlayed.load() > before + 4800;
                     d.halt(*m.p[0].dev);
                     m.p[0].dev->sizes = {333};
                     if (k % 2) d.prepare(*m.p[0].dev);  // the DAW tries another size first
@@ -11055,24 +11055,125 @@ int main(int argc, char** argv) {
                 if (at > 0 && t >= at) {
                     at = -1;
                     early |= m.p[0].opened && e.session().outputOpen();
-                    if (changes[k - 1].rate != 48000) refused = !m.p[0].opened && d.host->refusal() == br::Refusal::rate;
+                    if (changes[k - 1].rate == 96000) refused = !m.p[0].opened && d.host->refusal() == br::Refusal::rate;
                     before = m.p[0].opened ? e.peerStats(0).framesPlayed.load() : 0;
                     for (auto& p : m.p) p.press();
                 }
-                if (!last && t >= 23) { last = true; for (std::size_t i = 0; i < 2; ++i) gaps[i] = m.p[i].eng->peerStats(0).gaps; }
+                if (!last && t >= 24.5) { last = true; for (std::size_t i = 0; i < 2; ++i) gaps[i] = m.p[i].eng->peerStats(0).gaps; }
             };
             run(*s, {0, 1});
             const auto& d = *s->p[0].daw;
             std::printf("INFO %sbody opened %u times, faults %u, underruns %llu\n", n.c_str(), d.opens, d.faults, (unsigned long long)d.region->downUnderrun.load());
             expect(!early, n + "a Recover from before the change does not open the output");
-            expect(refused, n + "44.1 kHz is refused and said");
+            expect(refused, n + "96 kHz is refused and said");
             expect(heard, n + "the peer is heard after every change and Recover");
             expect(d.opens == changes.size() && d.faults == d.opens - 1 && d.region->downUnderrun.load() == 0 && s->p[0].dev->overCeiling == 0, n + "opened once per change it can serve, no underrun");
             for (std::size_t i = 0; i < 2; ++i) {
-                const auto a = analyse(*s, i, {1 - i}, sec(23), sec(31)).src[0];
+                const auto a = analyse(*s, i, {1 - i}, sec(24.5), sec(32.5)).src[0];
                 std::printf("INFO %sp%zu delay %ld (failed %llu/%llu)\n", n.c_str(), i, a.lag, (unsigned long long)a.failed, (unsigned long long)a.checked);
                 expect(clean(a) && s->p[i].eng->peerStats(0).gaps == gaps[i] && a.lag <= long(block == 64 ? 9 : 7) * long(block), n + "p" + std::to_string(i) + " hears the original afterwards, no delay piled up");
             }
+        };
+    }
+    // BL-055: a project at 44.1 kHz: plugin, shared memory, body and engine.
+    for (const unsigned block : {256u, 128u, 64u}) {
+        // Between two devices at 44.1 kHz: every sample is the original, as late in
+        // frames as at 48 kHz, and the bridge costs one DAW block, on its return.
+        tests["daw-rate-same-" + std::to_string(block)] = [block] {
+            const std::string n = "daw-rate-same " + std::to_string(block) + ": ";
+            long lag[2][2][2]{};  // [rate][daw][listener]
+            for (const bool low : {false, true})
+                for (const bool daw : {false, true}) {
+                    auto s = build(2);
+                    s->block = block;
+                    s->aooMs = block == 256 ? 10 : 5;
+                    s->seconds = 20;
+                    s->wakeTimes = true;
+                    s->openGapUs = 0;
+                    s->sizes = {{block}, {block}};
+                    if (daw) { s->p[0].daw = std::make_unique<Daw>(); s->p[0].daw->lateUs = 100; }
+                    make(*s, 1);
+                    for (auto& q : s->p) q.dev->rate = low ? 44100 : 48000;
+                    mesh(*s, 2);
+                    run(*s, {0, 1});
+                    const std::string w = n + (low ? "44.1" : "48") + (daw ? " kHz, DAW" : " kHz, device");
+                    for (std::size_t i = 0; i < 2; ++i) {
+                        const auto a = analyse(*s, i, {1 - i}, sec(10), sec(17)).src[0];  // 17 s at 48 kHz are 18.5 s at 44.1
+                        lag[low][daw][i] = a.lag;
+                        const auto& e = *s->p[i].eng;
+                        std::printf("INFO %s, p%zu delay %ld (failed %llu/%llu), gaps %llu, rate %.0f\n", w.c_str(), i, a.lag, (unsigned long long)a.failed, (unsigned long long)a.checked, (unsigned long long)e.peerStats(0).gaps, e.rate());
+                        expect(clean(a) && e.peerStats(0).gaps == 0 && e.rate() == (low ? 44100 : 48000), w + ", p" + std::to_string(i) + " hears the original at that rate");
+                    }
+                    if (daw) expect(s->p[0].daw->opens == 1 && s->p[0].daw->faults == 0 && s->p[0].daw->region->downUnderrun.load() == 0 && s->p[0].daw->host->latencyFrames() == block, w + ": no underrun, one block on the return path");
+                }
+            for (int i = 0; i < 2; ++i) {
+                const long more = lag[1][1][i] - lag[1][0][i];
+                std::printf("INFO %sp%d: the DAW adds %ld frames at 44.1 kHz, %ld at 48 kHz\n", n.c_str(), i, more, lag[0][1][i] - lag[0][0][i]);
+                expect(more <= long((i == 0 ? 2 : 1) * block) && more >= -long(block), n + "p" + std::to_string(i) + ": no more delay than the bridge's block, and one a start can leave");
+            }
+        };
+        // Against a device at another rate, in a quiet line and in bad ones; and the
+        // other way round. As rate-far, with a DAW at participant 0.
+        tests["daw-rate-other-" + std::to_string(block)] = [block] {
+            for (const std::string bad : {"quiet", "loss", "stall", "clocks"})
+                for (const auto& [a, b] : {std::pair<double, double>{44100, 48000}, {48000, 44100}}) {
+                    const double rates[2]{a, b};
+                    auto s = build(2);
+                    s->block = block;
+                    s->aooMs = block == 256 ? 10 : 5;
+                    s->noRef = true;
+                    s->wakeTimes = true;
+                    s->seconds = 26;
+                    s->sizes = {{block}, {block}};
+                    s->p[0].daw = std::make_unique<Daw>();
+                    for (auto& q : s->p) {
+                        q.rec.supplyHoldMs = 500;
+                        q.fault = std::make_unique<FaultPlan>();
+                        q.fault->lossByTime = true;
+                        if (bad == "loss") q.fault->rules.push_back({0, 12.0, 18.0, 1, 0.03});
+                        if (bad == "stall") { q.fault->stallAt = 12000000; q.fault->stallTo = 12045000; q.fault->apartUs = 20; }
+                    }
+                    make(*s, 1);
+                    for (int i = 0; i < 2; ++i) {
+                        s->p[i].dev->rate = rates[i];
+                        if (bad == "clocks") s->p[i].dev->ppm = i ? -80 : 80;
+                        // A tone of its own, silent for the first 0.1 s of every second.
+                        s->p[i].dev->gen = [rate = rates[i], hz = 220.0 * (i + 1)](U k) {
+                            const double t = std::fmod(double(k) / rate, 1.0) - 0.1;
+                            return t < 0 ? 0.f : float(0.15 * std::sin(6.283185307179586 * hz * t));
+                        };
+                    }
+                    mesh(*s, 2);
+                    run(*s, {0, 1});
+                    for (int i = 0; i < 2; ++i) {
+                        const auto& out = s->p[i].dev->left;
+                        const double r = rates[i], mine = block * 1000 / r, yours = block * 1000 / rates[1 - i];
+                        const auto delay = [&](int at) {
+                            for (U k = U(at * r + 0.1 * r); k < U(at * r + 0.3 * r) && k < out.size(); ++k)
+                                if (std::fabs(out[k]) > 0.01) return double(k) * 1000 / r - at * 1000 - 100;
+                            return -1.0;
+                        };
+                        double most = 0, top = 0;
+                        for (U k = U(10.2 * r); k < U(10.9 * r); ++k) {
+                            most = std::max(most, std::fabs(double(out[k]) - 2.0 * out[k - 1] + out[k - 2]));
+                            top = std::max(top, std::fabs(double(out[k])));
+                        }
+                        const double own = 2.0 / 32768 + 0.15 * std::pow(6.283185307179586 * 220 * (2 - i) / std::min(a, b), 2);
+                        const auto& e = *s->p[i].eng;
+                        const auto& q = e.peerStats(0);
+                        const std::string n = "daw-rate-other " + bad + " " + std::to_string(block) + ", " + (i ? "device at " : "DAW at ") + std::to_string(int(r)) + ": ";
+                        const double before = delay(11), after = delay(24), played = double(q.framesPlayed) / r;
+                        std::printf("INFO %stop %.3f, bend %.1f times its own, delay %.2f then %.2f ms, played %.2f s, gaps %llu, lost %llu, underruns %llu\n", n.c_str(), top, most / own, before, after, played,
+                                    (unsigned long long)q.gaps, (unsigned long long)q.aooLost, (unsigned long long)s->p[0].daw->region->downUnderrun.load());
+                        expect(top > 0.14 && played > 24.9 && e.session().outputOpen() && e.rate() == r, n + "heard to the end");
+                        expect(most <= 2 * own, n + "no tick");
+                        const double plan = mine * (P2Config{}.lead + 3) + s->aooMs + 2 * yours + (i ? 0.0 : mine) + 0.3;  // rate-far's; the bridge's return, and the body wakes up later
+                        expect(before > 0 && before <= plan && after > 0 && after <= plan, n + "no more delay than its buffers");
+                        expect(q.falseGaps == 0 && q.gaps == (bad == "stall" ? 1 : 0), n + "nothing interrupts it but the line");
+                    }
+                    const auto& d = *s->p[0].daw;
+                    expect(d.opens == 1 && d.faults == 0 && d.region->downUnderrun.load() == 0 && s->p[0].dev->overCeiling + s->p[1].dev->overCeiling == 0, "daw-rate-other " + bad + " " + std::to_string(block) + ": opened once, no underrun, nothing over the ceiling");
+                }
         };
     }
     // Many times, with other sizes and rates: how the last one plays.
