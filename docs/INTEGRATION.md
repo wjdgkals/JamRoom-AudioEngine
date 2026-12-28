@@ -94,6 +94,7 @@ engine.setThreadInit(EngineHost::threadInit); // start() 전에
 - `lead`: 설정한 리드(`set`), 쓰는 리드(`used`), 더한 지연(`addedMs`), 이유(`why`). `callback`이면 장치 버퍼 때문에, `varying`이면 지난번에 실제로 온 콜백에 맞춘 것이다. `enough`는 이번에 연 뒤 실제로 온 콜백에 필요한 값이다. DAW처럼 알린 값과 실제가 다르면 `used`와 다를 수 있다. 첫 Recover 전, 연 지 0.5초쯤 뒤에 다르면 `restart()`를 한 번 부르는 것이 좋다.
 - `callbackTooLong`: 매 콜백의 끝이 비거나 빌 위험이 있다. `output`은 `open`이고 끊김으로도 세지 않으므로 따로 알려야 한다. Recover로는 낫지 않는다. 자동 보정이 켜져 있으면 콜백 크기가 섞여 온 경우다. `restart()`하면 `leadNeeded`로 열린다(출력은 다시 잠긴다). `leadNeeded`가 0이면 리드로는 안 된다. `output`이 `closed`이면 그 이유로 열지 않은 것이다(`docs/CALLBACK_BL041.md`).
 - `overDb`: 참가자들의 합이 최근 1–2초에 출력 천장(0.5)을 최대 몇 dB 넘었는지. 0보다 크면 소리가 찌그러졌거나(기본) 잠깐 줄었다(`P2Config::limiter`). 끊김이 아니므로 다른 값에는 나타나지 않는다. 참가자 음량(`submitMix`의 gain)을 그만큼 낮추도록 안내한다(`docs/LOUDNESS_BL049.md`).
+- `outputDb`: 장치에 넘긴 소리에서 최근 0.1–0.2초의 가장 큰 표본(dBFS). 움직이는 레벨 막대용이다. 천장(−6.0) 위로는 올라가지 않으므로 너무 큰지는 `overDb`로 본다. 내 소리 모니터(`setMonitor`)는 들어 있지 않다. 출력이 열려 있지 않으면 −120(`EngineSummary::silent`)이다.
 - `inputDb`, `inputFull`, `inputOverDb`: 최근 1–2초의 내 입력 크기, 장치에서 잘렸을 가능성, 앱의 입력 크기 때문에 잘린 정도(dB). 상대에게 찌그러져 들리므로 알려야 한다. 할 일은 서로 다르다(`docs/INPUT_BL053.md` 3절).
 
 참가자마다 `peers[슬롯]`:
@@ -105,6 +106,8 @@ engine.setThreadInit(EngineHost::threadInit); // start() 전에
 | `playing` | 소리가 옴. 출력이 잠겼거나 음소거했어도 그렇다 |
 | `interrupted` | 오다가 끊김. `stream`이 네트워크 쪽의 단계(`gap`, `starved`, `resync`)를 말한다 |
 
+`levelDb`는 그 참가자의 소리가 도착한 크기다(최근 0.1–0.2초의 가장 큰 표본, dBFS). 내가 정한 음량, 팬, 음소거를 적용하기 전이라 음소거한 사람이나 Recover를 누르기 전에도 누가 치고 있는지 보인다. 소리가 없거나 `playing`이 아니면 −120이다. 0 dB보다 클 수 있으므로 막대의 끝에서 자른다. 막대가 순간의 큰 소리를 놓치지 않으려면 0.1초보다 자주 읽는다. 내 입력의 막대는 `input().takePeak(채널)`(지난번에 읽은 뒤의 최댓값, 0–1)을 쓴다. `inputDb`는 1–2초의 값이라 막대로는 느리다.
+
 `waitingMs`는 도착했지만 아직 재생하지 않은 소리의 길이다. 패킷마다 오르내리므로 평균을 내서 보인다. **연주자에서 듣는 사람까지의 전체 지연이 아니다.** 상대 쪽 처리, 네트워크, 양쪽 장치의 지연이 빠져 있다. 전체 지연은 `tools/PathLatency.hpp`의 방법으로 잰다.
 
 ## 앱 통합 점검표(2026-12-28)
@@ -114,12 +117,12 @@ engine.setThreadInit(EngineHost::threadInit); // start() 전에
 | 앱에 필요한 것 | 지금 | 빈칸 |
 |---|---|---|
 | 초기화와 종료 | `EngineHost`, `P2Engine`, `open`·`start`·`close` | — |
-| 장치 목록과 선택 | 출력 목록은 `DeviceSession::list()`. 요청은 `DeviceRequest` | 입력 장치 목록은 도구(`p2win list`)에만 있음 |
+| 장치 목록과 선택 | 출력은 `session().list()`, 입력은 `session().listInputs()`(ASIO는 둘이 같은 드라이버 목록). 요청은 `DeviceRequest` | — |
 | 장치 재연결 | `summary().action == reopen` → `open()`이나 `restart()` → 사용자의 Recover | — |
 | 참가자 추가·제거, 연결 상태 | `addRemote`, `removePeer`, `reap`, `peers[].sound`·`stream` | 주소 교환과 인증은 앱의 연결 방식과 함께(엔진 밖) |
 | 참가자별 음량, 팬, 음소거 | `submitMix`(`gain`, `pan`, `mute`) | — |
 | 입력 레벨과 클리핑 | `summary()`의 입력 크기와 잘림(BL-053, 위 상태 요약 절) | — |
-| 출력 레벨과 클리핑 | `overDb` | **출력 레벨 값과 참가자별 레벨이 요약에 없음** |
+| 출력 레벨과 클리핑 | `outputDb`, `overDb`, 참가자별 `peers[].levelDb` | — |
 | 지연과 버퍼 상태 | `lead`, `waitingMs`, `bufferBlocks()`, `advisedBlocks()` | 전체 지연은 시험 도구(`tools/PathLatency.hpp`)에만 있음 |
 | 지연 정책 변경 | `setAdaptivePolicy()`는 즉시. 블록과 버퍼는 닫고 다시 열기 | — |
 | 복구와 오류 처리 | `output`, `why`, `fault`, `action`, `takeOutage()` | — |
@@ -127,7 +130,7 @@ engine.setThreadInit(EngineHost::threadInit); // start() 전에
 
 **화면이 느려져도 소리가 끊기지 않으려면** `heartbeat()`를 부르는 소유자 스레드를 화면을 그리는 스레드와 **따로** 둔다. 화면 스레드에서 부르면, 화면이 0.25초 멈출 때 송신이 꺼지고 1초 멈출 때 출력이 잠긴다. 이것은 앱이 죽었을 때를 위한 안전장치이므로 시간을 늘려 피하지 않는다. 화면 스레드는 요약의 사본을 읽고 명령을 넘기기만 한다.
 
-빈칸 가운데 입력 목록, 출력 레벨, 참가자별 레벨은 추가만 하는 변경으로 BL-023에서 채운다. 값은 콜백에서 원자 변수로 남기고 앱이 읽는다.
+입력 목록, 출력 레벨, 참가자별 레벨은 BL-023에서 채웠다(2026-12-28). 값은 콜백이 원자 변수로 남기고 앱이 읽는다. 남은 빈칸은 전체 지연(시험 도구에만 있음)과 엔진 밖의 연결 방식이다. 전체 지연을 재려면 상대와 시험 소리를 주고받아야 하므로 요약에 넣지 않는다.
 
 ## 라이선스 영향
 
