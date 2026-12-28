@@ -161,7 +161,8 @@ private:
             s.age = ages[n / 2];
         }
         s.lost -= worst;
-        s.rate = double(s.lost) / (double(q - first + 1) * double(quarter) / double(sec));
+        // Without the worst one's time as well: of three quarters of even loss it is a third.
+        s.rate = double(s.lost) * double(sec) / double(std::max(now - first * quarter, 2 * quarter) - quarter);
         return s;
     }
     void clear() noexcept { b_ = {}; }
