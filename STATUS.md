@@ -28,8 +28,8 @@ id: BL-048 상대 장치가 잠깐 멈춘 뒤, 작업자 지연용 리드를 다
 why: 긴 합주 시험(가상)에서 상대 장치의 25-35 ms 멈춤 한 번 뒤 지연이 처음보다도 얕아지고(128: 15 -> 5-7 ms) 수십 초 동안 짧게 되풀이해 끊겼다
 class: 수신 버퍼 부족, 제어 기능의 상호작용
 done_when: 재현 시험(수정 전 실패), 수정, `adapt`를 끈 구성은 출력이 같음, 독립 리뷰, 회귀, 새니타이저, CI
-checkpoint: 구현(`e2edeed`), 회귀 시험 adapt-lost의 실패를 고침(`959784b`), 리뷰 1명의 지적을 고침(`3f3b466`, 다시 리뷰하지 않음). 회귀 drift-adapt의 실패를 고침(`61d5a81`: 되찾은 리드를 여유로 세지 않음). 최종 코드의 전체 회귀와 재리뷰 진행 중. 3f3b466의 로컬 실시간은 21개 중 engine_pair_realtime·stall·leave 3개 F, 단독 재실행 1회는 3/3 P(원인 미확정, 기본값 경로)
-next_command: 최종 코드의 회귀·재리뷰 결과를 반영하고 CI(Windows bridge, Linux sanitizers+bridge) 시작
+checkpoint: 최종 코드 `891f9d0`. 리뷰어 1명이 세 번 검토했고(결함 2건과 한도 1건 수정) 회귀가 2건을 찾아 고침. 시험 never-*, session-*(long). adapt·never·goal-lent·drift-adapt 37/37 통과, 로컬 전체 회귀 진행 중(결과는 실행 이력). 앞 코드 3f3b466의 로컬 실시간은 21개 중 engine_pair_realtime·stall·leave 3개 F, 단독 재실행 1회 3/3 P(realtime은 내 수신 작업자의 늦음 `not_written`, adapt 꺼짐)
+next_command: CI 52199335399(Windows), 52199332742(Linux) 결과 반영 뒤 완료 처리하고 BACKLOG에서 다음 항목 선정
 baseline: b640865 유지
 open: 실제 장치·DAW·인터넷 미확인(BL-201-203). APR-009, APR-011, BL-038의 미해결 ②③④는 그대로
 ```
@@ -38,14 +38,15 @@ open: 실제 장치·DAW·인터넷 미확인(BL-201-203). APR-009, APR-011, BL-
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| (없음, 최종 코드의 CI는 회귀·리뷰 뒤에 시작) | | | | | |
+| Windows | 52199335399 | `5a85a87`(코드 `891f9d0`) | bridge | BL-048 최종 코드 | 2026-12-28 01:03 |
+| Linux | 52199332742 | `5a85a87`(코드 `891f9d0`) | sanitizers(5분할), bridge | BL-048 최종 코드 | 2026-12-28 01:03 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
 | 2026-12-27 | Windows | 52185976099 | `725a127`(코드 `3f3b466`) | bridge | bridge 성공. **msvc F, 컴파일 실패**(새 시험의 변수 이름 `near`가 Windows 매크로와 충돌, 시험은 돌지 않음. `61d5a81`에서 수정). BL-048 |
-| 2026-12-27 | Linux | 52185973687(일부) | 같음 | sanitizers(5분할), bridge | build-test **F**: `drift-adapt` 64(BL-048의 결함, `61d5a81`에서 수정). bridge **F**: 128 브릿지 벤치 언더런 2(`daw_interval`: 모의 DAW 호출 지각, 원본 100 %, BL-002, 미해결). ASan/UBSan 3/5 성공, 나머지 새니타이저는 진행 중에 최종 코드의 실행으로 대체 예정(23:49) |
+| 2026-12-27 | Linux | 52185973687(최종) | 같음 | sanitizers(5분할), bridge | build-test **F**: `drift-adapt` 64(BL-048의 결함, `61d5a81`에서 수정). bridge **F**: 128 브릿지 벤치 언더런 2(`daw_interval`: 모의 DAW 호출 지각, 원본 100 %, BL-002, 미해결). ASan/UBSan 4/5, TSan 4/5 성공. 실패한 새니타이저 2개도 `drift-adapt` 판정뿐이고 메모리·경합 보고는 0 |
 | 2026-12-27 | Linux | 52170949809 | `80360e9`(코드 `fb7c4e5`) | sanitizers(5분할), bridge | **전체 성공**(build-test 2/2, bridge, ASan/UBSan 5/5, TSan 5/5). BL-047 |
 | 2026-12-27 | Windows | 52168704220 | `80a64d2`(코드 `fb7c4e5`) | bridge | **전체 성공**(msvc, 실시간 21/21, bridge 벤치 언더런 0). BL-047 |
 | 2026-12-27 | Windows | 52158494829 | `72ecfd7`(코드 `73680d0`) | bridge | **전체 성공**(msvc, bridge). BL-046 |
