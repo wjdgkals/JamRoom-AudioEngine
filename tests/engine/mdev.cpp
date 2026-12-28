@@ -535,6 +535,7 @@ struct Sim {
     bool wakeTimes{false};                     // the RX step runs only when it asked to (rxWorker), not at every 50 us
     std::vector<std::vector<unsigned>> sizes;  // per participant (empty: 256)
     std::vector<std::vector<int>> slotOf;      // [listener][participant] -> slot (mesh)
+    std::vector<double>* sendCost{};           // BL-054: real time (us) of every TX step of participant 0 that sent
     bool noRef{false};                         // 4.5.5f: no whole-run references (long runs)
 
     double now() const { return double(vnow - t0) / 1e6; }
@@ -704,7 +705,10 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
             bool held = false;
             for (const auto& w : q.txStalls) held |= s.now() >= w.first && s.now() < w.second;
             const unsigned datagrams = q.eng->txPort().sent;
+            const auto began = std::chrono::steady_clock::now();
             const auto sent = held ? 0u : q.eng->txStep();
+            if (s.sendCost && &q == s.p.data() && q.eng->txPort().sent != datagrams)
+                s.sendCost->push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - began).count());
             handover.after(s, std::size_t(&q - s.p.data()), q.eng->txPort().sent - datagrams);
             if (sent && vnow >= s.t0 + s.txSettleUs) {
                 if (q.prevTx) q.maxInterval = std::max(q.maxInterval, vnow - q.prevTx);
@@ -4391,6 +4395,68 @@ int main(int argc, char** argv) {
             }
         }
     };
+    // BL-054: six. All that participant 0 sends shares one line, with room for no copies, for
+    // copies to one of the five, or to all. Whatever is tried, the five hear 0 again as without
+    // copies, and what they hear of each other does not change by a sample's worth of delay.
+    for (const unsigned block : {256u, 128u})
+        tests["repeat-auto-six-" + std::to_string(block)] = [ruleRun, block] {
+            struct Heard { U lost{}, gaps{}, ends{}, late{}, elsewhere{}, sent{}, trials{}, fails{}, dropped{}; double wait{}, most{}, delay{}; };
+            const auto go = [&](int copies, double room) {
+                Uplink line;
+                std::array<Shared, 6> views;
+                line.loss = 0.01;
+                line.rate = 1; line.queueMs = 300;
+                line.perUs = room * 5 * 48000.0 / block / 1e6;
+                bool set = false;
+                Heard h, was;
+                U waits = 0;
+                const auto total = [block](Sim& m) {
+                    Heard x;
+                    for (std::size_t j = 1; j < 6; ++j) {
+                        const auto& e = *m.p[j].eng;
+                        for (std::size_t i = 0; i < 6; ++i) {
+                            if (i == j) continue;
+                            const auto& p = e.peerStats(unsigned(m.slotOf[j][i]));
+                            if (i) x.elsewhere += p.gaps + p.aooLost;
+                            else { x.lost += p.aooLost; x.gaps += p.gaps; }
+                        }
+                        x.ends += e.session().outputEndCount(OutputEnd::noReadySources);
+                    }
+                    const auto& e = m.p[0].eng->stats();
+                    x.sent = e.txRepeats; x.trials = e.txRepeatTrials; x.fails = e.txRepeatFails;
+                    return x;
+                };
+                const auto r = ruleRun(block, block == 256 ? 2 : 3, block == 256 ? 10 : 5, copies, 40, {}, 6, [&](Sim& s) {
+                    s.fine = [&](double t, Sim& m) {
+                        if (!set) {
+                            set = true;
+                            for (unsigned j = 1; j < 6; ++j) { views[j] = {&line, unsigned(m.slotOf[j][0]), {}}; m.p[j].eng->setRxFault({&views[j], sharedVerdict, nullptr, sharedRelease}); }
+                        }
+                        if (t < 10.9) was = total(m);
+                        h.most = std::max(h.most, (line.freeAt - double(vnow)) / 1000);
+                        if (t < 38) return;
+                        ++waits;
+                        h.wait += std::max(0.0, line.freeAt - double(vnow)) / 1000;
+                        if (waits % 200 == 0) for (std::size_t j = 1; j < 6; ++j) h.delay += m.p[j].eng->summary().peers[std::size_t(m.slotOf[j][0])].waitingMs / 5 * 200;
+                    };
+                });
+                const auto now = total(*r.s);
+                h.lost = now.lost - was.lost; h.gaps = now.gaps - was.gaps; h.ends = now.ends - was.ends; h.elsewhere = now.elsewhere - was.elsewhere;
+                h.sent = now.sent; h.trials = now.trials; h.fails = now.fails; h.dropped = line.dropped;
+                h.wait /= double(std::max<U>(waits, 1)); h.delay /= double(std::max<U>(waits, 1));
+                std::printf("INFO repeat-auto-six %u, room for %.0f %%, copies %s: 0 is lost %llu times, interrupted %llu, ends %llu; among the others %llu; sent again %llu, trials %llu, failed %llu; the line is behind by %.1f ms at most, %.1f at the end, refused %llu; 0 waits %.1f ms with them\n", block, room * 100, copies ? "auto" : "none",
+                            (unsigned long long)h.lost, (unsigned long long)h.gaps, (unsigned long long)h.ends, (unsigned long long)h.elsewhere, (unsigned long long)h.sent, (unsigned long long)h.trials, (unsigned long long)h.fails, h.most, h.wait, (unsigned long long)h.dropped, h.delay);
+                return h;
+            };
+            for (const double room : {1.1, 1.3, 2.2}) {
+                const std::string n = "repeat-auto-six " + std::to_string(block) + ", room for " + std::to_string(int(room * 100 + 0.5)) + " %: ";
+                const auto off = go(0, room), on = go(Part::autoRepeat, room);
+                expect(off.elsewhere == 0 && on.elsewhere == 0 && on.ends == 0, n + "nothing among the others, nobody's output ends");
+                expect(on.wait < 5 && on.trials > 0, n + "tried, and the line is not left full");
+                if (room > 2) expect(on.fails == 0 && on.lost * 2 < off.lost && on.gaps <= off.gaps, n + "copies to all five stay, and help");
+                else expect(on.fails > 0, n + "what has no room is given up");
+            }
+        };
     // The line becomes faster, then slow again: requests follow within seconds.
     tests["resend-follows"] = [] {
         auto s = build(2);
@@ -9194,7 +9260,7 @@ int main(int argc, char** argv) {
     // BL-047: the listener's device stands still once; while that is drained the line holds everything
     // up for a moment that what is queued just bridges. `pauses`: when and how long (s, ms).
     struct SpareRun { double before{}; std::vector<double> delay; U times{}, frames{}, locks{}; bool clean{true}; std::size_t hash{}; };
-    const auto spareRun = [](unsigned block, double ppm, double ownMs, std::vector<std::pair<double, double>> pauses, double seconds, std::vector<double> look, unsigned holdMs, bool adapt = false, double jitterMs = 0, U seed = 1, std::vector<double> ownAt = {30}) {
+    const auto spareRun = [](unsigned block, double ppm, double ownMs, std::vector<std::pair<double, double>> pauses, double seconds, std::vector<double> look, unsigned holdMs, bool adapt = false, double jitterMs = 0, U seed = 1, std::vector<double> ownAt = {30}, double theirMs = 0, double hostPpm = 0) {  // theirMs: the sender's device stands still at 60 s; hostPpm: the listener's clock
         auto sp = build(2);
         auto& s = *sp;
         s.block = block; s.lead = block == 256 ? 2 : block == 128 ? 3 : 4; s.aooMs = block == 256 ? 10 : 5;
@@ -9212,10 +9278,12 @@ int main(int argc, char** argv) {
         l.seed = seed;
         l.jitterMs = jitterMs;
         for (const auto& w : pauses) l.paused.push_back({w.first, w.first + w.second / 1000});
+        s.p[0].hostPpm = hostPpm;
         make(s, 1);
         for (auto& q : s.p) q.dev->stallMode = 2;  // the frame axis goes on
         s.p[0].dev->ppm = ppm;
         if (ownMs > 0) for (const double t : ownAt) s.p[0].dev->stalls.push_back({t, ownMs});
+        if (theirMs > 0) s.p[1].dev->stalls.push_back({60, theirMs});
         mesh(s, 2);
         s.event = [](double t, Sim& m) {  // a lock is counted, and opened again half a second later
             static thread_local double shut;
@@ -9273,7 +9341,20 @@ int main(int argc, char** argv) {
         std::printf("INFO goal-lent-backlog: %.1f -> %.1f ms; interrupted %llu times\n", r.before, r.delay[0], (unsigned long long)r.times);
         expect(r.clean && !r.locks && !r.times, "goal-lent-backlog: what every pause needs is not given back");
     };
-    // Research, not in CTest: B block, HOLD ms, PPM, OWN ms, AT s, MS, then every EVERY s one of AGAIN ms; J jitter (ms); OWN2 s: its own device once more.
+    // BL-054: what is queued bridges a stall of the sender's device as well, and is less by that for
+    // good. The goal lent before was then never out of use, and the delay grew back up to it.
+    tests["goal-lent-stood"] = [spareRun] {
+        for (const double jitter : {0.0, 5.0}) {
+            const auto r = spareRun(256, 40, 40, {{33, 40}}, 600, {59, 80, 300, 360, 420, 480, 540, 599}, 500, true, jitter, 1, {30}, 30, -20);
+            const std::string n = "goal-lent-stood, " + std::to_string(int(jitter)) + " ms of jitter: ";
+            std::printf("INFO %s%.1f -> %.1f, %.1f; later", n.c_str(), r.before, r.delay[0], r.delay[1]);
+            for (std::size_t i = 2; i < r.delay.size(); ++i) std::printf(" %.1f", r.delay[i]);
+            std::printf(" ms; interrupted %llu times\n", (unsigned long long)r.times);
+            expect(r.clean && !r.locks && !r.times && r.delay[0] > r.before + 15 && r.delay[1] < r.before + 8, n + "the goal is lent, and the stall is bridged by what is queued");
+            expect(*std::max_element(r.delay.begin() + 2, r.delay.end()) <= r.before + 8, n + "the delay does not grow again: within the band above the goal before (1.5 blocks)");
+        }
+    };
+    // Research, not in CTest: B block, HOLD ms, PPM, OWN ms, AT s, MS, then every EVERY s one of AGAIN ms; J jitter (ms); OWN2 s: its own device once more; THEIRS ms, HOST ppm: see spareRun.
     tests["spare-look"] = [spareRun] {
         const auto env = [](const char* k, double v) { const char* e = std::getenv(k); return e ? std::atof(e) : v; };
         const double at = env("AT", 33), end = env("SEC", 130), every = env("EVERY", 0), from = env("FROM", at + every), to = env("TO", end);
@@ -9282,7 +9363,7 @@ int main(int argc, char** argv) {
         std::vector<double> look;
         for (double t = 60; t < end; t += env("STEP", 60)) look.push_back(t);
         look.push_back(end - 1);
-        const auto r = spareRun(unsigned(env("B", 256)), env("PPM", 60), env("OWN", 40), w, end, look, unsigned(env("HOLD", 500)), env("ADAPT", 0) != 0, env("J", 0), U(env("SEED", 1)), {30, env("OWN2", 1e6)});
+        const auto r = spareRun(unsigned(env("B", 256)), env("PPM", 60), env("OWN", 40), w, end, look, unsigned(env("HOLD", 500)), env("ADAPT", 0) != 0, env("J", 0), U(env("SEED", 1)), {30, env("OWN2", 1e6)}, env("THEIRS", 0), env("HOST", 0));
         std::printf("INFO spare-look B %g ppm %g hold %g own %g at %g ms %g every %g again %g adapt %g jitter %g seed %g: %.1f ->", env("B", 256), env("PPM", 60), env("HOLD", 500), env("OWN", 40), at, env("MS", 40), every, env("AGAIN", 20), env("ADAPT", 0), env("J", 0), env("SEED", 1), r.before);
         for (const double d : r.delay) std::printf(" %.1f", d);
         std::printf(" ms; out %llu times, %.1f ms, locks %llu%s hash %zx\n", (unsigned long long)r.times, double(r.frames) / 48, (unsigned long long)r.locks, r.clean ? "" : ", some of it not whole", r.hash);
@@ -9342,6 +9423,222 @@ int main(int argc, char** argv) {
         std::printf("INFO band-look %u, n %u, parts %u, %s%s: sides %zu locked %llu, times %llu, out %.0f ms, per side %.1f, false %llu, bad %llu, delay +%.1f mean %.1f most\n", block, n, parts, f.name ? f.name : "calm", one ? " one line" : "", sides,
                     (unsigned long long)ends, (unsigned long long)times, double(out) / 48, double(out) / 48 / double(sides), (unsigned long long)falseGaps, (unsigned long long)bad, grew / double(sides), most);
     };
+    // BL-054 (docs/SIX_PLAYERS.md): six, the official most. The product candidate, everything at
+    // once on all 30 ways. Then only participant 1 is in trouble (its device, its sending worker,
+    // its line to 0): it keeps its output, and the other five hear each other as if nothing were.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["six-" + std::to_string(block)] = [candidateRun, troubleLine, troubleJudge, block] {
+            const std::string b = "six " + std::to_string(block) + ", ";
+            const auto way = [](std::size_t i) { const auto l = i / 5; return "p" + std::to_string(l) + " hears p" + std::to_string(others(6, l)[i % 5]) + ": "; };
+            for (std::size_t k = 1; k < std::size(strikes); ++k) {
+                const auto r = candidateRun(block, strikes[k], 1, whole, 6);
+                U times = 0;
+                for (std::size_t i = 0; i < r.side.size(); ++i) {
+                    const std::string n = b + strikes[k].name + ", " + way(i);
+                    troubleLine(n, r.side[i]);
+                    troubleJudge(n, strikes[k], block, r.side[i]);
+                    times += r.side[i].times;
+                }
+                expect(times >= 30, b + strikes[k].name + ": the faults do interrupt the sound");
+            }
+            const auto r = candidateRun(block, strikes[2], 1, whole, 6, true), calm = candidateRun(block, strikes[0], 1, whole, 6);
+            U apart = 0, struck = 0;
+            for (std::size_t i = 0; i < r.side.size(); ++i) {
+                const auto &x = r.side[i], &y = calm.side[i];
+                const std::string n = b + "one in trouble, " + way(i);
+                expect(y.times == 0 && y.played == y.all && y.lost == 0 && y.clean && y.ends == 0, n + "whole when nobody is");
+                if (i / 5 == 1 || others(6, i / 5)[i % 5] == 1) {
+                    troubleLine(n, x);
+                    troubleJudge(n, strikes[2], block, x);
+                    struck += x.times;
+                    continue;
+                }
+                ++apart;
+                expect(x.times == 0 && x.played == x.all && x.lost == 0 && x.clean && x.ends == 0 && x.lag1 == y.lag1, n + "heard whole, at the delay without any trouble");
+            }
+            expect(apart == 20 && struck >= 10, b + "one in trouble: its own ten ways are interrupted, twenty are not");
+        };
+    // Research, not in CTest: what sending to N - 1 costs the worker, in real time: B block, C channels.
+    tests["send-cost"] = [] {
+        const auto env = [](const char* k, unsigned v) { const char* e = std::getenv(k); return e ? unsigned(std::atoi(e)) : v; };
+        const unsigned block = env("B", 128), n = env("N", 6), channels = env("C", 1);
+        for (const int copies : {0, 1, 0, 1}) {
+            auto s = build(n);
+            s->block = block; s->lead = block == 256 ? 2 : block == 128 ? 3 : 4; s->aooMs = block == 256 ? 10 : 5;
+            s->noRef = true;
+            s->sizes.assign(n, {block});
+            for (auto& q : s->p) { q.repeat = copies; q.channels = channels; q.inputs = int(channels); }
+            std::vector<double> us;
+            s->sendCost = &us;
+            make(*s, n - 1);
+            mesh(*s, n);
+            std::vector<std::size_t> all(n);
+            std::iota(all.begin(), all.end(), std::size_t(0));
+            run(*s, all);
+            std::sort(us.begin(), us.end());
+            const auto at = [&](double q) { return us[std::size_t(q * double(us.size() - 1))]; };
+            std::printf("INFO send-cost %u, to %u, channels %u, copies %d: %zu steps, %u datagrams; us: median %.1f, 99 %% %.1f, 99.9 %% %.1f, most %.1f; a block is %.0f\n", block, n - 1, channels, copies, us.size(), s->p[0].eng->txPort().sent, at(0.5), at(0.99), at(0.999), us.back(), block / 0.048);
+        }
+    };
+    // Six devices of different buffers, rates, channels and clocks; no trouble. What each hears is
+    // the sum of tones of known pitch, one per side of each sender, and nothing else.
+    for (const unsigned block : {256u, 128u, 64u})
+        for (const bool candidate : {false, true})
+            tests["six-mixed-" + std::to_string(block) + (candidate ? "-options" : "")] = [block, candidate] {
+                const std::string b = "six-mixed " + std::to_string(block) + (candidate ? ", the candidate, " : ", the defaults, ");
+                static constexpr struct { double rate; unsigned size; unsigned channels; double ppm, host; } kinds[6]{
+                    {48000, 0, 1, 0, 0}, {44100, 256, 1, 60, -20}, {48000, 480, 2, -60, 10}, {48000, 128, 2, 30, 40}, {44100, 441, 2, -80, 0}, {48000, 0, 1, 90, -40}};
+                auto s = build(6);
+                s->block = block; s->lead = block == 256 ? 2 : block == 128 ? 3 : 4; s->aooMs = block == 256 ? 10 : 5;
+                s->noRef = true;
+                s->wakeTimes = true;
+                s->seconds = 90;
+                s->adapt = candidate;
+                s->sizes.resize(6);
+                for (std::size_t i = 0; i < 6; ++i) {
+                    auto& q = s->p[i];
+                    const auto& k = kinds[i];
+                    if (i == 5) s->sizes[i] = {block, block / 2, block + block / 2};  // varies
+                    else s->sizes[i] = {k.size ? k.size : block};
+                    q.channels = k.channels;
+                    q.inputs = int(k.channels);
+                    q.hostPpm = k.host;
+                    if (candidate) { q.rec.supplyHoldMs = 500; q.rec.conceal = q.rec.skipStall = q.sinc = true; }
+                }
+                make(*s, 5);
+                const auto hz = [](std::size_t i, bool right) { return 300.0 + 170 * double(i) + (right && kinds[i].channels == 2 ? 1100 : 0); };
+                for (std::size_t i = 0; i < 6; ++i) {
+                    auto& d = *s->p[i].dev;
+                    d.rate = kinds[i].rate;
+                    d.ppm = kinds[i].ppm;
+                    const auto tone = [r = d.rate](double f) { return [r, f](U k) { return float(0.06 * std::sin(6.283185307179586 * std::fmod(f * double(k) / r, 1.0))); }; };
+                    d.gen = tone(hz(i, false));
+                    d.genRight = tone(hz(i, true));
+                }
+                mesh(*s, 6);
+                U gaps[6][5]{}, lost[6][5]{};
+                bool based = false;
+                s->event = [&](double t, Sim& m) {
+                    if (!based && t >= 12) { based = true; for (std::size_t i = 0; i < 6; ++i) for (unsigned k = 0; k < 5; ++k) { const auto& p = m.p[i].eng->peerStats(k); gaps[i][k] = p.gaps; lost[i][k] = p.aooLost; } }
+                };
+                run(*s, {0, 1, 2, 3, 4, 5});
+                for (std::size_t i = 0; i < 6; ++i) {
+                    const auto& e = *s->p[i].eng;
+                    const double rate = kinds[i].rate;
+                    const auto who = others(6, i);
+                    // Each 50 ms: the best sum of the five waves of a side, and what is left beside
+                    // it. Their pitch is that of the sender's clock on the listener's; their phase
+                    // tells how the delay moves (from an unknown start, below a period).
+                    const auto& D = *s->p[i].dev;
+                    double left = 0, all = 0, worst = 0, off = 0, delay[5]{}, first[5]{}, last[5]{}, most[5]{};
+                    for (const bool right : {false, true}) {
+                        const auto& x = right ? s->p[i].dev->right : s->p[i].dev->left;
+                        const U len = U(rate / 20);
+                        for (U w = U(12 * rate); w + len < U(89 * rate); w += len) {
+                            double A[10][11]{}, v[10];
+                            const auto waves = [&](U j) { for (std::size_t k = 0; k < 5; ++k) { const double p = 6.283185307179586 * hz(who[k], right) * (1 + (s->p[who[k]].dev->ppm - D.ppm) * 1e-6) * (double(j) - double(len) / 2) / rate; v[2 * k] = std::sin(p); v[2 * k + 1] = std::cos(p); } };
+                            for (U j = 0; j < len; ++j) { waves(j); for (int r = 0; r < 10; ++r) { for (int c = 0; c < 10; ++c) A[r][c] += v[r] * v[c]; A[r][10] += v[r] * x[w + j]; } }
+                            for (int c = 0; c < 10; ++c)  // positive definite: no pivoting
+                                for (int r = 0; r < 10; ++r) if (r != c) { const double f = A[r][c] / A[c][c]; for (int m = c; m < 11; ++m) A[r][m] -= f * A[c][m]; }
+                            double rest = 0, sum = 0;
+                            for (U j = 0; j < len; ++j) { waves(j); double y = 0; for (int r = 0; r < 10; ++r) y += A[r][10] / A[r][r] * v[r]; const double d = x[w + j] - y; rest += d * d; sum += double(x[w + j]) * x[w + j]; }
+                            left += rest; all += sum; worst = std::max(worst, rest / (sum + 1e-12));
+                            for (std::size_t k = 0; k < 5; ++k) {
+                                const double a = A[2 * k][10] / A[2 * k][2 * k], c = A[2 * k + 1][10] / A[2 * k + 1][2 * k + 1];
+                                off = std::max(off, std::fabs(std::hypot(a, c) / 0.06 - 1));
+                                if (right) continue;
+                                const auto& S = *s->p[who[k]].dev;
+                                const double at = D.timeOf(double(w) + double(len) / 2), turn = hz(who[k], false) * (S.frameAt(at - delay[k]) - double(S.inOffset)) / S.rate - std::atan2(c, a) / 6.283185307179586;
+                                delay[k] += (turn - std::round(turn)) / hz(who[k], false) * 1e6;  // us: its phase is behind by so much more
+                                const double sec = double(w) / rate;
+                                if (sec < 13.999) { first[k] += delay[k] / 40; continue; }
+                                most[k] = std::max(most[k], delay[k] - first[k]);
+                                if (sec >= 86.999) last[k] += (delay[k] - first[k]) / 40;
+                            }
+                        }
+                    }
+                    const std::string n = b + "p" + std::to_string(i) + ": ";
+                    std::printf("INFO %slead %u; beside the tones %.1f dB, at worst %.1f; level off by %.2f %% at most; delay after 75 s (most in between)", n.c_str(), e.summary().lead.used, 10 * std::log10(left / all + 1e-12), 10 * std::log10(worst + 1e-12), off * 100);
+                    bool whole = true, steady = true;
+                    for (unsigned k = 0; k < 5; ++k) {
+                        const auto& p = e.peerStats(k);
+                        std::printf(" p%zu %+.2f (%+.2f)", who[k], last[k] / 1000, most[k] / 1000);
+                        whole = whole && p.gaps == gaps[i][k] && p.falseGaps == 0 && p.aooLost == lost[i][k] && e.peerChannels(k) == kinds[who[k]].channels;
+                        // Mode 5 drains from a block above its goal and refills from the larger of half a
+                        // block and lowFrames below it, as much again until it gets going. Less than at
+                        // first it may be by more: what the start left too much is drained.
+                        steady = steady && most[k] / 1000 <= (block + 2 * std::max(P2Config::Occupancy{}.lowFrames, block / 2.0)) / 44.1;
+                    }
+                    std::printf(" ms\n");
+                    expect(whole && e.session().outputOpen() && s->p[i].dev->overCeiling == 0 && s->p[i].dev->nonFinite == 0, n + "nothing lost or interrupted, the channels known, within the ceiling");
+                    expect(worst < 1e-3 && off < 0.02, n + "everyone is heard on the right side at the right level, and nothing else");
+                    expect(steady, n + "the delay does not grow beyond the band the occupancy rule keeps");
+                }
+            };
+    // One leaves and comes back with a new engine, one changes the buffer of its device: the other
+    // four hear each other as before, and in the end everyone hears everyone.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["six-leave-" + std::to_string(block)] = [block] {
+            const std::string b = "six-leave " + std::to_string(block) + ": ";
+            auto s = build(6, 1);  // participant 6 is participant 5 come back
+            s->block = block; s->lead = block == 256 ? 2 : block == 128 ? 3 : 4; s->aooMs = block == 256 ? 10 : 5;
+            s->wakeTimes = true;
+            s->seconds = 30;
+            s->adapt = true;
+            s->stallMs = 5000;
+            s->sizes.assign(7, {block});
+            for (auto& q : s->p) { q.rec.supplyHoldMs = 500; q.rec.conceal = q.rec.skipStall = q.sinc = true; }
+            make(*s, 5);
+            mesh(*s, 6);
+            s->p[6].recoverAt = -1;
+            int step = 0;
+            bool added[5]{};
+            double back = 0;
+            U gaps[4]{};
+            const auto count = [](const Sim& m, std::size_t i) { U n = 0; for (unsigned k = 0; k < 5; ++k) if (others(6, i)[k] < 4) n += m.p[i].eng->peerStats(k).gaps; return n; };
+            s->event = [&](double t, Sim& m) {
+                if (step == 0 && t >= 11) { ++step; for (std::size_t i = 0; i < 4; ++i) gaps[i] = count(m, i); }
+                if (step == 1 && t >= 12) { ++step; for (std::size_t i = 0; i < 5; ++i) expect(m.p[i].eng->removePeer(m.slotOf[i][5]), b + "removed"); m.p[5].eng->close(); m.p[5].opened = false; }
+                if (step == 2 && t >= 14) {
+                    bool all = true;
+                    for (std::size_t i = 0; i < 5; ++i) {
+                        auto& e = *m.p[i].eng;
+                        if (!added[i] && e.peerState(unsigned(m.slotOf[i][5])) == PeerState::vacant) {
+                            added[i] = true;
+                            expect(e.addPeer(*m.p[6].eng, 6) == m.slotOf[i][5], b + "back in the same slot");
+                            expect(m.p[6].eng->addPeer(e, i + 1) >= 0, b + "knows the others");
+                        }
+                        all = all && added[i];
+                    }
+                    if (all) { ++step; back = t; m.p[6].recoverAt = t + 1; }
+                }
+                if (step == 3 && t >= 18) { ++step; m.p[4].eng->close(); m.p[4].opened = false; m.p[4].dev->sizes = {2 * block}; }
+                if (step == 4 && t >= 19) { ++step; expect(m.open(4), b + "opened again"); }
+                if (step == 5 && t >= 21) { ++step; m.p[4].press(); }
+            };
+            run(*s, {0, 1, 2, 3, 4, 5, 6});
+            std::printf("INFO %sback after %.2f s\n", b.c_str(), back - 12);
+            expect(step == 6, b + "all of it happened");
+            for (std::size_t i = 0; i < 4; ++i) {
+                const std::string n = b + "p" + std::to_string(i) + ": ";
+                expect(count(*s, i) == gaps[i] && s->p[i].eng->session().outputOpen(), n + "the other three are never interrupted, the output stays open");
+                const std::vector<std::size_t> stay = [&] { std::vector<std::size_t> v; for (std::size_t j = 0; j < 4; ++j) if (j != i) v.push_back(j); return v; }();
+                auto before = stay, after = stay;
+                before.insert(before.end(), {4, 5}); after.insert(after.end(), {4, 6});  // they sound, too
+                const auto was = analyse(*s, i, before, sec(9), sec(10.9)), now = analyse(*s, i, after, sec(24), sec(29));
+                for (std::size_t k = 0; k < 3; ++k) expect(clean(was.src[k]) && clean(now.src[k]) && now.src[k].lag == was.src[k].lag, n + "at the delay they had");
+            }
+            for (const std::size_t i : {0u, 1u, 2u, 3u, 4u, 6u}) {
+                std::vector<std::size_t> who;
+                for (const std::size_t j : {0u, 1u, 2u, 3u, 4u, 6u}) if (j != i) who.push_back(j);
+                const auto a = analyse(*s, i, who, sec(24), sec(29));
+                std::printf("INFO %sp%zu hears", b.c_str(), i);
+                bool all = true;
+                for (std::size_t k = 0; k < who.size(); ++k) { all = all && clean(a.src[k]); std::printf(" p%zu at %.1f ms", who[k], double(a.src[k].lag) / 48); }
+                std::printf("\n");
+                expect(all && s->p[i].dev->overCeiling == 0 && s->p[i].dev->nonFinite == 0, b + "in the end p" + std::to_string(i) + " hears all five");
+            }
+        };
     // BL-048: the sender's device stands still at `at` for `ms`: that sound never was, nothing of it comes
     // late. `before`: a pause of the line that made the listener's reserve grow.
     struct NeverRun { std::vector<double> delay; U times{}, frames{}; bool clean{true}, locked{}; };
@@ -9527,33 +9824,44 @@ int main(int argc, char** argv) {
     // BL-048: ten minutes of playing with a line and devices that fail now and then, not all the
     // time, then ten that are calm. The product candidate never locks, and what the bad moments
     // left of delay is gone in the end, whoever's clock is faster.
-    for (const unsigned block : {256u, 128u, 64u})
-        tests["session-" + std::to_string(block)] = [candidateRun, block] {
+    for (const auto& [n, block] : {std::pair<unsigned, unsigned>{2, 256}, {2, 128}, {2, 64}, {6, 256}, {6, 128}})  // six: BL-054
+        tests[(n == 6 ? "session-six-" : "session-") + std::to_string(block)] = [candidateRun, n = n, block = block] {
             constexpr double seconds = 1200;
             const double until = std::exchange(Path::until, 600.0);
             const Trouble f{"session", 3, 0.001, 0, 0, 0, 0, 100, 40, 0, 0, 0, 0, 250, 40, 40, -20};
-            const auto r = candidateRun(block, f, 1, whole & ~unsigned(stereos | sincs), 2, false, seconds);
+            const auto r = candidateRun(block, f, 1, whole & ~unsigned(stereos | sincs), n, false, seconds);
             Path::until = until;
             U times = 0;
+            // Where a stream begins is a matter of phase: at 256 up to two blocks apart
+            // (docs/LATENCY_B1.md 2). One that broke off begins anew, so among six it may end
+            // where any of the thirty began, too.
+            double starts = 0;
+            struct End { std::string way; double first, last; };
+            std::vector<End> ends;
             for (std::size_t i = 0; i < r.side.size(); ++i) {
                 const auto& x = r.side[i];
-                const std::string n = "session " + std::to_string(block) + ", p" + std::to_string(i) + ": ";
-                std::vector<double> expUs(1, -1), delay;
+                const auto me = i / (n - 1), from = i % (n - 1);
+                const auto who = others(n, me);
+                const std::string m = "session " + std::to_string(block) + ", " + std::to_string(n) + " play, p" + std::to_string(me) + " hears p" + std::to_string(who[from]) + ": ";
+                std::vector<double> expUs(who.size(), -1), delay;
                 bool whole = true;
                 for (const double t : {10.5, 60., 120., 180., 240., 300., 360., 420., 480., 540., 600., 660., 720., 780., 840., 900., 960., 1020., 1080., 1140., seconds - 0.5}) {
-                    const auto w = windowDelay(*r.s, i, others(2, i), sec(t - 2), sec(t), expUs)[0];
+                    const auto w = windowDelay(*r.s, me, who, sec(t - 2), sec(t), expUs)[from];
                     whole = whole && w.found && (t < 700 || w.failed == 0);
                     delay.push_back(w.delayMs);
                 }
-                std::printf("INFO %sout %llu times, %.0f ms, longest %.1f; delay", n.c_str(), (unsigned long long)x.times, double(x.out) / 48, double(x.longest) / 48);
+                std::printf("INFO %sout %llu times, %.0f ms, longest %.1f; delay", m.c_str(), (unsigned long long)x.times, double(x.out) / 48, double(x.longest) / 48);
                 for (const double d : delay) std::printf(" %.1f", d);
-                std::printf(" ms\n");
+                const auto& p = r.s->p[me].eng->peerStats(unsigned(from));
+                std::printf(" ms; in reserve %llu blocks, goal of the queue %llu, streams begun %llu\n", (unsigned long long)x.extra, (unsigned long long)p.occRef, (unsigned long long)p.gaps + 1);
                 times += x.times;
-                expect(x.ends == 0 && x.lasting == 0 && x.falseGaps == 0 && x.over == 0, n + "never locked, no interruption with data at hand, within the ceiling");
-                expect(whole, n + "heard all the time, and whole once the line is calm");
-                expect(delay.back() <= delay.front() + block / 48.0, n + "nothing of it stays as delay: within a block of the start");
+                expect(x.ends == 0 && x.lasting == 0 && x.falseGaps == 0 && x.over == 0, m + "never locked, no interruption with data at hand, within the ceiling");
+                expect(whole, m + "heard all the time, and whole once the line is calm");
+                starts = std::max(starts, delay.front());
+                ends.push_back({m, delay.front(), delay.back()});
             }
-            expect(times >= 2, "session " + std::to_string(block) + ": the faults do interrupt the sound");
+            for (const auto& e : ends) expect(e.last <= std::max(e.first + block / 48.0, n > 2 ? starts : 0), e.way + "nothing of it stays as delay: within a block of the start");
+            expect(times >= n, "session " + std::to_string(block) + ": the faults do interrupt the sound");
         };
     // BL-048: a whole session. Research, not in CTest: B block, N participants, P parts, SEC s; a line that
     // is good most of the time (J ms of jitter, LOSS) and holds everything up every PE s for up to PM ms;
@@ -9766,11 +10074,11 @@ int main(int argc, char** argv) {
     // BL-049 (docs/LOUDNESS_BL049.md): four play, each at a level that is fine alone (peak
     // 0.45); together they are above the ceiling. The same session at an eighth of the level is
     // what it should sound like. `line`: the line of one breaks off and loses packets, two only.
-    for (const unsigned block : {256u, 128u, 64u})
-        tests["loud-" + std::to_string(block)] = [block] {
-            const std::string n = "loud " + std::to_string(block) + ": ";
-            const auto go = [block](double level, bool limiter, bool line) {
-                auto s = build(line ? 2 : 4);
+    for (const auto& [play, block] : {std::pair<unsigned, unsigned>{4, 256}, {4, 128}, {4, 64}, {6, 256}, {6, 128}})  // six: BL-054
+        tests[(play == 6 ? "loud-six-" : "loud-") + std::to_string(block)] = [play = play, block = block] {
+            const std::string n = "loud " + std::to_string(block) + (play == 6 ? ", six: " : ": ");
+            const auto go = [play, block](double level, bool limiter, bool line) {
+                auto s = build(line ? 2 : play);
                 s->block = block; s->lead = block == 256 ? 2 : block == 128 ? 3 : 4; s->aooMs = block == 256 ? 10 : 5;
                 s->noRef = true;
                 s->seconds = 18;
@@ -9790,13 +10098,17 @@ int main(int argc, char** argv) {
                         if (i == 1) return float(level * 0.45 * std::exp(-beat / 0.4) * std::sin(w * 55 * t));
                         if (i == 2) return float(level * 0.15 * (std::sin(w * 220 * t) + std::sin(w * 277.2 * t) + std::sin(w * 329.6 * t)));
                         if (i == 3) return float(level * 0.45 * std::exp(-beat / 0.06) * std::sin(w * 90 * beat));
+                        if (i == 4) return float(level * 0.45 * std::sin(w * 440 * t));
+                        if (i == 5) return float(level * 0.3 * (std::sin(w * 110 * t) + 0.5 * std::sin(w * 165 * t)));
                         return 0.f;
                     };
                 if (line) s->p[1].dev->gen = [level](U k) { return float(level * 0.9 * std::sin(6.283185307179586 * std::fmod(220 * double(k) / 48000, 1.0))); };
                 mesh(*s, unsigned(s->p.size()));
                 double most = 0;
                 s->event = [&](double t, Sim& m) { if (t > 10) most = std::max(most, m.p[0].eng->summary().overDb); };
-                run(*s, line ? std::vector<std::size_t>{0, 1} : std::vector<std::size_t>{0, 1, 2, 3});
+                std::vector<std::size_t> all(s->p.size());
+                std::iota(all.begin(), all.end(), std::size_t(0));
+                run(*s, all);
                 s->event = nullptr;
                 return std::make_pair(std::move(s), most);
             };

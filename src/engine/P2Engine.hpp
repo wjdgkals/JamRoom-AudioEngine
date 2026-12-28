@@ -2288,6 +2288,8 @@ private:
         // (-1: none lent), ticks until it is that again, and how many that takes (0: 160 s).
         double occLower{-1};
         U occLent{}, occLend{};
+        double occHigh{}, occHighWas{};  // while occLower >= 0: the most queued (occF) in these lendLookSec and in those before
+        U occHighN{};
         double occStop{};    // mode 4: where the drain going on ends (the goal, or what was queued before blocks were handed back)
         unsigned occStreams{};  // mode 4: the sender's stream the goal belongs to
         // Mode 5, the headroom (frames): when the last block queued after the
@@ -2363,6 +2365,7 @@ private:
     };
     static constexpr std::size_t heldCapacity = 1024;
     static constexpr U slackPollUs = 200;
+    static constexpr double lendLookSec = 5;  // BL-054, occHigh
     static constexpr double followSec = 20;  // AOO's time filter after a change of the tag rate (Occupancy)
 
     // Tag rate: the fitted device rate, or the nominal one (comparison mode).
@@ -3962,6 +3965,8 @@ private:
                     sl.occLower = sl.occGoal;
                     if (!sl.occLend) sl.occLend = std::max<U>(1, U(O.lendSec * tps));
                     sl.occLent = sl.occLend;
+                    sl.occHigh = sl.occHighWas = sl.occF;
+                    sl.occHighN = 0;
                 }
                 sl.occGoal = std::max(sl.occGoal, sl.occF);
             }
@@ -3971,8 +3976,17 @@ private:
             // the hold (D-076): else nobody makes up for it, or the next such moment locks.
             if (sl.occLower >= 0) {
                 // From what is queued on the whole, not from the goal: what is still being
-                // drained would hide that it was needed.
-                if (occ - (std::max(sl.occF, sl.occGoal) - sl.occLower) < B / 2) sl.occLent = sl.occLend;
+                // drained would hide that it was needed. The most of the last seconds, or a late
+                // moment would hide itself. BL-054: and not from the goal when less is queued
+                // for good, because the sender's device stood still and what was queued bridged
+                // that. It would look needed for ever, and the delay grow up to it again.
+                if (double(++sl.occHighN) >= lendLookSec * tps) {
+                    sl.occHighWas = std::exchange(sl.occHigh, sl.occF);
+                    sl.occHighN = 0;
+                }
+                sl.occHigh = std::max(sl.occHigh, sl.occF);
+                const double whole = std::max(sl.occHigh, sl.occHighWas);
+                if (occ - std::max(0.0, whole - sl.occLower) < B / 2) sl.occLent = sl.occLend;
                 else if (!--sl.occLent) {
                     sl.occGoal = std::exchange(sl.occLower, -1);
                     sl.occLend = std::min(2 * sl.occLend, std::max<U>(1, U(8 * O.lendSec * tps)));  // should it be needed again

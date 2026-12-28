@@ -289,6 +289,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               repeat-same-256 repeat-same-128 repeat-same-64 repeat-stop repeat-back-256 repeat-back-128 repeat-back-64 repeat-answers repeat-stall repeat-options-256 repeat-options-128 repeat-options-64 repeat-parts  # BL-050
               repeat-auto-loss-256 repeat-auto-loss-128 repeat-auto-loss-64 repeat-auto-narrow-256 repeat-auto-narrow-128 repeat-auto-narrow-64
               repeat-auto-narrow-256-queue repeat-auto-narrow-128-queue repeat-auto-narrow-64-queue repeat-auto-options repeat-auto-stop repeat-auto-four repeat-auto-spike repeat-auto-device repeat-auto-both repeat-auto-leave  # BL-051
+              six-256 six-128 six-64 six-mixed-256 six-mixed-128 six-mixed-64 six-mixed-256-options six-mixed-128-options six-mixed-64-options
+              six-leave-256 six-leave-128 six-leave-64 repeat-auto-six-256 repeat-auto-six-128 loud-six-256 loud-six-128  # BL-054
               mixed-wireless-256 mixed-wireless-128 mixed-wireless-64 mixed-lossy-256 mixed-lossy-128 mixed-lossy-64  # BL-024
               mixed-busy-256 mixed-busy-128 mixed-busy-64 mixed-everything-256 mixed-everything-128 mixed-everything-64
               mixed-other-256 mixed-other-128 mixed-other-64 mixed-repeat
@@ -322,7 +324,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               again-lost-128 again-lost-64 again-lost-uneven again-lost-extra again-calm  # BL-043
               margin-drain-256 margin-drain-128 margin-drain-64  # BL-044
               goal-gap-256 goal-gap-128 goal-gap-128-slow goal-gap-64 band-256 band-128 band-64  # BL-046
-              goal-lent goal-lent-used goal-lent-again goal-lent-backlog  # BL-047
+              goal-lent goal-lent-used goal-lent-again goal-lent-backlog goal-lent-stood  # BL-047, BL-054
               never-256 never-128 never-64 never-larger never-paced never-holds never-from)  # BL-048
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
@@ -355,7 +357,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     set_tests_properties(engine_quality PROPERTIES TIMEOUT 1800 LABELS engine)
     add_test(NAME engine_clock_hour COMMAND mdev clock-hour)  # one hour of virtual time (~20 min)
     set_tests_properties(engine_clock_hour PROPERTIES TIMEOUT 7200 LABELS "engine;long")
-    foreach(s 256 128 64)  # BL-048: 20 minutes of virtual time each (~1 min)
+    foreach(s 256 128 64 six-256 six-128)  # BL-048, BL-054: 20 minutes of virtual time each (~1 min; six: ~10 min, 6 GB)
         add_test(NAME engine_session_${s} COMMAND mdev session-${s})
         set_tests_properties(engine_session_${s} PROPERTIES TIMEOUT 7200 LABELS "engine;long")
     endforeach()
