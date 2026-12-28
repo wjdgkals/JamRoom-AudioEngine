@@ -65,6 +65,12 @@ engine.setThreadInit(EngineHost::threadInit); // start() 전에
 
 켜면 운영체제에 소리 패킷을 먼저 보내 달라고 요청한다. 앱이 더 할 일은 없다. 결과는 `P2Engine::priority()`로 본다. 거부되어도 소리에는 영향이 없다. Windows에서는 엔진 객체를 없앨 때 하던 요청이 끝나기를 기다리므로 오래 걸릴 수 있다(`docs/PRIORITY_BL052.md`).
 
+### 내 입력: `input()`
+
+- `setGain(0..4)`: 보내는 크기. 연주 중에 바꿔도 된다(10 ms 동안 이어진다).
+- `setMute(true/false)`: 음소거는 바로 끊고, 풀 때는 10 ms 동안 커진다. 틱 없이 음소거하려면 `setGain(0)` 뒤 20 ms쯤 지나 음소거한다.
+- `setMonitor(켬, 0..1)`: 내 소리를 내 출력에 섞는다. 기본 꺼짐.
+
 ### 상태 요약: `summary()`
 
 값 하나에 지금 상태와 사용자가 할 일이 들어 있다. 읽기만 하며 소리에 영향을 주지 않는다. 여러 값을 차례로 읽으므로 콜백 한 번 정도는 서로 어긋날 수 있다. 화면에는 잠깐(예: 0.25초) 유지된 상태만 보이는 것이 좋다.
@@ -88,6 +94,7 @@ engine.setThreadInit(EngineHost::threadInit); // start() 전에
 - `lead`: 설정한 리드(`set`), 쓰는 리드(`used`), 더한 지연(`addedMs`), 이유(`why`). `callback`이면 장치 버퍼 때문에, `varying`이면 지난번에 실제로 온 콜백에 맞춘 것이다. `enough`는 이번에 연 뒤 실제로 온 콜백에 필요한 값이다. DAW처럼 알린 값과 실제가 다르면 `used`와 다를 수 있다. 첫 Recover 전, 연 지 0.5초쯤 뒤에 다르면 `restart()`를 한 번 부르는 것이 좋다.
 - `callbackTooLong`: 매 콜백의 끝이 비거나 빌 위험이 있다. `output`은 `open`이고 끊김으로도 세지 않으므로 따로 알려야 한다. Recover로는 낫지 않는다. 자동 보정이 켜져 있으면 콜백 크기가 섞여 온 경우다. `restart()`하면 `leadNeeded`로 열린다(출력은 다시 잠긴다). `leadNeeded`가 0이면 리드로는 안 된다. `output`이 `closed`이면 그 이유로 열지 않은 것이다(`docs/CALLBACK_BL041.md`).
 - `overDb`: 참가자들의 합이 최근 1–2초에 출력 천장(0.5)을 최대 몇 dB 넘었는지. 0보다 크면 소리가 찌그러졌거나(기본) 잠깐 줄었다(`P2Config::limiter`). 끊김이 아니므로 다른 값에는 나타나지 않는다. 참가자 음량(`submitMix`의 gain)을 그만큼 낮추도록 안내한다(`docs/LOUDNESS_BL049.md`).
+- `inputDb`, `inputFull`, `inputOverDb`: 최근 1–2초의 내 입력 크기, 장치에서 잘렸을 가능성, 앱의 입력 크기 때문에 잘린 정도(dB). 상대에게 찌그러져 들리므로 알려야 한다. 할 일은 서로 다르다(`docs/INPUT_BL053.md` 3절).
 
 참가자마다 `peers[슬롯]`:
 

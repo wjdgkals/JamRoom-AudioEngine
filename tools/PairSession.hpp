@@ -592,6 +592,10 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     }
     log.line("PAIR summary quality %s latency_ms=%s\n", playing::soundText(heard, breaks, rate).c_str(), lat.heard.ms.empty() ? "not_measured" : playing::number(mine, 2).c_str());
     log.line("PAIR summary quality_output %s %s cpu_pct=%.1f cpu_of=this_program (from the first r on, while neither side had ended it)\n", playing::ticksText(metered.meter(), rate).c_str(), playing::loudText(e.session(), rate).c_str(), cpuPct);
+    {   // BL-053: of the whole run
+        const auto& in = e.input().probe;
+        log.line("PAIR summary input full_scale_ms=%.1f cut_by_gain_ms=%.1f (own input, all channels, since the program started: the first: turn the interface down, the second: the gain)\n", double(in.clipIn.load()) * toMs, double(in.clipOut.load()) * toMs);
+    }
     v.ran = !link.self();
     v.contact = s.contact;
     v.ends = std::accumulate(std::begin(ends), std::end(ends), U(0));

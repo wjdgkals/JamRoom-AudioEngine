@@ -9845,6 +9845,64 @@ int main(int argc, char** argv) {
             expect(p0.gaps > 0 && p0.gaps == p1.gaps && p0.framesZeroed > 0 && p0.framesZeroed == p1.framesZeroed && p0.framesConcealed == p1.framesConcealed && plain->p[0].own.outages.size() == soft->p[0].own.outages.size(), n + "a bad line: the same interruptions");
             expect(apart == 0 && louder == 0 && soft->p[0].dev->overCeiling == 0 && xDb > 5 && yDb > 5, n + "a bad line: silent when it was, never louder than cut");
         };
+    // BL-053 (docs/INPUT_BL053.md): what the listener hears while the player changes the own
+    // input gain, mutes and unmutes it. No tick but the one of the mute itself, which stays
+    // immediate; everything else as without it. And what the player's app is told.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["input-" + std::to_string(block)] = [block] {
+            const std::string n = "input " + std::to_string(block) + ": ";
+            struct Level { double db{}, over{}; bool full{}; };
+            const auto go = [block](bool touch, std::map<int, Level>* say) {
+                auto s = build(2);
+                s->block = block; s->lead = block == 256 ? 2 : block == 128 ? 3 : 4; s->aooMs = block == 256 ? 10 : 5;
+                s->noRef = true;
+                s->seconds = 16;
+                s->sizes.assign(2, {block});
+                make(*s, 1);
+                for (auto& q : s->p) q.dev->gen = [](U k) { return float(0.2 * std::cos(6.283185307179586 * std::fmod(220 * double(k) / 48000, 1.0))); };
+                mesh(*s, 2);
+                int k = 0, at = 6;
+                s->event = [&](double t, Sim& m) {
+                    auto& in = m.p[1].eng->input();
+                    if (touch) {
+                        if (k == 0 && t >= 6.0) { ++k; in.setGain(2.f); }
+                        if (k == 1 && t >= 7.5) { ++k; in.setGain(0.25f); }
+                        if (k == 2 && t >= 9.0) { ++k; in.setGain(1.f); }
+                        if (k == 3 && t >= 10.0) { ++k; in.setMute(true); }
+                        if (k == 4 && t >= 11.0) { ++k; in.setMute(false); }
+                        if (k == 5 && t >= 12.0) { ++k; in.setGain(4.f); m.p[1].dev->gen = [](U i) { return float(0.4 * std::cos(6.283185307179586 * std::fmod(220 * double(i) / 48000, 1.0))); }; }
+                        if (k == 6 && t >= 14.0) { ++k; in.setGain(0.1f); m.p[1].dev->gen = [](U i) { return float(std::cos(6.283185307179586 * std::fmod(220 * double(i) / 48000, 1.0))); }; }
+                    }
+                    if (say && t >= at) { const auto x = m.p[1].eng->summary(); (*say)[at++] = {x.inputDb, x.inputOverDb, x.inputFull}; }
+                };
+                run(*s, {0, 1});
+                s->event = nullptr;
+                return s;
+            };
+            std::map<int, Level> say;
+            const auto plain = go(false, nullptr), s = go(true, &say);
+            const auto &x = s->p[0].dev->left, &y = plain->p[0].dev->left;
+            const auto bend = [&](double from, double to) {
+                double most = 0;
+                for (U i = sec(from); i < sec(to); ++i) most = std::max(most, std::fabs(double(x[i + 1]) - 2.0 * x[i] + x[i - 1]));
+                return most;
+            };
+            const auto same = [&](double from, double to) { for (U i = sec(from); i < sec(to); ++i) if (x[i] != y[i]) return false; return true; };
+            const double w = 6.283185307179586 * 220 / 48000, most = 0.4 * w * w + 2.5 * 0.4 / 480 + 3.0 / 32768;  // the tone, a change over 10 ms, 16 bits
+            const double steps = bend(5, 9.9), back = bend(10.9, 11.9);
+            std::printf("INFO %sbend heard: gain %.4f, mute off %.4f (a clean change: at most %.4f), mute on %.4f\n", n.c_str(), steps, back, most, bend(9.9, 10.9));
+            expect(steps <= most && back <= most, n + "no tick at a new gain, nor when unmuted");
+            expect(same(5, 6) && same(9.5, 10) && same(11.5, 12), n + "every sample as without it, before and after");
+            bool silent = true;
+            for (U i = sec(10.3); i < sec(10.95); ++i) silent = silent && x[i] == 0;
+            expect(silent, n + "muted: silent");
+            expect(s->p[0].eng->peerStats(0).gaps == plain->p[0].eng->peerStats(0).gaps && s->p[0].own.outages.size() == plain->p[0].own.outages.size(), n + "no interruption by it");
+            const auto says = [&](int t, double db, double over, bool full) { const auto& a = say[t]; return std::fabs(a.db - db) < 0.1 && std::fabs(a.over - over) < 0.1 && a.full == full; };
+            expect(says(6, -13.98, 0, false) && says(11, -13.98, 0, false), n + "the summary: the input's level, also muted");
+            expect(says(13, -7.96, 4.08, false), n + "the summary: the own gain is too much, by how much");
+            expect(say[15].full && std::fabs(say[15].db) < 0.1, n + "the summary: the converter is at its end");
+            for (const auto* q : {s.get(), plain.get()}) expect(q->p[0].dev->overCeiling == 0 && q->p[0].dev->nonFinite == 0, n + "within the ceiling");
+        };
     // Research, not in CTest: B block. What each part of it does.
     tests["candidate-parts"] = [candidateRun] {
         const unsigned block = unsigned(std::atoi(std::getenv("B")));

@@ -1454,6 +1454,15 @@ struct EngineSummary {
     // P2Config::limiter that is cut off and sounds distorted; with it they
     // are turned down for the moment. Turning them down by this much avoids both.
     double overDb{};
+    // BL-053: the own input in the last second or two, also while nothing is
+    // sent or it is muted. inputDb: its loudest sample as the device delivered it (dB of full
+    // scale, inputNone: none at all). inputFull: that reached full scale, so
+    // the converter most likely cut it off: only the knob on the interface (or
+    // the DAW) helps. inputOverDb: how far InputPath::setGain takes it above
+    // full scale, where it is cut off: lower that gain by as much. 0: not.
+    static constexpr double inputNone = -120;
+    double inputDb{inputNone}, inputOverDb{};
+    bool inputFull{};
     bool sending{};                  // own sound goes out
     SendOff sendOff{SendOff::start}; // !sending: why
     std::array<Peer, packetSources> peers{};  // by slot
@@ -1853,6 +1862,12 @@ public:
             return r;
         }
         r.ownerLost = state == DeviceState::open && !session_.owned();
+        if (calls) {
+            const auto in = input_.recent();
+            r.inputDb = in.peak > 0 ? std::max(EngineSummary::inputNone, 20 * std::log10(double(in.peak))) : EngineSummary::inputNone;
+            r.inputFull = in.full;
+            r.inputOverDb = in.out > 1 ? 20 * std::log10(double(in.out)) : 0;
+        }
         if (const U largest = biggest_.load(std::memory_order_relaxed)) {  // 0: not called yet
             const unsigned lead = leadHere(largest, callbackGcd_.load(std::memory_order_relaxed), rate_);
             r.callbackTooLong = !lead || lead_.used < lead;
@@ -1966,6 +1981,7 @@ public:
                     if (by > stats_.txLateMaxUs.load(std::memory_order_relaxed)) stats_.txLateMaxUs.store(by, std::memory_order_relaxed);
                     stats_.txLateSent.fetch_add(on, std::memory_order_relaxed);
                 }
+                if (!on) input_.discarded();
                 for (int c = 0; !on && c < 1 + two; ++c) std::fill(in[c], in[c] + cfg_.block, 0.f);
                 stats_.txLate.fetch_add(late, std::memory_order_relaxed);
                 stats_.txZero.fetch_add(!on, std::memory_order_relaxed);
@@ -4133,6 +4149,7 @@ private:
     void capture(const float* const* ins, int ch, std::size_t n) noexcept {
         if (!ins || !n) {  // DeviceSession's "not captured" marker: no frames this callback
             stats_.captureDropped.fetch_add(1, std::memory_order_relaxed);
+            input_.capture(nullptr, 0, 0);  // or the monitor would play the last one's again
             return;
         }
         input_.capture(ins, ch, n);

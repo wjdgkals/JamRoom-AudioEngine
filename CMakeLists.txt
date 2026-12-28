@@ -142,6 +142,12 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     foreach(s selection negotiation locked faults handoff final_gate 128 256 status)
         add_test(NAME session_${s} COMMAND device_session ${s})
     endforeach()
+    # BL-053: the own input's level, its start and what an app is told of it.
+    add_executable(device_input tests/device/input_test.cpp)
+    target_link_libraries(device_input PRIVATE jae_device)
+    foreach(s gain start monitor exact again uncaptured level)
+        add_test(NAME input_${s} COMMAND device_input ${s})
+    endforeach()
     # PcmFeed (test-only helper) exercises the session's source gates.
     foreach(s frames variable underrun stale restart gates silence stall threads generation overflow reuse config claim)
         add_test(NAME session_feed_${s} COMMAND device_session feed_${s})
@@ -309,6 +315,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               summary-256 summary-128 summary-64 summary-device-256 summary-device-128 summary-device-64
               summary-waiting-256 summary-waiting-128 summary-waiting-64  # BL-023
               loud-256 loud-128 loud-64  # BL-049
+              input-256 input-128 input-64  # BL-053
               candidate-256 candidate-128 candidate-64  # BL-023
               stream-again-256 stream-again-128 stream-again-64
               stream-again-rough-256 stream-again-rough-128 stream-again-rough-64 account-blocks  # BL-042
