@@ -272,6 +272,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               resend-order resend-two resend-mix-256-10 resend-mix-128-5 resend-mix-64-5 resend-mix-64-10 resend-same resend-three  # BL-029
               resend-load-256-10 resend-load-128-10 resend-load-64-5 resend-load-64-10 resend-follows resend-zeros resend-spell resend-again resend-needless
               resend-options-256 resend-options-128 resend-options-64 resend-buffer  # APR-005
+              repeat-loss-256-10 repeat-loss-128-5 repeat-loss-128-10 repeat-loss-64-5 repeat-loss-64-10
+              repeat-same-256 repeat-same-128 repeat-same-64 repeat-stop repeat-back-256 repeat-back-128 repeat-back-64 repeat-answers repeat-stall repeat-options-256 repeat-options-128 repeat-options-64 repeat-parts  # BL-050
               mixed-wireless-256 mixed-wireless-128 mixed-wireless-64 mixed-lossy-256 mixed-lossy-128 mixed-lossy-64  # BL-024
               mixed-busy-256 mixed-busy-128 mixed-busy-64 mixed-everything-256 mixed-everything-128 mixed-everything-64
               mixed-other-256 mixed-other-128 mixed-other-64 mixed-repeat

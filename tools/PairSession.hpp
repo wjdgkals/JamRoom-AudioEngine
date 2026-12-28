@@ -96,7 +96,7 @@ struct Options {
     static const Map& keys() {
         static const Map k{{"peer", ""}, {"port", "47800"}, {"peer_port", ""}, {"seconds", "600"}, {"status_s", "10"}, {"level_db", "-30"},
                            {"input", "ident"}, {"log", ""}, {"block", "256"}, {"lead", "2"}, {"autolead", ""}, {"aoo_ms", ""}, {"occ", ""}, {"adapt", ""},
-                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"skip", ""}, {"stereo", "0"}, {"sinc", "0"}, {"limit", "0"}, {"echo", "0"}, {"legacy", "0"}};
+                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"skip", ""}, {"stereo", "0"}, {"sinc", "0"}, {"limit", "0"}, {"repeat", "0"}, {"echo", "0"}, {"legacy", "0"}};
         return k;
     }
     static bool number(const std::string& s, double lo, double hi, double& v) {
@@ -148,6 +148,8 @@ struct Options {
         cfg.sincResampler = v == 1;  // BL-016
         if (!num("limit", 0, 1, v)) return false;
         cfg.limiter = v == 1;  // BL-049
+        if (!num("repeat", 0, 4, v)) return false;
+        cfg.repeatAfter = unsigned(v);  // BL-050
         if (!num("echo", 0, 1, v)) return false;
         echo = v == 1;
         if (!get("conceal").empty()) { if (!num("conceal", 0, 1, v)) return false; cfg.recovery.conceal = v == 1; }

@@ -53,6 +53,7 @@
 | 점유 보정 모드 | 5 | 유지. 모드 1–4 제거 후보 | 고정 | BL-038의 나쁜 조건을 실측한 뒤, 승인. 그전에는 `occ=3`이 비교와 되돌리기에 필요하다 |
 | `sincResampler` | 꺼짐 | **켬** | 고정 | 청취, 승인(BL-104). 지연 0.15 ms |
 | `limiter` | 꺼짐 | **켬** 후보. 천장을 넘지 않으면 아무것도 바꾸지 않고 지연도 없다(`docs/LOUDNESS_BL049.md`) | 고정 | 악기 청취, 승인(BL-104) |
+| `repeatAfter` | 0 | 유지. 손실이 있는 회선의 후보(1). 보내는 양이 두 배라 회선에 따라 다르다(`docs/REPEAT_BL050.md`) | 설정 또는 정책 | BL-203에서 실제 손실과 대역폭 확인, 승인 |
 | `sendChannels` | 1 | 유지(모노) | 설정(보내는 사람이 고름) | BL-104 |
 | `resetOnResume`, `resetOnArrival`, `resyncBlocks`, `starveBlocks`, `staleArrivals` | 기본값 | 유지 | 고정 | — |
 | `occupancy`의 세부 값, `clockHorizonSec`, `trim*Sec`, `leadSlackMarginUs`, `rxPhase` | 기본값 | 유지 | 진단 | — |

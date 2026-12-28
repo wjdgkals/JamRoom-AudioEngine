@@ -16,7 +16,7 @@ build/p2multi --allow-loopback-and-recover 4 24 fault=gap fault_ms=100   # 4.5.5
 
 ## 2. 시험 목록
 
-2026-12-28 현재 전체 670개(결정적 645, 실시간 21, 장시간 4. Linux, `JAE_BRIDGE_PLUGIN=OFF`, 도구 켬). 표는 묶음별 설명이고, 정확한 목록과 개수는 `ctest --test-dir build -N`(라벨은 `-L`, `-LE`)이 기준이다.
+2026-12-28 현재 전체 688개(결정적 663, 실시간 21, 장시간 4. Linux, `JAE_BRIDGE_PLUGIN=OFF`, 도구 켬). 표는 묶음별 설명이고, 정확한 목록과 개수는 `ctest --test-dir build -N`(라벨은 `-L`, `-LE`)이 기준이다.
 
 | 묶음 | CTest 이름 | 개수 | 장치 | 내용 |
 |---|---|---|---|---|

@@ -180,12 +180,16 @@ public:
     struct Endpoint {
         Port* port{};
         sockaddr_in to{};
+        // BL-050: is shown every datagram that was sent there (null: nobody asked).
+        void (*sent)(void*, const char*, int32_t) noexcept {};
+        void* sentTo{};
     };
     static int32_t reply(void* ctx, const char* bytes, int32_t n) {
         auto& e = *static_cast<Endpoint*>(ctx);
         auto& p = *e.port;
         const int rc = int(::sendto(p.fd_, bytes, n, 0, reinterpret_cast<const sockaddr*>(&e.to), sizeof(e.to)));
         if (rc == n) { ++p.sent; p.sentBytes += std::uint64_t(n); } else ++p.errors;
+        if (e.sent) e.sent(e.sentTo, bytes, n);  // also one the system did not take
         return rc;
     }
     // handle(data, size, sender address)
@@ -836,6 +840,7 @@ struct P2Config {
     // While a missing block is still resendable AOO waits for it, the buffer
     // runs dry, and its underrun recovery then drops the blocks queued behind
     // it; with 0 the missing block becomes one zero block (counted as lost).
+    // A second copy, not asked for: `repeatAfter` below.
     // -2 (default, APR-005, docs/RESEND_BL029.md; before: -1): AOO's default (5) for every
     // buffer, but a missing block with later ones queued behind it is waited
     // for only until the RX tick that needs it (not into the lead as leadSlack
@@ -845,6 +850,17 @@ struct P2Config {
     // known. A run of losses longer than the buffer still interrupts, as with 0.
     // A block is asked for again only while an answer can still come in time.
     int aooResendLimit{-2};
+    // BL-050 (docs/REPEAT_BL050.md, default 0: off): every block is sent once more,
+    // so many blocks (at most 4) after the first time, whether it was lost or not.
+    // A request for a lost block takes a round trip, which on most lines is
+    // more than the buffer holds; this copy does not. The later it is, the longer
+    // the run of losses it outlasts, and the more buffer it needs to be in time.
+    // 1 is the one to use: after an outage 2 is often too late for 2 blocks of buffer.
+    // It doubles what this participant sends: not for a line without room. The
+    // receiver needs no setting, and one that has the block already drops the copy.
+    // Zeros sent for want of approval are not repeated, nor is anything
+    // whose approval has ended meanwhile (Stop, lease).
+    unsigned repeatAfter{0};
     // BL-001 (default on, APR-003): let the lead absorb late data too.
     // RX tick k produces the block the device needs `lead` blocks later, but
     // the tick runs early in that time, so a sender or network stall longer
@@ -1071,7 +1087,7 @@ inline std::string optionsText(const P2Config& c) {
            " slack_peer=" + std::to_string(int(c.slackPerPeer)) + " resend=" + std::to_string(c.aooResendLimit) +
            " conceal=" + std::to_string(int(c.recovery.conceal)) + " adapt=" + c.adaptive.text() + " skip=" + std::to_string(int(c.recovery.skipStall)) +
            " autolead=" + std::to_string(int(c.autoLead)) + " stereo=" + std::to_string(int(c.sendChannels == 2)) + " sinc=" + std::to_string(int(c.sincResampler)) +
-           " limit=" + std::to_string(int(c.limiter));
+           " limit=" + std::to_string(int(c.limiter)) + " repeat=" + std::to_string(c.repeatAfter);
 }
 
 // Lock-free counters: one writer each, read by the owner.
@@ -1085,6 +1101,7 @@ struct P2Stats {
     // BL-019: blocks past the deadline that kept their PCM (txLate counts the
     // zeroed ones), the longest time past the deadline (either kind)
     std::atomic<U> txLateSent{}, txLateMaxUs{};
+    std::atomic<U> txRepeats{}, txRepeatsLate{};  // BL-050: datagrams sent a second time, and not because it was too late
     // RX worker
     std::atomic<U> rxTicks{}, rxPlaying{}, rxLate{}, rxBusy{}, rxOverflow{}, rxWakeLateMaxUs{}, rxNoClock{};
     std::atomic<U> clockSteps{}, clockSkipped{};
@@ -1100,7 +1117,7 @@ struct P2Stats {
                         &txBlocks, &txZero, &txLate, &txEnqueueFail, &txNoClock, &txUnknown, &rxTicks, &rxPlaying, &rxLate,
                         &rxBusy, &rxOverflow, &rxWakeLateMaxUs, &rxNoClock, &clockSteps, &clockSkipped, &rxUnknown,
                         &rxTickMaxUs, &rxTickSumUs, &rxWakeLateTicks, &rxSlackTicks, &rxSlackExpired, &rxSlackMaxUs,
-                        &txLateSent, &txLateMaxUs, &stallSkips, &stallFrames})
+                        &txLateSent, &txLateMaxUs, &txRepeats, &txRepeatsLate, &stallSkips, &stallFrames})
             a->store(0);
         clockMilliPpm.store(INT64_MIN);
         minCallback.store(~U(0));
@@ -1201,6 +1218,7 @@ struct PeerStats {
     // later ones, resent or out of order, in time or not (aooResent and
     // aooReordered: those of them still of use).
     std::atomic<U> resendAsked{}, resendCame{};
+    std::atomic<U> twice{};       // BL-050: datagrams that had come before, byte for byte (dropped)
     std::atomic<U> resendRefused{};  // BL-032: datagrams of this participant that asked for more than is sent again
     std::atomic<U> falseGaps{};   // interruptions (of `gaps`) with a playable block still queued (Shortage::falseUnderrun)
     void reset() {
@@ -1226,6 +1244,7 @@ struct PeerStats {
         for (auto* a : {&extraNow, &extraMax, &waits, &waitBlocks, &waitLost, &extraBack, &waitDropped, &lateDropped, &overrunCut, &resendWaits}) a->store(0);
         resendAsked.store(0);
         resendCame.store(0);
+        twice.store(0);
         resendRefused.store(0);
         margin.reset();
         aheadMin.store(~U(0));
@@ -1467,6 +1486,7 @@ public:
         cfg_.lead = std::max(1u, cfg_.lead);
         lead_.set = lead_.used = cfg_.lead;
         cfg_.sendChannels = std::clamp(cfg_.sendChannels, 1u, 2u);
+        cfg_.repeatAfter = std::min(cfg_.repeatAfter, 4u);
         cfg_.peers = std::clamp<unsigned>(cfg_.peers, 1, unsigned(maxPeers));
         cfg_.recovery.rampFrames = std::min(cfg_.recovery.rampFrames, cfg_.block);
         cfg_.recovery.concealFrames = std::clamp(cfg_.recovery.concealFrames, 1u, Concealer::longest);
@@ -1484,6 +1504,7 @@ public:
         if (cfg_.deviceStallMs) session_.setStallLimit(std::max(100u, cfg_.deviceStallMs) * U(1000));
         session_.setLimiter(cfg_.limiter);
         session_.setSupplyHold(cfg_.recovery.supplyHoldMs, cfg_.recovery.supplyHoldRefill, cfg_.recovery.conceal ? VirtualDevice::maxSupplyFillMs : 0);
+        for (unsigned i = 0; cfg_.repeatAfter && i < cfg_.peers; ++i) (*slots_)[i].copies.at.resize(Copies::most);
         for (auto& sl : *slots_) sl.queue.reset(cfg_.block, adaptive_ ? FrameQueue::slots : FrameQueue::normal, cfg_.recovery.skipStall);
         input_.setInputOpen(true);
         session_.setTimeline(&timeline_);
@@ -1930,7 +1951,13 @@ public:
                 if (!aoo_source_process(src_, send, int32_t(cfg_.block), oscAt(tagNs)))
                     stats_.txEnqueueFail.fetch_add(1, std::memory_order_relaxed);
                 else if (trace_ && on) trace_->log[trace::enqueue].add(trace::nowNs(), input_.lastPullFrame(), 0);
+                copyBlock_ = s;
+                copyToken_ = token;
+                copyAt_ = now;
+                copying_ = cfg_.repeatAfter && on;
                 for (int j = 0; j < 64 && aoo_source_send(src_); ++j) {}
+                copying_ = false;
+                if (cfg_.repeatAfter) repeat(s, now);
                 ++txSent_;
                 ++sentNow;
                 for (unsigned i = 0; i < cfg_.peers; ++i) (*slots_)[i].answers = std::min(answersMax, (*slots_)[i].answers + 2);
@@ -2053,6 +2080,38 @@ private:
     // own rule (aooResendLimit -1) for up to 99 at a time with a buffer of 100 ms.
     static constexpr int answersMax = 128;
     static bool usable(const sockaddr_in& a) noexcept { return a.sin_family == AF_INET && a.sin_port && a.sin_addr.s_addr != htonl(INADDR_ANY); }
+    // BL-050, TX worker: what was sent to one participant and is to be sent
+    // once more, oldest first. Only blocks that went out for the first time: what is sent
+    // again on request is not repeated.
+    struct Copies {
+        static constexpr std::size_t most = 32;  // datagrams; more than 4 blocks of any size
+        struct Copy { static constexpr int32_t room = 1472; U block{}, token{}, at{}; int32_t size{}; std::array<char, std::size_t(room)> bytes{}; };
+        std::vector<Copy> at;  // empty: off
+        std::size_t first{}, n{};
+        const P2Engine* engine{};
+        int32_t newest{-1}, salt{};
+        U newestBlock{};
+        void pop() noexcept { first = (first + 1) % most; --n; }
+        void clear() noexcept { first = n = 0; newest = -1; }
+        void keep(const char* x, int32_t l) noexcept {
+            const Header h = header(x, l);
+            if (!engine->copying_ || h.seq < 0 || l > Copy::room) return;
+            const bool more = h.seq == newest && newestBlock == engine->copyBlock_;  // another part of this block
+            if (h.salt == salt && h.seq <= newest && !more) return;
+            // Not AOO's empty block (its own xrun): behind others it would empty the receiver's queue.
+            if (!more && l < int32_t(std::min(engine->cfg_.block * 2 * engine->cfg_.sendChannels, 512u))) return;
+            salt = h.salt;
+            newest = h.seq;
+            newestBlock = engine->copyBlock_;
+            if (n == most) pop();
+            auto& c = at[(first + n++) % most];
+            c.block = engine->copyBlock_;
+            c.token = engine->copyToken_;
+            c.at = engine->copyAt_;
+            c.size = l;
+            std::memcpy(c.bytes.data(), x, std::size_t(l));
+        }
+    };
     struct Slot {
         // Control word: epoch << 2 | PeerState. Owner writes, release.
         std::atomic<U> ctl{0};
@@ -2072,7 +2131,15 @@ private:
         U txSeen{};
         bool txAdded{};
         int answers{answersMax};  // BL-032
+        Copies copies;            // BL-050
         // RX worker
+        struct Seen { U sum{}, n{~U(0)}; };       // n: requests made by then
+        struct Wanted { int32_t seq{-1}; U n{}; };
+        std::array<Seen, 64> seen{};  // BL-050: the datagrams AOO was given last (digests: of stream and number, too)
+        std::size_t seenN{};
+        std::array<Wanted, 64> wanted{};  // the blocks of this stream asked for last
+        bool copied{};        // this participant sends copies: one has come
+        int32_t backSeq{-1};  // copied: the block a stream returned with after an outage, until the next one
         U k{};           // its next tick (rxK_; behind it only while it waits, slackPerPeer)
         U slackSince{};  // slackPerPeer: tick k has waited for data since (0: not)
         U lookAt{};      // slackPerPeer: when the waiting tick asked to be looked at again
@@ -2851,11 +2918,34 @@ private:
             sl.txAdded = false;
             if (PeerState(c & 3) == PeerState::active) {
                 sl.txEp = {&tx_, sl.peerRx};
+                sl.copies.clear();
+                if (cfg_.repeatAfter) {
+                    sl.copies.engine = this;
+                    sl.txEp.sent = [](void* d, const char* x, int32_t n) noexcept { static_cast<Copies*>(d)->keep(x, n); };
+                    sl.txEp.sentTo = &sl.copies;
+                }
                 sl.txAdded = aoo_source_add_sink(src_, &sl.txEp, 1, Port::reply) != 0;
                 sl.answers = answersMax;
             }
             sl.txSeen = e;
             sl.txAck.store(e, std::memory_order_release);
+        }
+    }
+    // BL-050, TX worker, after block `s` went out: the blocks sent repeatAfter
+    // blocks ago once more, unless their approval has ended (as at the first time)
+    // or this worker was held up meanwhile: they are of no use so late.
+    void repeat(U s, U now) noexcept {
+        const U oldest = (cfg_.repeatAfter + 1) * periodUs() + U(double(biggest_.load(std::memory_order_relaxed)) * 1e6 / (rate_ > 0 ? rate_ : 48000.0));
+        for (unsigned i = 0; i < cfg_.peers; ++i) {
+            auto& sl = (*slots_)[i];
+            auto& c = sl.copies;
+            for (; c.n && c.at[c.first].block + cfg_.repeatAfter <= s; c.pop()) {
+                const auto& d = c.at[c.first];
+                if (!sl.txAdded || !input_.sendAllowed(d.token, now)) continue;
+                if (now > d.at + oldest) { stats_.txRepeatsLate.fetch_add(1, std::memory_order_relaxed); continue; }
+                Port::Endpoint to{&tx_, sl.txEp.to};
+                if (Port::reply(&to, d.bytes.data(), d.size) == d.size) stats_.txRepeats.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     // RX worker: take active slots on, let go of removed ones.
@@ -2879,6 +2969,10 @@ private:
             sl.stereo = false;
             sl.newest = sl.missTo = sl.held = -1;
             sl.saltSet = false;
+            sl.seen.fill({});
+            sl.wanted.fill({});
+            sl.copied = false;
+            sl.backSeq = -1;
             sl.holding = false;
             sl.lagWas = 0;
             sl.asks.fill({});
@@ -2953,6 +3047,11 @@ private:
         const auto seq = number(last);
         return {seq == INT32_MAX ? -1 : seq, number(last - 1), false};  // BL-032: the sink refuses it, too (there is none after it)
     }
+    static U digest(const char* x, int l) noexcept {  // FNV-1a
+        U h = 0xcbf29ce484222325ull;
+        for (int i = 0; i < l; ++i) h = (h ^ U(static_cast<unsigned char>(x[i]))) * 0x100000001b3ull;
+        return h;
+    }
     // ---- 4.5.5e RX worker: stream state
     void publish(Slot& sl, StreamState st) noexcept {
         sl.st = st;
@@ -2966,6 +3065,8 @@ private:
     void newStream(Slot& sl) noexcept {
         sl.newest = sl.missTo = -1;
         sl.asks.fill({});
+        sl.wanted.fill({});
+        sl.backSeq = -1;
         sl.headSet = sl.headNew = false;
         endExtra(sl);
         sl.needSet = sl.marginOut = false;
@@ -2973,7 +3074,26 @@ private:
     }
     void deliver(Slot& sl, const char* x, int l) {
         const auto [seq, salt, format] = header(x, l);
-        bool behind = false;
+        bool behind = false, back = false;
+        // BL-050: a copy of what AOO was given already. Nothing here may count it
+        // as data that came: not as a backlog, a late block or the return of the stream.
+        // Not a block that was asked for: its answers are counted, and teach (APR-005).
+        if (seq >= 0 && sl.saltSet && salt == sl.salt) {
+            const U sum = digest(x, l);
+            U first = ~U(0);  // its first request
+            for (const auto& w : sl.wanted) if (w.seq == seq) first = std::min(first, w.n);
+            // From a peer that sends copies, a part that had come before the
+            // block was asked for is one, no answer.
+            if (first == ~U(0) || sl.copied) {
+                const auto had = std::find_if(sl.seen.begin(), sl.seen.end(), [&](const Slot::Seen& h) { return h.sum == sum && h.n < first; });
+                if (had != sl.seen.end()) {
+                    sl.copied = true;
+                    sl.stats.twice.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                sl.seen[sl.seenN++ % sl.seen.size()] = {sum, sl.askN};
+            }
+        }
         if (seq >= 0) {
             // 4.5.5f fast resync: the first data after an outage, while the
             // device axis is the one the outage began on.
@@ -2982,7 +3102,15 @@ private:
                 sl.resetDone = true;
                 resetSource(sl);
                 sl.stats.arrivalResets.fetch_add(1, std::memory_order_relaxed);
+                back = sl.copied;
+            } else if (sl.backSeq >= 0 && salt == sl.salt) {
+                // BL-050: it returned with a copy, the block sent just before
+                // that being lost: from the copy on, it would play later for good
+                // by as much as copies are late. It starts anew with this block.
+                if (sl.down && seq > sl.backSeq + 1) resetSource(sl);
+                sl.backSeq = -1;
             }
+            if (back) sl.backSeq = seq;
         }
         // BL-042: only of the stream AOO plays. What still comes of the one before
         // it, or comes before its format, AOO refuses: it says nothing here either.
@@ -2990,7 +3118,7 @@ private:
             sl.stats.resendCame.fetch_add(seq <= sl.newest, std::memory_order_relaxed);
             behind = seq <= sl.newest;
             if (!behind) sl.askCredit = std::min(double(askBurst), sl.askCredit + 1.0 / 16);
-            measure(sl, seq);
+            if (!back) measure(sl, seq);  // that one may be a copy, late by design
             if (sl.newest >= 0 && seq > sl.newest + 1) sl.missTo = seq - 1;
             if (seq > sl.newest) {
                 sl.newest = seq;
@@ -3023,7 +3151,7 @@ private:
             newStream(sl);
         }
         if (behind) answered(sl, seq, taken);
-        ++sl.arrived;
+        sl.arrived += !(behind && sl.copied);
         if (streamLog_) sl.lastArrivalUs = clock_.now(clock_.data);
         sl.stats.arrivals.fetch_add(1, std::memory_order_relaxed);
     }
@@ -3053,6 +3181,7 @@ private:
     void asked(Slot& sl, int32_t seq) noexcept {
         sl.stats.resendAsked.fetch_add(1, std::memory_order_relaxed);
         const double at = playAt(sl, seq), left = at - double(lookUs_);
+        sl.wanted[sl.askN % sl.wanted.size()] = {seq, sl.askN};
         sl.asks[sl.askN++ % sl.asks.size()] = {seq, sl.askN, at >= 0, left};
         sl.askCredit -= 1;
         sl.askNow = true;
@@ -4374,6 +4503,8 @@ private:
     FrameQueue::Shape shape_{};
     std::atomic<unsigned> resyncNeed_{1};  // this and aooCapacity_: set at every open, read by any thread
     int32_t resendLimit_{};
+    U copyBlock_{}, copyToken_{}, copyAt_{};  // BL-050, TX worker: what is being sent
+    bool copying_{};
     bool toDeadline_{};  // BL-029: aooResendLimit -2
     bool adaptive_{};    // BL-013 C2
     int askAfter_{};     // C4: JamroomResend::after

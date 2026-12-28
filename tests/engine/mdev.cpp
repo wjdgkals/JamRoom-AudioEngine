@@ -486,6 +486,7 @@ struct Part {
     int inputs{1};         // BL-015: of its device
     bool sinc{};           // BL-016: P2Config::sincResampler
     bool limiter{};        // BL-049: P2Config::limiter
+    int repeat{-1};        // BL-050: P2Config::repeatAfter (-1: default)
     unsigned block{};  // BL-014: its own network block (0: Sim::block)
     double hostPpm{};  // 4.5.5f: this participant's engine clock runs ppm fast against virtual time
     std::vector<float> ref;  // identification signal by its own input frame index
@@ -610,6 +611,8 @@ static void make(Sim& s, unsigned slots) {
         c.sendChannels = q.channels;
         c.sincResampler = q.sinc || std::getenv("MDEV_SINC");
         c.limiter = q.limiter || std::getenv("MDEV_LIMIT");
+        if (const char* e = std::getenv("MDEV_REPEAT")) c.repeatAfter = unsigned(std::atoi(e));
+        if (q.repeat >= 0) c.repeatAfter = unsigned(q.repeat);
         c.lead = s.lead;
         if (s.autoLead >= 0) c.autoLead = s.autoLead != 0;
         if (const char* e = std::getenv("MDEV_AUTOLEAD")) c.autoLead = std::atoi(e) != 0;
@@ -3842,6 +3845,250 @@ int main(int argc, char** argv) {
                 if (c.rtt == 0 && aoo == 10 && block < 256) expect(upTo.lost * 4 < never.lost && upTo.used * 10 >= upTo.came * 9, n + c.name + "most blocks come back in time");
             }
         };
+    // BL-050 (docs/REPEAT_BL050.md): every block once more, some blocks later.
+    struct Twice {
+        unsigned block{128}, lead{3}; int aoo{5}; unsigned repeat{};
+        double loss{}, burstMs{}, rttMs{20}, capacity{}; unsigned n{2};
+        std::function<void(Sim&)> with{};
+    };
+    struct TwiceRun { std::unique_ptr<Sim> s; U lost{}, gaps{}, ends{}, zeroed{}, twice{}, asked{}, sent{}, arrivals{}, blocks{}; double down{}; long lag0{}, lag1{}; bool clean{true}; };
+    const auto twiceRun = [](const Twice& c) {
+        TwiceRun r;
+        r.s = build(c.n);
+        auto& s = *r.s;
+        s.block = c.block; s.lead = c.lead; s.aooMs = c.aoo;
+        s.sizes.assign(c.n, {c.block});
+        s.seconds = 25;
+        s.p[0].rec.supplyHoldMs = 500;
+        for (auto& q : s.p) q.repeat = int(c.repeat);
+        auto f = std::make_unique<FaultPlan>();
+        f->delayUs = U(c.rttMs * 1000);
+        for (unsigned j = 0; j + 1 < c.n; ++j) {
+            if (c.loss > 0) f->rules.push_back({j, 11.0, 21.0, 1, c.loss});
+            if (c.burstMs > 0) for (double t = 11; t < 21; t += 0.25) f->rules.push_back({j, t, t + c.burstMs / 1000, 1, 0});
+        }
+        auto* plan = f.get();
+        s.p[0].fault = std::move(f);
+        if (c.with) c.with(s);
+        make(s, c.n - 1);
+        mesh(s, c.n);
+        const auto read = [&](TwiceRun& x) {
+            const auto& e = *s.p[0].eng;
+            x.lost = x.gaps = x.zeroed = x.twice = x.asked = x.arrivals = 0;
+            for (unsigned i = 0; i + 1 < c.n; ++i) {
+                const auto& p = e.peerStats(i);
+                x.lost += p.aooLost; x.gaps += p.gaps; x.zeroed += p.framesZeroed; x.twice += p.twice; x.asked += p.resendAsked; x.arrivals += p.arrivals;
+            }
+            x.down = double(e.rxPort().receivedBytes);
+        };
+        TwiceRun a, b;
+        int at = 0;
+        s.event = [&](double t, Sim&) {
+            if (at == 0 && t >= 10.9) { at = 1; read(a); if (c.capacity > 0) { plan->perSecond = c.capacity * (c.n - 1) * 48000.0 / c.block; plan->levelAt = vnow; } }
+            if (at == 1 && t >= 21.5) { at = 2; read(b); plan->perSecond = 0; }
+        };
+        std::vector<std::size_t> all(c.n);
+        for (std::size_t i = 0; i < c.n; ++i) all[i] = i;
+        run(s, all);
+        r.lost = b.lost - a.lost; r.gaps = b.gaps - a.gaps; r.zeroed = b.zeroed - a.zeroed; r.twice = b.twice - a.twice; r.asked = b.asked - a.asked;
+        r.arrivals = b.arrivals - a.arrivals; r.down = (b.down - a.down) * 8 / 10600;
+        r.ends = s.p[0].eng->session().outputEndCount(OutputEnd::noReadySources);
+        r.sent = s.p[1].eng->stats().txRepeats;
+        const auto who = others(c.n, 0);
+        r.lag0 = analyse(s, 0, who, sec(9), sec(10.8)).src[0].lag;
+        const auto end = analyse(s, 0, who, sec(22.5), sec(24.5));
+        r.lag1 = end.src[0].lag;
+        for (const auto& x : end.src) r.clean &= clean(x);
+        return r;
+    };
+    const auto twiceLine = [](const std::string& n, const Twice& c, const TwiceRun& r) {
+        std::printf("INFO %srepeat %u: lost %llu (zeros %.1f ms), interruptions %llu, ends %llu, dropped as had %llu, asked %llu, down %.0f kbit/s, lag %ld -> %ld, clean %d\n", n.c_str(), c.repeat,
+                    (unsigned long long)r.lost, double(r.zeroed) / 48, (unsigned long long)r.gaps, (unsigned long long)r.ends, (unsigned long long)r.twice, (unsigned long long)r.asked, r.down, r.lag0,
+                    r.lag1, int(r.clean));
+    };
+    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {128, 3, 10}, {64, 4, 5}, {64, 4, 10}})
+        tests["repeat-loss-" + std::to_string(block) + "-" + std::to_string(aoo)] = [twiceRun, twiceLine, block = block, lead = lead, aoo = aoo] {
+            for (const auto& [loss, burst] : {std::pair<double, double>{0.01, 0}, {0.05, 0}, {0, 3}}) {
+                Twice c{block, lead, aoo, 0, loss, burst};
+                const std::string n = "repeat-loss " + std::to_string(block) + ", " + std::to_string(aoo) + " ms, " + (burst > 0 ? "3 ms lost 4 times a second: " : std::to_string(int(loss * 100)) + " %: ");
+                const auto off = twiceRun(c);
+                twiceLine(n, c, off);
+                for (unsigned k : {1u, 2u}) {  // later copies: `repeat-later`
+                    c.repeat = k;
+                    const auto on = twiceRun(c);
+                    twiceLine(n, c, on);
+                    const std::string m = n + "repeat " + std::to_string(k) + ": ";
+                    // A run of losses as long as the copy is late takes both: 3 ms is 3 blocks of 64.
+                    if (burst > 0) expect(k * block * 1000 < burst * 48000 ? on.lost < off.lost : on.lost == 0, m + "what was lost in a row comes with the copies behind it");
+                    else expect(off.lost >= 15 && on.lost * 8 <= off.lost, m + "at most an eighth of the losses is left, whatever the round trip");
+                    expect(on.gaps <= off.gaps && on.ends == 0 && on.clean, m + "no more interruptions");
+                    expect(on.lag0 == off.lag0 && on.lag1 == off.lag1, m + "the same delay");
+                    expect(on.down < off.down * 2.05, m + "at most twice the data");
+                }
+            }
+        };
+    // Research, not in CTest: copies later than most buffers hold; a line without room for them.
+    tests["repeat-later"] = [twiceRun, twiceLine] {
+        for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {128, 3, 10}, {64, 4, 5}})
+            for (unsigned k = 0; k <= 4; ++k) {
+                const Twice c{block, lead, aoo, k, 0, 5};
+                twiceLine("repeat-later " + std::to_string(block) + ", " + std::to_string(aoo) + " ms, 5 ms lost 4 times a second: ", c, twiceRun(c));
+            }
+    };
+    tests["repeat-narrow"] = [twiceRun, twiceLine] {
+        for (const double room : {2.1, 1.5, 0.95})
+            for (unsigned k : {0u, 2u}) {
+                Twice c{128, 3, 5, k};
+                c.capacity = room;
+                twiceLine("repeat-narrow, room for " + std::to_string(int(room * 100)) + " %: ", c, twiceRun(c));
+            }
+    };
+    // Nothing lost: the copies change nothing at all. The line also stops for
+    // 8 to 60 ms and hands over everything at once, copies among it, once
+    // longer than the buffer: none of them is taken for a backlog or a return.
+    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}})
+        tests["repeat-same-" + std::to_string(block)] = [twiceRun, twiceLine, block = block, lead = lead, aoo = aoo] {
+            for (const bool rough : {false, true})
+                for (const bool adapt : {false, true}) {
+                    Twice c{block, lead, aoo, 0};
+                    c.rttMs = 0;
+                    c.with = [rough, adapt](Sim& s) {
+                        s.adapt = adapt;
+                        if (rough) for (const auto& [at, ms] : {std::pair<double, double>{12, 8}, {14, 25}, {16, 60}, {16.3, 25}}) s.p[0].fault->rules.push_back({0, at, at + ms / 1000, 2, 0});
+                    };
+                    const std::string n = "repeat-same " + std::to_string(block) + (rough ? ", the line stops" : "") + (adapt ? ", adaptive: " : ": ");
+                    const auto off = twiceRun(c);
+                    twiceLine(n, c, off);
+                    for (unsigned k : {1u, 2u, 4u}) {
+                        c.repeat = k;
+                        const auto on = twiceRun(c);
+                        twiceLine(n, c, on);
+                        const auto &p = off.s->p[0].eng->peerStats(0), &q = on.s->p[0].eng->peerStats(0);
+                        expect(on.twice > 1000 && (!rough || off.gaps > 0), n + "copies came, and the stops are felt");
+                        expect(hashOut(*on.s) == hashOut(*off.s), n + "bit-identical output with and without copies");
+                        expect(on.arrivals == off.arrivals && q.staleResets == p.staleResets && q.margin.tooLate == p.margin.tooLate && q.margin.behind == p.margin.behind &&
+                                   on.s->p[0].eng->advisedBlocks(0) == off.s->p[0].eng->advisedBlocks(0),
+                               n + "nothing that is measured changes");
+                    }
+                }
+        };
+    // Stop: no copy of what was said before it. Recover: they go on.
+    tests["repeat-stop"] = [] {
+        for (const unsigned block : {256u, 128u, 64u}) {
+            auto s = build(2);
+            s->block = block; s->lead = 3; s->aooMs = 10; s->noRef = true;
+            s->sizes.assign(2, {block});
+            s->seconds = 16;
+            for (auto& q : s->p) q.repeat = 4;
+            make(*s, 1);
+            mesh(*s, 2);
+            U first = 0, stopped = 0, before = 0;
+            bool did = false, again = false;
+            auto& e = *s->p[1].eng;
+            s->event = [&](double t, Sim& m) {
+                if (!did && t >= 12) {
+                    did = true;
+                    first = e.stats().txRepeats;
+                    (void)e.emergencyStop();
+                }
+                if (!again && t >= 13) { again = true; stopped = e.stats().txRepeats; m.p[1].press(); }
+                if (t < 14) before = e.stats().txRepeats;
+            };
+            run(*s, {0, 1});
+            const std::string n = "repeat-stop " + std::to_string(block) + ": ";
+            std::printf("INFO %ssent again %llu before Stop, %llu until Recover, %llu a second later, %llu at the end\n", n.c_str(), (unsigned long long)first, (unsigned long long)stopped,
+                        (unsigned long long)before, (unsigned long long)e.stats().txRepeats.load());
+            expect(first > 100 && stopped == first, n + "after Stop nothing is sent again");
+            expect(e.stats().txRepeats > before + 48000 / block, n + "after Recover blocks are sent twice again");
+        }
+    };
+    // An outage, and the first block after it is lost as well: the copy that
+    // comes first must not begin the stream, or it plays that much later for good.
+    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}})
+        tests["repeat-back-" + std::to_string(block)] = [twiceRun, twiceLine, block = block, lead = lead, aoo = aoo] {
+            for (const bool more : {false, true}) {  // more: ten outages with random loss after them
+                Twice c{block, lead, aoo, 0};
+                c.rttMs = 0;
+                c.with = [more](Sim& s) {
+                    auto& f = *s.p[0].fault;
+                    for (int i = 0; i < (more ? 10 : 1); ++i) f.rules.push_back({0, 14.0 + i * 0.7, 14.06 + i * 0.7, 1, 0});
+                    if (more) f.rules.push_back({0, 14.0, 21.0, 1, 0.2});
+                    else { f.cutAt = 14060000; f.cutFirst = true; }
+                };
+                const std::string n = "repeat-back " + std::to_string(block) + (more ? ", ten times: " : ": ");
+                const auto off = twiceRun(c);
+                twiceLine(n, c, off);
+                for (unsigned k = 1; k <= 4; ++k) {
+                    c.repeat = k;
+                    const auto on = twiceRun(c);
+                    twiceLine(n, c, on);
+                    const auto &p = off.s->p[0].eng->peerStats(0), &q = on.s->p[0].eng->peerStats(0);
+                    std::printf("INFO %sstale resets %llu -> %llu, advised %d -> %d\n", n.c_str(), (unsigned long long)p.staleResets.load(), (unsigned long long)q.staleResets.load(),
+                                int(off.s->p[0].eng->advisedBlocks(0)), int(on.s->p[0].eng->advisedBlocks(0)));
+                    expect(off.gaps > 0 && on.clean && on.ends == 0 && on.lag1 <= (more ? std::max(off.lag0, off.lag1) : off.lag1) + 2, n + "repeat " + std::to_string(k) + ": no delay stays that was not there without copies (random loss: or before the outages)");
+                    if (!more) expect(q.staleResets <= p.staleResets && on.gaps <= off.gaps, n + "repeat " + std::to_string(k) + ": it comes back at once");
+                }
+            }
+        };
+    // Answers to requests are the same bytes as well, and are not taken for copies.
+    tests["repeat-answers"] = [twiceRun, twiceLine] {
+        Twice c{64, 4, 100, 0, 0.05};
+        c.rttMs = 30;
+        c.with = [](Sim& s) { s.resend = -1; };
+        const auto r = twiceRun(c);
+        twiceLine("repeat-answers: ", c, r);
+        const auto came = r.s->p[0].eng->peerStats(0).resendCame.load();
+        std::printf("INFO repeat-answers: asked %llu, came %llu\n", (unsigned long long)r.asked, (unsigned long long)came);
+        expect(r.asked > 1000 && r.s->p[0].eng->peerStats(0).twice == 0 && came * 10 >= r.asked * 8, "repeat-answers: every answer is counted, also the second to the same block");
+    };
+    // The sender's worker held up: what was to be repeated before is not sent so late.
+    tests["repeat-stall"] = [twiceRun, twiceLine] {
+        for (const unsigned k : {1u, 4u}) {
+            Twice c{128, 3, 5, k};
+            c.with = [](Sim& s) { s.p[1].txStalls = {{15, 15.3}}; };
+            const auto r = twiceRun(c);
+            twiceLine("repeat-stall: ", c, r);
+            const auto late = r.s->p[1].eng->stats().txRepeatsLate.load();
+            std::printf("INFO repeat-stall: %llu not sent\n", (unsigned long long)late);
+            expect(late == k && r.sent > 1000 && r.clean, "repeat-stall: copies from before the stall stay unsent, those after it go out");
+        }
+    };
+    // Together with everything else, and with blocks that take two datagrams.
+    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}})
+        tests["repeat-options-" + std::to_string(block)] = [twiceRun, twiceLine, block = block, lead = lead, aoo = aoo] {
+            const auto everything = [](Sim& s) {
+                s.adapt = true;
+                for (auto& q : s.p) { q.rec.supplyHoldMs = 500; q.rec.conceal = q.rec.skipStall = q.limiter = true; }
+            };
+            const auto uneven = [block](Sim& s) { s.sizes[1] = {block, block / 2, 3 * block / 2}; s.p[1].txStalls = {{13, 13.012}, {17, 17.012}}; };
+            struct { const char* name; unsigned n; std::function<void(Sim&)> with; } const cases[]{
+                {"adaptive, concealment, hold: ", 2, everything}, {"four: ", 4, {}}, {"uneven callbacks, a stalled sender: ", 2, uneven}};
+            for (const auto& x : cases) {
+                Twice c{block, lead, aoo, 0, 0.03};
+                c.n = x.n;
+                c.with = x.with;
+                const std::string n = "repeat-options " + std::to_string(block) + ", " + x.name;
+                const auto off = twiceRun(c);
+                twiceLine(n, c, off);
+                for (unsigned k : {1u, 2u}) {
+                    c.repeat = k;
+                    const auto on = twiceRun(c);
+                    twiceLine(n, c, on);
+                    // A sender that hands over two blocks at once and then none has the second copy late by that much.
+                    const U part = k == 2 && x.name[0] == 'u' ? 1 : 4;
+                    expect(off.lost > 20 && on.lost * part <= off.lost && on.gaps <= off.gaps && on.ends == 0 && on.clean && on.lag1 == off.lag1, n + "repeat " + std::to_string(k) + ": fewer losses, no more interruptions");
+                }
+            }
+        };
+    tests["repeat-parts"] = [twiceRun, twiceLine] {
+        Twice c{512, 3, 20, 0, 0.03};
+        const auto off = twiceRun(c);
+        twiceLine("repeat-parts: ", c, off);
+        c.repeat = 1;
+        const auto on = twiceRun(c);
+        twiceLine("repeat-parts: ", c, on);
+        expect(off.lost > 10 && on.twice > 1000 && on.lost * 4 <= off.lost && on.gaps <= off.gaps && on.ends == 0 && on.clean && on.lag1 == off.lag1, "repeat-parts: a block of two datagrams is mended part by part");
+    };
     // The line becomes faster, then slow again: requests follow within seconds.
     tests["resend-follows"] = [] {
         auto s = build(2);

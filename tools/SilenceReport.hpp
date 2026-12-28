@@ -119,15 +119,15 @@ inline void margins(const char* name, const P2Engine& e) {
 // lost: blocks that never came in time while it went on; they were heard as
 // zeros (zeroed_ms) and are no part of original_ms, the sender's own sound.
 // filled_ms: concealment in place of either (BL-014), no original. silent_ms:
-// neither. asked/came: requests, blocks behind later ones; of_use: those still played.
+// neither. asked/came: requests, blocks behind later ones; of_use: those still played. twice: datagrams that had come already (BL-050), dropped.
 inline void losses(const char* name, const P2Engine& e) {
     for (unsigned i = 0; i < e.peerSlots(); ++i) {
         const auto& p = e.peerStats(i);
         if (!p.framesPlayed.load()) continue;
-        std::printf("loss peer=%s slot=%u interruptions=%llu lost=%llu given_up=%llu zeroed_ms=%.1f original_ms=%.1f filled_ms=%.1f silent_ms=%.1f asked=%llu came=%llu of_use=%llu\n", name, i, (ull)p.gaps.load(),
+        std::printf("loss peer=%s slot=%u interruptions=%llu lost=%llu given_up=%llu zeroed_ms=%.1f original_ms=%.1f filled_ms=%.1f silent_ms=%.1f asked=%llu came=%llu of_use=%llu twice=%llu\n", name, i, (ull)p.gaps.load(),
                     (ull)p.aooLost.load(), (ull)p.givenUp.load(), double(p.framesZeroed.load()) / 48, double(p.framesPlayed.load()) / 48,
                     double(p.framesConcealed.load()) / 48, double(p.framesSilent.load()) / 48, (ull)p.resendAsked.load(),
-                    (ull)p.resendCame.load(), (ull)(p.aooResent.load() + p.aooReordered.load()));
+                    (ull)p.resendCame.load(), (ull)(p.aooResent.load() + p.aooReordered.load()), (ull)p.twice.load());
         if (p.overrunCut.load())  // BL-040: of `lost`, not in zeroed_ms: skipped, not silent
             std::printf("overrun peer=%s slot=%u cut_blocks=%llu\n", name, i, (ull)p.overrunCut.load());  // blocks of the sender
         if (p.waits.load() || p.lateDropped.load() || p.extraMax.load())  // BL-013 C2, BL-010 R2 (adapt=1); late_dropped also BL-031

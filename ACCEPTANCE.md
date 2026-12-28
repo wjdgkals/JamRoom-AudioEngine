@@ -60,6 +60,7 @@
 | 송신 작업자 순간 지연 | A, B | `txlate-stall`, `txlate-limit` |
 | 수신 작업자 순간 지연 | A, B | `slack-hold`, `slack-stall`, `slack-limit`, `slack-other`, `slot-wait`, `recover-*`(own worker) |
 | 패킷 손실 | D | `engine_recovery_*`(5 % 손실), `resend-loss-*`, `resend-three`, `resend-zeros`, 보완 `conceal-loss-*`, `conceal-sizes-*`, `conceal-mix-*`, `conceal-pair` |
+| 재전송이 닿지 않는 손실, 요청 없는 사본 | D | `repeat-loss-*`, `repeat-same-*`, `repeat-stop`, `repeat-stall`, `repeat-back-*`, `repeat-answers`, `repeat-options-*`, `repeat-parts`(`docs/REPEAT_BL050.md`) |
 | 재전송 요청량, 모자란 대역폭 | D | `resend-load-*`, `resend-follows`, `resend-spell`, `resend-again` |
 | 패킷 순서 변경 | C, D | `resend-order`, `resend-needless`, `mixed-wireless-*` |
 | 네트워크 지터 | B, C, D | p2lat WAN 조건(4.5.5i), `recover-irregular-*`, `margin-hold-*`, `margin-advice-*` |

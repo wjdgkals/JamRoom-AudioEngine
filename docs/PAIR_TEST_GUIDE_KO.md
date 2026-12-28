@@ -65,6 +65,7 @@ p2win pair --allow-network-and-recover peer=<상대 IPv4> type=asio device="<정
 | P2 | LAN | `block=128 occ=3` | **1200 s** | 이전 기본값에서 시계 차이 문제가 실제로 나타나는가 |
 | P3 | LAN | `block=128` | 1200 s | 지금 기본값(모드 5, APR-008)이 그것을 막는가 |
 | P4 | 인터넷 | `block=128` | 600 s | 실제 회선의 지각과 손실 |
+| P4a | P4와 같은 회선, `loss` 줄의 `lost`가 0이 아닐 때만 | `block=128 repeat=1`(양쪽 모두) | 600 s | 사본을 한 번 더 보내면 잃은 블록이 줄어드는가(`docs/REPEAT_BL050.md`). 올림 대역폭이 2배라 회선이 모자라면 오히려 나빠질 수 있다 |
 | P5 | 인터넷 | `block=128 adapt=1 hold_ms=500 conceal=1` | 600 s | 예방·보완·복구를 함께 켠 구성 |
 | P6 | 통과한 구성 | `inputs=1 input=device` | 자유 | 실제 악기 합주 |
 | P7 | 통과한 구성 | `inputs=2 input=device stereo=1` | 자유 | 스테레오 악기(신스, 스테레오 이펙트). 보내는 사람만 적는다. 올림 대역폭이 약 2배다 |
