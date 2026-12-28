@@ -60,7 +60,7 @@
 | 송신 작업자 순간 지연 | A, B | `txlate-stall`, `txlate-limit` |
 | 수신 작업자 순간 지연 | A, B | `slack-hold`, `slack-stall`, `slack-limit`, `slack-other`, `slot-wait`, `recover-*`(own worker) |
 | 패킷 손실 | D | `engine_recovery_*`(5 % 손실), `resend-loss-*`, `resend-three`, `resend-zeros`, 보완 `conceal-loss-*`, `conceal-sizes-*`, `conceal-mix-*`, `conceal-pair` |
-| 재전송이 닿지 않는 손실, 요청 없는 사본 | D | `repeat-loss-*`, `repeat-same-*`, `repeat-stop`, `repeat-stall`, `repeat-back-*`, `repeat-answers`, `repeat-options-*`, `repeat-parts`(`docs/REPEAT_BL050.md`) |
+| 재전송이 닿지 않는 손실, 요청 없는 사본 | D | `repeat-loss-*`, `repeat-same-*`, `repeat-stop`, `repeat-stall`, `repeat-back-*`, `repeat-answers`, `repeat-options-*`, `repeat-parts`, `repeat-parts-swapped`(`docs/REPEAT_BL050.md`) |
 | 사본의 자동 켬·끔(손실, 모자란 회선, 여러 명) | D | `repeat-auto-*`, `engine_repeat_rule_*`(`docs/REPEAT_BL050.md` 8절) |
 | 재전송 요청량, 모자란 대역폭 | D | `resend-load-*`, `resend-follows`, `resend-spell`, `resend-again` |
 | 패킷 순서 변경 | C, D | `resend-order`, `resend-needless`, `mixed-wireless-*` |
@@ -82,7 +82,7 @@
 | 참가자 입장·퇴장, 스트림 교체 | 전체 | `engine_multi_*`, `hold-leave`, `fill-leave`, `fill-restart`, `fill-takeover` |
 | 다른 참가자 장애가 정상 참가자에 미치는 영향 | A, D | `engine_recovery_*`, `slack-other`, `slot-wait`, `slot-limit`, `mixed-other-*` |
 | 가변 DAW 콜백 | F | `bridge_*`(가변 블록), `engine_clock_clock-variable*` |
-| 모노·스테레오 혼합, 형식 변경 | E | `stereo-mixed-*`, `stereo-change`, `stereo-same-*`(장애 여러 개), `stereo-loss-*`, `stereo-daw-*`, `stereo-stop` |
+| 모노·스테레오 혼합, 형식 변경 | E | `stereo-mixed-*`, `stereo-change`, `stereo-same-*`(장애 여러 개), `stereo-loss-*`, `stereo-daw-*`, `stereo-stop`, 한 패킷에 들어가지 않는 블록 `stereo-parts-*` |
 | 버퍼 변경 중 장애, 복구 중 버퍼 변경 | C, D | `adapt-trouble`, `adapt-stop`, `adapt-long`, `adapt-lost` |
 | 들어오는 중의 회선 멈춤 | C, D | `first-late-*`, `adapt-first` |
 | 상대가 스트림을 다시 시작(짧은 간격으로 여러 번, 늦은 옛 데이터) | C, D | `stream-again-*`, 형식 유실 `again-lost-*`, `again-calm`, `engine_remote_formats`, 통계 `account-blocks` |
