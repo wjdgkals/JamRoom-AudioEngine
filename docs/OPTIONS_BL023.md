@@ -100,3 +100,28 @@
 | 후보 | `block=128 hold_ms=500 conceal=1 adapt=1 skip=1 stall_ms=5000` |
 
 로그에서 끊김 횟수와 길이, 잠긴 횟수, 전체 지연, 장치 정지 횟수를 비교한다. 이 결과가 있어야 3절의 기본값 변경을 승인 요청으로 올릴 수 있다. 지금은 새 승인 요청을 만들지 않는다.
+
+## 6. 최종 단계의 다섯 분류(2026-12-28, D-105)
+
+사용자가 정한 다섯 분류에 맞춘 **제안**이다. 기본값 변경과 옵션 제거는 승인 전에 하지 않는다. "모두 켜기"가 목표가 아니다.
+
+| 분류 | 옵션 |
+|---|---|
+| **① 항상 켬** | 이미 켜짐: 점유 보정 모드 5, `leadSlack`, `txLateBlocks`, `steadyRefill`, `autoLead`, `aooResendLimit=-2`(적응형 재전송). 후보(승인 필요): `supplyHoldMs=500`(자동 복구), `conceal`(손실 보완), `sincResampler`, `limiter` |
+| **② 사용자 정책** | `adaptive`(저지연·균형·안정), 블록과 버퍼(지연 하나로 묶음), `sendChannels`(모노·스테레오) |
+| **③ 특정 환경에서만** | `repeatAuto`(왕복이 길고 손실이 있는 회선), `net.priority`(무선, 붐비는 공유기), `skipStall` + `deviceStallMs`(드라이버가 멈추는 PC. `adaptive`를 켜면 함께. 실제 장치 정지를 잰 뒤 ①로 옮길지 결정, APR-009) |
+| **④ 진단·연구 전용** | `nominalTags`, `fixedPpm`, `sinkDllHz`, `previousDefaults()`, `setRxFault`, `StreamLog`, `txQuantum`, `wake`, 세부 제어 값 |
+| **⑤ 측정 뒤 제거 가능** | `slackPerPeer`(`adaptive`에 포함), `trimStart`, 점유 보정 모드 1–4(모드 3은 BL-038 실측까지 필요), 항상 보내는 `repeatAfter`(`repeatAuto`가 실측에서 낫다면) |
+
+| 후보 | 실제 이득(가상) | CPU | 네트워크 | 지연 | 상호작용과 위험 |
+|---|---|---|---|---|---|
+| `supplyHoldMs` | 2명의 지속 무음 12/12 → 0/12 | 거의 없음 | 없음 | 0. 단, 끊긴 뒤 남은 만큼 | APR-011의 수정이 함께 켜진다. 계약 S7의 예외라 승인 필요 |
+| `conceal` | 무음 26–50 % 감소 | 끊길 때마다 참가자당 약 24–33 µs, 상한 있음(BL-033) | 없음 | 0 | 유지가 켜져야 2명에서 끝까지 동작 |
+| `adaptive` | 끊김 감소 | 거의 없음 | 없음 | 회선이 나쁠 때 늘었다가 줄어듦 | `skipStall` 없이는 내 장치 정지가 지연으로 남음 |
+| `skipStall` + `deviceStallMs` | 멈춘 뒤 옛 소리와 잠김 없음 | 없음 | 없음 | 줄어듦 | 멈춤이 잦으면 끊김이 는다. 근거가 가장 약함 |
+| `sincResampler` | 고음 보존, 접힘 잡음 감소 | 참가자당 블록 시간의 약 0.06 % | 없음 | 0.15 ms | 청취 전 |
+| `limiter` | 합의 찌그러짐 −21 → 약 −32 dB | 거의 없음 | 없음 | 0 | 청취 전. 천장을 넘지 않으면 아무 일도 하지 않음 |
+| `repeatAuto` | 128, 1 % 손실: 잃은 블록 114 → 9 | 조금 | 켜진 동안 최대 2배 | 0 | 시도마다 짧은 끊김 5–9번. 6명 스테레오의 올림은 최대 약 14 Mbit/s(`docs/SIX_PLAYERS.md` 3.3절) |
+| `net.priority` | **재지 않음** | 없음 | 없음 | 0 | 공유기가 무시할 수 있음 |
+
+6명 예비 확인에서 후보 구성(① 전체 + `adaptive` + `skipStall`, 스테레오)은 전원 장애에서 잠김 0이었다(`docs/SIX_PLAYERS.md`). 남은 일: 6명에서의 CPU를 조건을 맞춰 비교하고, `limiter`와 `repeatAuto`를 함께 켠 후보를 확인한다.
