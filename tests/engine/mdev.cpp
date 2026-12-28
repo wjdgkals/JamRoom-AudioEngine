@@ -10222,6 +10222,60 @@ int main(int argc, char** argv) {
             expect(say[15].full && std::fabs(say[15].db) < 0.1, n + "the summary: the converter is at its end");
             for (const auto* q : {s.get(), plain.get()}) expect(q->p[0].dev->overCeiling == 0 && q->p[0].dev->nonFinite == 0, n + "within the ceiling");
         };
+    // BL-023: the level bars of an app. Three play; the listener opens late, changes the mix and stops.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["summary-level-" + std::to_string(block)] = [block] {
+            const std::string n = "summary-level " + std::to_string(block) + ": ";
+            std::vector<std::pair<double, EngineSummary>> at;
+            const auto go = [&](bool ask) {
+                auto s = build(3);
+                s->block = block; s->lead = block == 256 ? 2 : block == 128 ? 3 : 4; s->aooMs = block == 256 ? 10 : 5;
+                s->noRef = true;
+                s->seconds = 14;
+                s->sizes.assign(3, {block});
+                s->p[0].recoverAt = 3;
+                s->p[1].recoverAt = s->p[2].recoverAt = 1;
+                make(*s, 2);
+                for (std::size_t i = 0; i < 3; ++i)
+                    s->p[i].dev->gen = [i](U k) { return i ? float((i == 1 ? 0.2 : 0.1) * std::cos(6.283185307179586 * std::fmod((i == 1 ? 220 : 457) * double(k) / 48000, 1.0))) : 0.f; };  // no multiples: their peaks meet in every 0.1 s, whatever the delays
+                mesh(*s, 3);
+                int k = 0;
+                s->event = [&, ask](double t, Sim& m) {
+                    auto& q = m.p[0];
+                    const auto mix = [&](unsigned slot, CommandKind c, float v, bool muted) { expect(q.eng->submitMix(++q.own.nextId, slot, c, v, muted).outcome == Outcome::accepted, n + "accepted"); };
+                    if (k == 0 && t >= 6) { ++k; mix(0, CommandKind::gain, 0.5f, false); }
+                    if (k == 1 && t >= 8) { ++k; mix(1, CommandKind::mute, 0.f, true); }
+                    if (k == 2 && t >= 10) { ++k; m.p[2].dev->gen = [](U) { return 0.f; }; }
+                    if (k == 3 && t >= 12) { ++k; (void)q.eng->emergencyStop(); }
+                    if (ask) at.push_back({t, q.eng->summary()});
+                };
+                run(*s, {0, 1, 2});
+                s->event = nullptr;
+                return s;
+            };
+            const auto s = go(true);
+            const auto all = [&](double from, double to, double out, double one, double two) {
+                std::size_t c = 0;
+                for (const auto& [t, x] : at)
+                    if (t >= from && t < to) {
+                        ++c;
+                        const auto is = [](double a, double b) { return std::fabs(a - b) < 0.1; };
+                        if (is(x.outputDb, out) && is(x.peers[0].levelDb, one) && is(x.peers[1].levelDb, two) && x.peers[2].levelDb == EngineSummary::silent) continue;
+                        std::printf("INFO %sat %.2f: output %.2f, participants %.2f and %.2f dB\n", n.c_str(), t, x.outputDb, x.peers[0].levelDb, x.peers[1].levelDb);
+                        return false;
+                    }
+                return c > 0;
+            };
+            const double none = EngineSummary::silent;
+            expect(all(0, 0.02, none, none, none), n + "nothing has come yet");
+            expect(all(2, 3, none, -13.98, -20), n + "locked: who plays is seen before the Recover");
+            expect(all(3.3, 6, -10.46, -13.98, -20), n + "open: the sum");
+            expect(all(6.3, 8, -13.98, -13.98, -20), n + "turned down: only the output");
+            expect(all(8.3, 10, -20, -13.98, -20), n + "muted: seen, not heard");
+            expect(all(10.4, 12, -20, -13.98, none), n + "plays nothing: no level");
+            expect(all(12.3, 14, none, -13.98, none), n + "stopped: no output");
+            expect(hashOut(*s) == hashOut(*go(false)), n + "asking changes no sample");
+        };
     // Research, not in CTest: B block. What each part of it does.
     tests["candidate-parts"] = [candidateRun] {
         const unsigned block = unsigned(std::atoi(std::getenv("B")));

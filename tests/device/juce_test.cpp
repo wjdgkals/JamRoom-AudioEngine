@@ -15,7 +15,7 @@ namespace {
 #define REQUIRE(x) do { if (!(x)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #x); std::abort(); } } while (false)
 
 struct Script {
-    juce::StringArray names{"Speakers", "Interface II"};
+    juce::StringArray names{"Speakers", "Interface II"}, ins{"Microphone", "Interface II"};
     double defaultRate{48000}, forceRate{};
     int defaultBuffer{128}, forceBuffer{}, channels{2};
     bool separate{true};
@@ -103,7 +103,7 @@ struct Fake final : juce::AudioIODevice {
 struct FakeType final : juce::AudioIODeviceType {
     explicit FakeType(Script& s) : AudioIODeviceType("Fake"), script(s) {}
     void scanForDevices() override {}
-    juce::StringArray getDeviceNames(bool input) const override { return input ? juce::StringArray{} : script.names; }
+    juce::StringArray getDeviceNames(bool input) const override { return input ? script.ins : script.names; }
     int getDefaultDeviceIndex(bool) const override { return 0; }
     int getIndexOfDevice(juce::AudioIODevice* d, bool) const override { return d ? script.names.indexOf(d->getName()) : -1; }
     bool hasSeparateInputsAndOutputs() const override { return script.separate; }
@@ -145,6 +145,7 @@ void glue() {
     {
         Rig rig;
         REQUIRE((rig.session.list() == std::vector<std::string>{"Speakers", "Interface II"}));
+        REQUIRE((rig.session.listInputs() == std::vector<std::string>{"Microphone", "Interface II"}) && rig.script.creates == 0);
         REQUIRE(rig.session.open({"Missing", 48000, 128}) == OpenError::notListed && rig.script.creates == 0);
         REQUIRE(rig.session.open({"Interface II", 48000, 128}) == OpenError::none);
         // Output channels 0-1 only, no input endpoint or channel.

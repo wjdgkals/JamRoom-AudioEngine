@@ -50,13 +50,8 @@ public:
 
     bool available() const noexcept { return type_ != nullptr; }
 
-    std::vector<std::string> outputs() override {
-        std::vector<std::string> names;
-        if (!type_) return names;
-        type_->scanForDevices();
-        for (const auto& name : type_->getDeviceNames(false)) names.push_back(name.toStdString());
-        return names;
-    }
+    std::vector<std::string> outputs() override { return names(false); }
+    std::vector<std::string> inputs() override { return names(true); }  // names only: opens nothing
 
     bool open(const DeviceRequest& request, Negotiated& actual) override {
         close();
@@ -133,6 +128,13 @@ public:
     }
 
 private:
+    std::vector<std::string> names(bool input) {
+        std::vector<std::string> names;
+        if (!type_) return names;
+        type_->scanForDevices();
+        for (const auto& name : type_->getDeviceNames(input)) names.push_back(name.toStdString());
+        return names;
+    }
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override {
         if (sink_) sink_->started(device->getCurrentSampleRate(), device->getCurrentBufferSizeSamples());
     }

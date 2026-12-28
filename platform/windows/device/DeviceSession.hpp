@@ -96,6 +96,8 @@ class DeviceBackend {
 public:
     virtual ~DeviceBackend() = default;
     virtual std::vector<std::string> outputs() = 0;  // Rescans.
+    // BL-023: what DeviceRequest::input may name. Rescans. Empty: none, or the backend has no such list.
+    virtual std::vector<std::string> inputs() { return {}; }
     virtual bool open(const DeviceRequest& request, Negotiated& actual) = 0;  // Output 0-1 only.
     virtual bool start(DeviceSink& sink) = 0;
     virtual void stop() = 0;
@@ -163,6 +165,7 @@ public:
     DeviceSession& operator=(const DeviceSession&) = delete;
 
     std::vector<std::string> list() { return backend_.outputs(); }
+    std::vector<std::string> listInputs() { return backend_.inputs(); }  // ASIO: the same drivers as list()
 
     OpenError open(const DeviceRequest& request) {
         if (state_ != DeviceState::closed) return OpenError::busy;
@@ -200,6 +203,7 @@ public:
         held_.store(false, std::memory_order_relaxed);
         clearLevel();
         mixPeak_.store(0.f, std::memory_order_relaxed);
+        clearMeters();
         starts_ = 0;
         if (feed_.reset) feed_.reset(feed_.data);
         if (capture_.reset) capture_.reset(capture_.data);
@@ -239,6 +243,7 @@ public:
         device_.close();          // Revokes the owner, shuts the core down.
         backend_.close();
         held_.store(false, std::memory_order_relaxed);
+        clearMeters();
         state_ = DeviceState::closed;
     }
 
@@ -254,6 +259,7 @@ public:
             closing_.store(true);
             backend_.stop();
             noteEnd(OutputEnd::fault, position_, clock_.now(clock_.data));  // no callback after the fault (joined)
+            clearMeters();
             running_.store(false);
             device_.close();
             backend_.close();
@@ -368,6 +374,14 @@ public:
     std::uint64_t reducedFrames() const noexcept { return reducedFrames_.load(std::memory_order_relaxed); }
     // The loudest the mix was, before the ceiling, in the last 1 to 2 s of played sound.
     float mixPeak() const noexcept { return mixPeak_.load(std::memory_order_relaxed); }
+    // BL-023, any thread, measurement only: the loudest sample of the last 0.1 to 0.2 s, for
+    // level bars. outputLevel: handed to the driver, after limiter and ceiling, without the
+    // local monitor; 0 as soon as the output is locked. sourceLevel: of the slot's participant
+    // as it arrived, before its gain, pan and mute, also while the output is locked. Both 0
+    // after a fault and when closed. While the driver does not call they stay as they are;
+    // when it calls again after statusFreshUs they begin anew.
+    float outputLevel() const noexcept { return outLevel_.load(std::memory_order_relaxed); }
+    float sourceLevel(std::size_t slot) const noexcept { return slot < packetSources ? sourceLevel_[slot].load(std::memory_order_relaxed) : 0.f; }
     // The output is open but without a source, waiting for the remote supply / how often
     // that began / frames spent so. Counted only.
     bool supplyHeld() const noexcept { return held_.load(std::memory_order_relaxed); }
@@ -478,11 +492,13 @@ private:
         if (number_ && entry > last && entry - last > statusFreshUs) {  // BL-023, status only
             longGapEnd_.store(entry, std::memory_order_relaxed);
             longGapUs_.store(entry - last, std::memory_order_relaxed);
+            clearMeters();
         }
         if (const auto limit = stallUs_.load(std::memory_order_relaxed); limit && entry > last && entry - last > limit)
             record(DeviceFault::stalled);
         if (!running_.load() || fault_.load() != DeviceFault::none) {
             noteEnd(OutputEnd::fault, position_, entry);
+            clearMeters();
             delivered_.store(0);
             silence(outs, channels, frames);
             silenced_.fetch_add(1);
@@ -491,6 +507,7 @@ private:
         if (!outs || channels != negotiated_.outputs || !outs[0] || !outs[1] || frames <= 0) {
             record(DeviceFault::view);
             noteEnd(OutputEnd::fault, position_, entry);
+            clearMeters();
             delivered_.store(0);
             silence(outs, channels, frames);
             silenced_.fetch_add(1);
@@ -535,6 +552,7 @@ private:
             // source was ready either (a supply hold) is not the reason.
             if (why == OutputEnd::noReadySources && delivered_.load() != revision) why = OutputEnd::stopped;
             noteEnd(why, packet_.stamp.firstFrame, entry);
+            noteMeters(locked, n);
             delivered_.store(0);
             silence(outs, 2, frames);
             silenced_.fetch_add(1);
@@ -550,6 +568,7 @@ private:
         // Last point this adapter controls: the driver has not read the buffer yet.
         if (!deliverable()) {
             noteEnd(refusal_, packet_.stamp.firstFrame, entry);
+            noteMeters(locked, n);
             delivered_.store(0);
             silence(outs, 2, frames);
             silenced_.fetch_add(1);
@@ -572,6 +591,40 @@ private:
         }
         held_.store(held, std::memory_order_relaxed);
         noteLevel(device_.lastAudio(), n);
+        noteMeters(device_.lastAudio().outputPeak, n);
+    }
+
+    // BL-023 (measurement only). A window of 0.1 s and the one before it.
+    struct Meter {
+        float now{}, before{};
+        float add(float peak, bool turn) noexcept {
+            now = std::max(now, peak);
+            const float shown = std::max(now, before);
+            if (turn) before = std::exchange(now, 0.f);
+            return shown;
+        }
+    };
+    void clearMeters() noexcept {  // driver thread, or owner with no callback running
+        outMeter_ = {};
+        sourceMeter_ = {};
+        meterOf_ = {};
+        meterFrames_ = 0;
+        outLevel_.store(0.f, std::memory_order_relaxed);
+        for (auto& x : sourceLevel_) x.store(0.f, std::memory_order_relaxed);
+    }
+    static constexpr float locked = -1.f;
+    void noteMeters(float out, std::size_t n) noexcept {  // driver thread. out: the peak, or locked
+        const bool turn = (meterFrames_ += n) * 10 >= std::uint64_t(negotiated_.rate);
+        if (turn) meterFrames_ = 0;
+        if (out == locked) outMeter_ = {};
+        outLevel_.store(outMeter_.add(std::max(out, 0.f), turn), std::memory_order_relaxed);
+        const auto& meters = device_.lastAudio().meters;
+        for (std::size_t s = 0; s < sources_; ++s) {
+            const auto h = device_.source(s);  // the core's slot is not always this one
+            if (std::exchange(meterOf_[s], h.incarnation) != h.incarnation) sourceMeter_[s] = {};  // somebody else now
+            const bool its = h.incarnation && h.slot < meters.size() && meters[h.slot].source.incarnation == h.incarnation;
+            sourceLevel_[s].store(sourceMeter_[s].add(its ? meters[h.slot].peak : 0.f, turn), std::memory_order_relaxed);
+        }
     }
 
     // BL-049 (measurement only, driver thread).
@@ -651,6 +704,12 @@ private:
     std::atomic<float> mixPeak_{};
     float peakNow_{}, peakBefore_{};  // driver thread
     std::uint64_t peakFrames_{};
+    std::atomic<float> outLevel_{};  // BL-023
+    std::array<std::atomic<float>, packetSources> sourceLevel_{};
+    Meter outMeter_{};  // driver thread
+    std::array<Meter, packetSources> sourceMeter_{};
+    std::array<std::uint64_t, packetSources> meterOf_{};
+    std::uint64_t meterFrames_{};
     // BL-001 diagnostics
     bool delivering_{false};                 // driver thread: the previous callback was delivered
     OutputEnd refusal_{OutputEnd::none};     // driver thread: why deliverable() last refused

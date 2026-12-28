@@ -175,6 +175,7 @@ public:
     }
 
     std::vector<std::string> outputs() override { return device_.outputs(); }
+    std::vector<std::string> inputs() override { return device_.inputs(); }
     bool open(const DeviceRequest& r, Negotiated& a) override { return device_.open(r, a); }
     bool start(DeviceSink& s) override { sink_ = &s; return device_.start(*this); }
     void stop() override { device_.stop(); }

@@ -1421,6 +1421,7 @@ struct EngineSummary {
         interrupted,  // it was
         leaving       // removed, the slot is not free yet
     };
+    static constexpr double silent = -120;  // dB: no sound at all
     struct Peer {
         Sound sound{Sound::none};
         U who{}, id{};                            // P2Engine::peerWho, peerId
@@ -1431,6 +1432,10 @@ struct EngineSummary {
         // player to listener, which has the peer's side, the network and both
         // devices on top. Negative: not playing.
         double waitingMs{-1};
+        // Its loudest sample in the last 0.1 to 0.2 s (dB of full scale), as it
+        // arrived: before its gain, pan and mute, also while the output is
+        // locked. For a level bar. silent: nothing, or not playing.
+        double levelDb{silent};
     };
     Output output{Output::closed};
     Action action{Action::reopen};
@@ -1454,13 +1459,18 @@ struct EngineSummary {
     // P2Config::limiter that is cut off and sounds distorted; with it they
     // are turned down for the moment. Turning them down by this much avoids both.
     double overDb{};
+    // The loudest sample handed to the device in the last 0.1 to 0.2 s (dB of
+    // full scale), for a level bar. Never above the ceiling (-6.0), so it does
+    // not tell of too loud a sum: overDb does. Without InputPath::setMonitor.
+    // silent: nothing, or the output is not open.
+    double outputDb{silent};
     // BL-053: the own input in the last second or two, also while nothing is
     // sent or it is muted. inputDb: its loudest sample as the device delivered it (dB of full
     // scale, inputNone: none at all). inputFull: that reached full scale, so
     // the converter most likely cut it off: only the knob on the interface (or
     // the DAW) helps. inputOverDb: how far InputPath::setGain takes it above
     // full scale, where it is cut off: lower that gain by as much. 0: not.
-    static constexpr double inputNone = -120;
+    static constexpr double inputNone = silent;
     double inputDb{inputNone}, inputOverDb{};
     bool inputFull{};
     bool sending{};                  // own sound goes out
@@ -1835,6 +1845,7 @@ public:
         const auto state = session_.state();
         r.fault = state == DeviceState::closed ? DeviceFault::none : session_.fault();
         r.lead = lead_;
+        const auto db = [](float peak) { return peak > 0 ? std::max(EngineSummary::silent, 20 * std::log10(double(peak))) : EngineSummary::silent; };
         const U quiet = session_.quietUs();
         const bool calls = state == DeviceState::open && r.fault == DeviceFault::none && quiet <= statusFreshUs;
         bool ready = false, anyone = false;
@@ -1851,7 +1862,10 @@ public:
             const U h = sl.heard.load(std::memory_order_relaxed), bits = (h >> 2) == (c >> 2) ? h & 3 : 0;
             const bool plays = calls && (bits & 1);
             p.sound = plays ? Sound::playing : bits ? Sound::interrupted : Sound::starting;
-            if (plays) p.waitingMs = double(sl.stats.waitingFrames.load(std::memory_order_relaxed)) * 1000 / rate_;
+            if (plays) {
+                p.waitingMs = double(sl.stats.waitingFrames.load(std::memory_order_relaxed)) * 1000 / rate_;
+                p.levelDb = db(session_.sourceLevel(i));
+            }
             ready |= plays;
             anyone = true;
         }
@@ -1864,7 +1878,7 @@ public:
         r.ownerLost = state == DeviceState::open && !session_.owned();
         if (calls) {
             const auto in = input_.recent();
-            r.inputDb = in.peak > 0 ? std::max(EngineSummary::inputNone, 20 * std::log10(double(in.peak))) : EngineSummary::inputNone;
+            r.inputDb = db(in.peak);
             r.inputFull = in.full;
             r.inputOverDb = in.out > 1 ? 20 * std::log10(double(in.out)) : 0;
         }
@@ -1888,6 +1902,7 @@ public:
         if (!r.ownerLost && session_.outputOpen()) {
             r.output = session_.supplyHeld() ? Out::waiting : Out::open;
             if (const double peak = session_.mixPeak(); peak > outputCeiling) r.overDb = 20 * std::log10(peak / outputCeiling);
+            r.outputDb = db(session_.outputLevel());
             r.action = Act::none;
             r.why = OutputEnd::none;
             return r;

@@ -139,7 +139,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     foreach(s 128 256 variable timeline lifecycle timing safety hold fill)
         add_test(NAME virtual_${s} COMMAND device_virtual ${s})
     endforeach()
-    foreach(s selection negotiation locked faults handoff final_gate 128 256 status)
+    foreach(s selection negotiation locked levels faults handoff final_gate 128 256 status)
         add_test(NAME session_${s} COMMAND device_session ${s})
     endforeach()
     # BL-053: the own input's level, its start and what an app is told of it.
@@ -315,7 +315,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               callback-long-256 callback-long-128 callback-long-64  # BL-041
               life-stall-policy-256 life-stall-policy-128 life-stall-policy-64  # APR-009
               summary-256 summary-128 summary-64 summary-device-256 summary-device-128 summary-device-64
-              summary-waiting-256 summary-waiting-128 summary-waiting-64  # BL-023
+              summary-waiting-256 summary-waiting-128 summary-waiting-64 summary-level-256 summary-level-128 summary-level-64  # BL-023
               loud-256 loud-128 loud-64  # BL-049
               input-256 input-128 input-64  # BL-053
               candidate-256 candidate-128 candidate-64  # BL-023

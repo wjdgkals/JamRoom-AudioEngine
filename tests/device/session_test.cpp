@@ -33,6 +33,7 @@ struct Scripted final : DeviceBackend {
     bool isOpen{}, playing{};
 
     std::vector<std::string> outputs() override { ++scans; return names; }
+    std::vector<std::string> inputs() override { return {"Microphone"}; }
     bool open(const DeviceRequest& request, Negotiated& actual) override {
         ++opens; last = request;
         if (!openOk) return false;
@@ -66,8 +67,12 @@ struct Fixture {
         } else {
             for (std::size_t i = 0; i < n; ++i) { packet.planes[0][i] = f.a; packet.planes[1][i] = f.b; }
         }
-        packet.ready[0] = packet.ready[1] = true;
+        packet.ready[0] = f.readyA;
+        packet.ready[1] = true;
+        packet.who[0] = f.who;
     }
+    bool readyA{true};
+    std::uint64_t who{};  // of A
     float a{.125f}, b{.25f};
     lab::Signal* tone{};
     Scripted backend;
@@ -105,6 +110,7 @@ struct Fixture {
 
 void selection() {
     Fixture f;
+    REQUIRE((f.session.listInputs() == std::vector<std::string>{"Microphone"}) && f.backend.opens == 0);
     REQUIRE((f.session.list() == std::vector<std::string>{"Speakers", "Interface II", "Headphones"}));
     // No default or nearest-name fallback, and nothing is opened.
     REQUIRE(f.session.open({"", 48000, 128}) == OpenError::notListed);
@@ -204,6 +210,93 @@ void locked() {
     std::printf("handed_off=%llu silenced=%llu\n",
                 static_cast<unsigned long long>(f.session.handedOff()),
                 static_cast<unsigned long long>(f.session.silenced()));
+}
+
+// BL-023: the level bars. The loudest sample of the last 0.1 to 0.2 s.
+void levels() {
+    constexpr int window = 4800 / 128 + 1;  // callbacks of a turn, at most
+    for (const std::size_t sources : {std::size_t(2), std::size_t(1)}) {  // one: the core's slot changes with the participant
+        Fixture f;
+        auto& s = f.session;
+        REQUIRE(s.setSources(sources));
+        const float other = sources == 2 ? .25f : 0.f;
+        f.who = 7;
+        f.opened();
+        REQUIRE(s.outputLevel() == 0 && s.sourceLevel(0) == 0);
+        const auto pump = [&](int n) { while (n-- > 0) { REQUIRE(s.heartbeat(s.authority())); f.pump(128); } };
+        pump(1);  // locked: nothing goes out, but it is there
+        REQUIRE(s.outputLevel() == 0 && s.sourceLevel(0) == .125f && s.sourceLevel(1) == other && s.sourceLevel(packetSources) == 0);
+        f.recover();
+        REQUIRE(s.outputLevel() == .125f + other);
+        // Its own mix does not change what arrives.
+        REQUIRE(f.command(CommandKind::gain, s.sourceA(), .5f).outcome == Outcome::accepted);
+        pump(2 * window);
+        REQUIRE(f.next().outcome == Outcome::applied);
+        REQUIRE(s.outputLevel() == .0625f + other && s.sourceLevel(0) == .125f);
+        f.a = 1.5f;  // one callback only: held for 0.1 s at least, 0.2 s at most
+        pump(1);
+        f.a = .125f;
+        REQUIRE(s.outputLevel() == outputCeiling && s.sourceLevel(0) == 1.5f);
+        pump(window - 2);
+        REQUIRE(s.outputLevel() == outputCeiling && s.sourceLevel(0) == 1.5f);
+        pump(window + 2);
+        REQUIRE(s.outputLevel() == .0625f + other && s.sourceLevel(0) == .125f);
+        // Somebody else in the slot: nothing of who was there before.
+        f.a = 1.f;
+        pump(1);
+        f.a = .03125f;
+        f.who = 8;
+        pump(1);
+        REQUIRE(s.sourceLevel(0) == .03125f && s.sourceLevel(1) == other);
+        // Stopped between the copy and the last gate, then between two callbacks: 0 at once.
+        s.setCopySeams(nullptr, [](void* p) noexcept { auto& x = *static_cast<DeviceSession*>(p); (void)x.stop(x.authority()); }, &s);
+        pump(1);
+        REQUIRE(f.silent(128) && s.zeroedAfterCopy() == 1 && s.outputLevel() == 0);
+        s.setCopySeams(nullptr, nullptr, nullptr);
+        f.recover();
+        REQUIRE(s.outputLevel() > 0 && s.stop(s.authority()));
+        pump(1);
+        REQUIRE(s.outputLevel() == 0 && s.sourceLevel(0) > 0);
+        pump(2 * window);
+        REQUIRE(s.outputLevel() == 0 && s.sourceLevel(0) == .03125f);
+        // The driver was away: nothing from before.
+        f.a = 1.f;
+        pump(1);
+        f.a = .03125f;
+        f.us += statusFreshUs + 1;
+        pump(1);
+        REQUIRE(s.sourceLevel(0) == .03125f);
+        f.readyA = false;
+        pump(2 * window);
+        REQUIRE(s.sourceLevel(0) == 0 && s.sourceLevel(1) == other);
+        f.readyA = true;
+        pump(1);
+        const auto none = [&] { return s.outputLevel() == 0 && s.sourceLevel(0) == 0 && s.sourceLevel(1) == 0; };
+        REQUIRE(!none());
+        s.close();
+        REQUIRE(none());
+        // Another rate: 0.1 s is 150 of these callbacks.
+        f.backend.reply.rate = 192000;
+        f.opened({"Interface II", 192000, 128});
+        REQUIRE(none());
+        f.a = 1.f;
+        pump(1);
+        f.a = .125f;
+        pump(140);
+        REQUIRE(s.sourceLevel(0) == 1.f);
+        pump(170);
+        REQUIRE(s.sourceLevel(0) == .125f);
+        f.recover();
+        REQUIRE(!none());
+        f.backend.sink->fault(DeviceFault::error);
+        f.pump(128);
+        REQUIRE(none() && s.service() == DeviceState::faulted && none());
+        REQUIRE(s.restart() == OpenError::none);
+        pump(1);
+        REQUIRE(!none());
+        f.backend.sink->fault(DeviceFault::error);  // no callback after it
+        REQUIRE(s.service() == DeviceState::faulted && none());
+    }
 }
 
 void faultCase(DeviceFault reason) {
@@ -1049,6 +1142,7 @@ int main(int argc, char** argv) {
     if (name == "selection") selection();
     else if (name == "negotiation") negotiation();
     else if (name == "locked") locked();
+    else if (name == "levels") levels();
     else if (name == "faults") faults();
     else if (name == "handoff") handoff();
     else if (name == "final_gate") finalGate();
