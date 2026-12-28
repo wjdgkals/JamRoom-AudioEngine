@@ -8794,7 +8794,7 @@ int main(int argc, char** argv) {
     // BL-048: the sender's device stands still at `at` for `ms`: that sound never was, nothing of it comes
     // late. `before`: a pause of the line that made the listener's reserve grow.
     struct NeverRun { std::vector<double> delay; U times{}, frames{}; bool clean{true}, locked{}; };
-    const auto neverRun = [](unsigned block, double ms, double at, double before, double jitterMs, double ppm, unsigned parts, double seconds, std::vector<double> look, bool show = false, U seed = 1, double workerMs = 0) {
+    const auto neverRun = [](unsigned block, double ms, double at, double before, double jitterMs, double ppm, unsigned parts, double seconds, std::vector<double> look, bool show = false, U seed = 1, double workerMs = 0, unsigned from = 0) {
         auto sp = build(2);
         auto& s = *sp;
         s.block = block; s.lead = block == 256 ? 2 : block == 128 ? 3 : 4; s.aooMs = block == 256 ? 10 : 5;
@@ -8803,6 +8803,7 @@ int main(int argc, char** argv) {
         s.adapt = parts & adapts;
         if (parts & skips) s.stallMs = 5000;
         s.sizes.assign(2, {block});
+        if (from) { s.sizes[1] = {from}; s.p[1].block = from; s.noRef = true; }  // the sender's
         const double until = std::exchange(Path::until, seconds);
         for (auto& q : s.p) {
             q.rec.supplyHoldMs = 500;
@@ -8926,13 +8927,48 @@ int main(int argc, char** argv) {
         std::printf("INFO never-larger: out %llu times, %.1f ms; %llu blocks dropped\n", (unsigned long long)times, double(frames) / 48, (unsigned long long)s.p[0].eng->peerStats(0).waitDropped);
         expect(times <= 2 && !s.p[0].eng->session().outputEndCount(OutputEnd::noReadySources), "never-larger: no more than without giving the lead back");
     };
+    // Found by review: a device of large callbacks needs a long lead, and giving all of it back on
+    // top of the reserve went beyond what the frame queue is meant to hold (13 blocks instead of 10;
+    // no block was refused here).
+    tests["never-holds"] = [] {
+        constexpr unsigned block = 64, lead = 12, callback = 480;
+        constexpr U most = FrameQueue::slots - 2 - lead - (callback + block - 1) / block;
+        for (const auto policy : {P2Config::Adaptive::Policy::balanced, P2Config::Adaptive::Policy::stability}) {
+            auto sp = build(2);
+            auto& s = *sp;
+            s.block = block; s.lead = lead; s.aooMs = 5; s.seconds = 45; s.wakeTimes = true; s.adapt = true; s.noRef = true;
+            s.policy = policy;
+            s.sizes = {{callback}, {block}};
+            for (auto& q : s.p) { q.rec.supplyHoldMs = 500; q.rec.conceal = true; }
+            make(s, 1);
+            s.p[1].dev->stallMode = 2;
+            for (double t = 12; t < 40; t += 7.0013) s.p[1].dev->stalls.push_back({t, 25});
+            mesh(s, 2);
+            run(s, {0, 1});
+            s.p[0].eng->close();
+            const auto& p = s.p[0].eng->peerStats(0);
+            const std::string n = std::string("never-holds, ") + (policy == P2Config::Adaptive::Policy::balanced ? "balanced: " : "stability: ");
+            std::printf("INFO %sreserve at most %llu blocks of %llu, %llu refused\n", n.c_str(), (unsigned long long)p.extraMax, (unsigned long long)most, (unsigned long long)p.overflow);
+            expect(p.waits > 0 && p.extraMax <= most && p.overflow == 0, n + "no more than the frame queue holds");
+        }
+    };
+    // The rule above is not for a sender with larger blocks. It does without: the stall is heard once.
+    tests["never-from"] = [neverRun] {
+        for (const auto& [block, from] : {std::pair<unsigned, unsigned>{128, 256}, {64, 128}, {64, 256}})
+            for (const double ms : {25.0, 30.0, 35.0}) {
+                const auto r = neverRun(block, ms, 30, 0, 0, 0, whole & ~unsigned(stereos | sincs), 60, {29, 32, 59}, false, 1, 1.5 * block / 48, from);
+                const std::string n = "never-from " + std::to_string(from) + " to " + std::to_string(block) + ", " + std::to_string(int(ms)) + " ms: ";
+                std::printf("INFO %sout %llu times, %.1f ms; delay %.1f -> %.1f, %.1f ms\n", n.c_str(), (unsigned long long)r.times, double(r.frames) / 48, r.delay[0], r.delay[1], r.delay[2]);
+                expect(r.clean && !r.locked && r.times == 1, n + "the stall itself, not this worker's delays after it");
+            }
+    };
     // Research, not in CTest.
     tests["never-look"] = [neverRun] {
         const auto env = [](const char* k, double v) { const char* e = std::getenv(k); return e ? std::atof(e) : v; };
         const double at = env("AT", 30), end = env("SEC", 90);
         std::vector<double> look;
         for (double t = at - 1; t < end; t += env("STEP", 4)) look.push_back(t);
-        const auto r = neverRun(unsigned(env("B", 128)), env("MS", 40), at, env("BEFORE", 0), env("J", 3), env("PPM", 0), unsigned(env("P", 15)), end, look, env("V", 0) != 0, U(env("SEED", 1)), env("W", 0));
+        const auto r = neverRun(unsigned(env("B", 128)), env("MS", 40), at, env("BEFORE", 0), env("J", 3), env("PPM", 0), unsigned(env("P", 15)), end, look, env("V", 0) != 0, U(env("SEED", 1)), env("W", 0), unsigned(env("FROM", 0)));
         std::printf("INFO never-look B %g ms %g before %g J %g ppm %g P %g seed %g: out %llu times, %.1f ms%s; delay", env("B", 128), env("MS", 40), env("BEFORE", 0), env("J", 3), env("PPM", 0), env("P", 15), env("SEED", 1), (unsigned long long)r.times, double(r.frames) / 48, r.locked ? ", LOCKED" : "");
         for (const double d : r.delay) std::printf(" %.1f", d);
         std::printf(" ms\n");
