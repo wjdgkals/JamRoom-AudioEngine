@@ -58,6 +58,15 @@ struct Pair {
     ~Pair() { SharedRegion::unlink(name); }
 };
 
+// The deterministic cases run in virtual time: a test machine that stands still
+// for a quarter of a second would otherwise end the session in the middle
+// (hostAlive, recordStaleUs), as in Windows CI 52387257727.
+static U vNow = 1000000000;
+static const BridgeClock kVirtual{nullptr, [](void*) noexcept -> U { return vNow; }};
+struct Client final : BridgeClient {
+    Client(Region* r, U token) noexcept : BridgeClient(r, token) { setClock(kVirtual); }
+};
+
 // A device sink that echoes the captured stereo input to its output (no
 // Audio Core): isolates the bridge for PCM integrity checks.
 struct EchoSink final : wl::DeviceSink {
@@ -110,10 +119,10 @@ static void integrityFixed() {
     for (unsigned rate : {48000u, 44100u})  // BL-055
     for (int B : {64, 128, 256}) {
         Pair pr("fixed");
-        BridgeClient c(pr.plugin.get(), 11);
+        Client c(pr.plugin.get(), 11);
         c.setMonitorInput(false);
         CHECK(c.activate(rate, B, 2, true));
-        HostOptions o; o.manual = true;
+        HostOptions o; o.manual = true; o.clock = kVirtual;
         HostBackend h(pr.body.get(), o);
         EchoSink sink;
         wl::Negotiated nego{};
@@ -153,10 +162,10 @@ static void integrityFixed() {
 static void integrityVariable() {
     const int maxB = 512;
     Pair pr("var");
-    BridgeClient c(pr.plugin.get(), 12);
+    Client c(pr.plugin.get(), 12);
     c.setMonitorInput(false);
     CHECK(c.activate(48000, maxB, 2, true));
-    HostOptions o; o.manual = true;
+    HostOptions o; o.manual = true; o.clock = kVirtual;
     HostBackend h(pr.body.get(), o);
     EchoSink sink;
     wl::Negotiated nego{};
@@ -200,10 +209,10 @@ static void stereo() {
     const int B = 128;
     {
         Pair pr("xtalk");
-        BridgeClient c(pr.plugin.get(), 13);
+        Client c(pr.plugin.get(), 13);
         c.setMonitorInput(false);
         CHECK(c.activate(48000, B, 2, true));
-        HostOptions o; o.manual = true;
+        HostOptions o; o.manual = true; o.clock = kVirtual;
         HostBackend h(pr.body.get(), o);
         EchoSink sink;
         wl::Negotiated nego{};
@@ -225,10 +234,10 @@ static void stereo() {
     {
         // Mono DAW input: both planes carry it; the body sees L == R.
         Pair pr("monoin");
-        BridgeClient c(pr.plugin.get(), 14);
+        Client c(pr.plugin.get(), 14);
         c.setMonitorInput(false);
         CHECK(c.activate(48000, B, 1, true));
-        HostOptions o; o.manual = true;
+        HostOptions o; o.manual = true; o.clock = kVirtual;
         HostBackend h(pr.body.get(), o);
         EchoSink sink;
         wl::Negotiated nego{};
@@ -263,9 +272,9 @@ static void stereo() {
     {
         // A 1-channel capture request downmixes (L+R)/2 for the mono engine.
         Pair pr("downmix");
-        BridgeClient c(pr.plugin.get(), 15);
+        Client c(pr.plugin.get(), 15);
         CHECK(c.activate(48000, B, 2, true));
-        HostOptions o; o.manual = true;
+        HostOptions o; o.manual = true; o.clock = kVirtual;
         HostBackend h(pr.body.get(), o);
         EchoSink sink;
         wl::Negotiated nego{};
@@ -288,9 +297,9 @@ static void rates() {
     for (unsigned rate : {44100u, 48000u, 96000u, 88200u, 32000u, 0u})
     for (unsigned asked : {0u, 48000u, 44100u}) {
         Pair pr("rate");
-        BridgeClient c(pr.plugin.get(), 16);
+        Client c(pr.plugin.get(), 16);
         CHECK(c.activate(rate, 128, 2, true));
-        HostOptions o; o.manual = true;
+        HostOptions o; o.manual = true; o.clock = kVirtual;
         HostBackend h(pr.body.get(), o);
         wl::Negotiated nego{};
         const bool ok = h.open(req(2, asked), nego);
@@ -301,7 +310,7 @@ static void rates() {
         // Through DeviceSession too: a refused open is OpenError::backend, nothing runs.
         if (!ok) {
             HostBackend h2(pr.body.get(), o);
-            wl::DeviceSession s(h2, jamroom::audio::MonotonicClock{nullptr, [](void*) noexcept { return nowUs(); }});
+            wl::DeviceSession s(h2, jamroom::audio::MonotonicClock{nullptr, [](void*) noexcept { return vNow; }});
             CHECK(s.open(req(2, asked)) == wl::OpenError::backend);
             const auto st = c.status();
             CHECK(!st.hostAlive && st.hostRefusal == std::uint32_t(Refusal::rate) && st.hostRefusedRate == rate);
@@ -453,10 +462,10 @@ static void displaced() {
 // `restarted`; nothing of the old epoch plays; a reopened body serves the new one.
 static void restartEpoch() {
     Pair pr("epoch");
-    BridgeClient c(pr.plugin.get(), 17);
+    Client c(pr.plugin.get(), 17);
     c.setMonitorInput(false);
     CHECK(c.activate(48000, 128, 2, true));
-    HostOptions o; o.manual = true;
+    HostOptions o; o.manual = true; o.clock = kVirtual;
     auto h = std::make_unique<HostBackend>(pr.body.get(), o);
     EchoSink sink;
     wl::Negotiated nego{};
@@ -532,9 +541,9 @@ static void restartEpoch() {
 // Offline rendering: the body faults `stopped`, no record is sent, the plugin passes the input through.
 static void offline() {
     Pair pr("offline");
-    BridgeClient c(pr.plugin.get(), 18);
+    Client c(pr.plugin.get(), 18);
     CHECK(c.activate(48000, 128, 2, true));
-    HostOptions o; o.manual = true;
+    HostOptions o; o.manual = true; o.clock = kVirtual;
     HostBackend h(pr.body.get(), o);
     EchoSink sink;
     wl::Negotiated nego{};
@@ -555,7 +564,7 @@ static void offline() {
     CHECK(pr.body.get()->upWrite.load() == w0 && bad == 0);
     // And a DAW opening the plugin offline from the start: the body has nothing to open.
     Pair pr2("offline2");
-    BridgeClient c2(pr2.plugin.get(), 19);
+    Client c2(pr2.plugin.get(), 19);
     CHECK(c2.activate(48000, 128, 2, false));
     HostBackend h2(pr2.body.get(), o);
     CHECK(!h2.open(req(), nego) && h2.refusal() == Refusal::noPlugin);
@@ -564,17 +573,17 @@ static void offline() {
 // Stop and resume: the DAW stops calling (stalled), releases (disconnected).
 static void stopResume() {
     Pair pr("stop");
-    BridgeClient c(pr.plugin.get(), 20);
+    Client c(pr.plugin.get(), 20);
     c.setMonitorInput(false);
     CHECK(c.activate(48000, 128, 2, true));
-    HostOptions o; o.manual = true; o.recordStaleUs = 30000;
+    HostOptions o; o.manual = true; o.clock = kVirtual; o.recordStaleUs = 30000;
     auto h = std::make_unique<HostBackend>(pr.body.get(), o);
     EchoSink sink;
     wl::Negotiated nego{};
     CHECK(h->open(req(), nego) && h->start(sink));
     Daw d(128);
     for (int k = 0; k < 10; ++k) { d.call(c, 128); h->pump(); }
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));  // the DAW stops calling (plugin still claimed)
+    vNow += 60000;  // the DAW stops calling (plugin still claimed)
     h->pump();
     const auto f1 = h->lastFault();
     h->close();
@@ -609,10 +618,10 @@ static void stopResume() {
 // plugin plays nothing meanwhile and nothing of the old body afterwards.
 static void bodyRestart() {
     Pair pr("body");
-    BridgeClient c(pr.plugin.get(), 21);
+    Client c(pr.plugin.get(), 21);
     c.setMonitorInput(false);
     CHECK(c.activate(48000, 128, 2, true));
-    HostOptions o; o.manual = true;
+    HostOptions o; o.manual = true; o.clock = kVirtual;
     auto h = std::make_unique<HostBackend>(pr.body.get(), o);
     EchoSink sink;
     wl::Negotiated nego{};
@@ -620,7 +629,7 @@ static void bodyRestart() {
     Daw d(128);
     for (int k = 0; k < 10; ++k) { d.call(c, 128); h->pump(); }
     // Crash: the body stops beating, its state stays "running" in the region.
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    vNow += 300000;
     const U w0 = pr.body.get()->upWrite.load();
     U remote = 0;
     for (int k = 0; k < 5; ++k) {
@@ -660,7 +669,7 @@ static void bodyRestart() {
 // a stale claim (owner gone without release) is taken over with a new epoch.
 static void multiInstance() {
     Pair pr("multi");
-    BridgeClient a(pr.plugin.get(), 31), b(pr.plugin.get(), 32);
+    Client a(pr.plugin.get(), 31), b(pr.plugin.get(), 32);
     CHECK(a.activate(48000, 128, 2, true));
     CHECK(!b.activate(48000, 128, 2, true));
     CHECK(pr.body.get()->busyInstances.load() == 1);
@@ -673,10 +682,10 @@ static void multiInstance() {
     CHECK(b.activate(48000, 128, 2, true));
     const U eb = b.epoch();
     // b "crashes" (no release): its heartbeat goes stale; a takes over.
-    BridgeClient* lost = new BridgeClient(pr.plugin.get(), 33);
+    Client* lost = new Client(pr.plugin.get(), 33);
     CHECK(!lost->activate(48000, 128, 2, true));
     delete lost;
-    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    vNow += 600000;
     CHECK(a.activate(48000, 128, 2, true));
     std::printf("multi_instance busy=%llu takeover_epoch=%llu->%llu\n", (unsigned long long)pr.body.get()->busyInstances.load(),
                 (unsigned long long)eb, (unsigned long long)a.epoch());
@@ -686,10 +695,10 @@ static void multiInstance() {
 // Up ring overflow (body too slow) and plugin underrun: no stale PCM, faults as documented.
 static void overflowUnderrun() {
     Pair pr("ovf");
-    BridgeClient c(pr.plugin.get(), 40);
+    Client c(pr.plugin.get(), 40);
     c.setMonitorInput(false);
     CHECK(c.activate(48000, 64, 2, true));
-    HostOptions o; o.manual = true; o.underrunFault = 0;  // count only, for this case
+    HostOptions o; o.manual = true; o.clock = kVirtual; o.underrunFault = 0;  // count only, for this case
     HostBackend h(pr.body.get(), o);
     EchoSink sink;
     wl::Negotiated nego{};
@@ -728,9 +737,9 @@ static void overflowUnderrun() {
     CHECK(after == 0);
     // Consecutive underruns fault the session (default 8).
     Pair pr2("urun");
-    BridgeClient c2(pr2.plugin.get(), 41);
+    Client c2(pr2.plugin.get(), 41);
     CHECK(c2.activate(48000, 64, 2, true));
-    HostOptions o2; o2.manual = true;
+    HostOptions o2; o2.manual = true; o2.clock = kVirtual;
     HostBackend h2(pr2.body.get(), o2);
     EchoSink s2;
     CHECK(h2.open(req(), nego) && h2.start(s2));
@@ -744,10 +753,10 @@ static void overflowUnderrun() {
 // What the body writes is untrusted: NaN -> 0, > ceiling -> 0.5.
 static void ceiling() {
     Pair pr("ceil");
-    BridgeClient c(pr.plugin.get(), 50);
+    Client c(pr.plugin.get(), 50);
     c.setMonitorInput(false);
     CHECK(c.activate(48000, 64, 2, true));
-    HostOptions o; o.manual = true;
+    HostOptions o; o.manual = true; o.clock = kVirtual;
     HostBackend h(pr.body.get(), o);
     struct Loud final : wl::DeviceSink {
         void started(double, int) noexcept override {}
@@ -776,10 +785,10 @@ static void ceiling() {
 // Safety stop and Recover from the plugin: local mute at once, body requests counted.
 static void safetyStop() {
     Pair pr("safety");
-    BridgeClient c(pr.plugin.get(), 60);
+    Client c(pr.plugin.get(), 60);
     c.setMonitorInput(false);
     CHECK(c.activate(48000, 64, 2, true));
-    HostOptions o; o.manual = true;
+    HostOptions o; o.manual = true; o.clock = kVirtual;
     HostBackend h(pr.body.get(), o);
     EchoSink sink;
     wl::Negotiated nego{};
@@ -802,10 +811,10 @@ static void safetyStop() {
 // Bypass: output = input exactly, no remote; zero records keep the body's time running.
 static void bypass() {
     Pair pr("bypass");
-    BridgeClient c(pr.plugin.get(), 65);
+    Client c(pr.plugin.get(), 65);
     c.setMonitorInput(false);
     CHECK(c.activate(48000, 64, 2, true));
-    HostOptions o; o.manual = true;
+    HostOptions o; o.manual = true; o.clock = kVirtual;
     HostBackend h(pr.body.get(), o);
     EchoSink sink;
     wl::Negotiated nego{};
@@ -854,12 +863,12 @@ static void modeSwitch() {
 // plugin) until an explicit Recover; faults close the session.
 static void session() {
     Pair pr("session");
-    BridgeClient c(pr.plugin.get(), 70);
+    Client c(pr.plugin.get(), 70);
     c.setMonitorInput(false);
     CHECK(c.activate(48000, 128, 2, true));
-    HostOptions o; o.manual = true;
+    HostOptions o; o.manual = true; o.clock = kVirtual;
     HostBackend h(pr.body.get(), o);
-    wl::DeviceSession s(h, jamroom::audio::MonotonicClock{nullptr, [](void*) noexcept { return nowUs(); }});
+    wl::DeviceSession s(h, jamroom::audio::MonotonicClock{nullptr, [](void*) noexcept { return vNow; }});
     CHECK(s.list().size() == 1);
     CHECK(s.open(req()) == wl::OpenError::none);
     Daw d(128);
@@ -882,9 +891,9 @@ static void session() {
 // Oversized DAW blocks (> 1024): pass-through, the body refuses; in-place buffers.
 static void oversizeInPlace() {
     Pair pr("big");
-    BridgeClient c(pr.plugin.get(), 80);
+    Client c(pr.plugin.get(), 80);
     CHECK(c.activate(48000, 2048, 2, true));
-    HostOptions o; o.manual = true;
+    HostOptions o; o.manual = true; o.clock = kVirtual;
     HostBackend h(pr.body.get(), o);
     wl::Negotiated nego{};
     // The plugin claims and publishes its clamped block (1024) but stays a pass-through
@@ -901,9 +910,9 @@ static void oversizeInPlace() {
     (void)nego;
     // In place with the bridge active (monitor on): dry + remote, input not corrupted by the output write.
     Pair pr2("inplace");
-    BridgeClient c2(pr2.plugin.get(), 81);
+    Client c2(pr2.plugin.get(), 81);
     CHECK(c2.activate(48000, 64, 1, true));  // mono in place: one buffer
-    HostOptions o2; o2.manual = true;
+    HostOptions o2; o2.manual = true; o2.clock = kVirtual;
     HostBackend h2(pr2.body.get(), o2);
     EchoSink sink;
     CHECK(h2.open(req(), nego) && h2.start(sink));
@@ -1061,13 +1070,13 @@ static int realtime(int B, double seconds, unsigned margin, WakeMode wake) {
 static void timeAxis() {
     for (int daw = 0; daw < 2; ++daw) {
         Pair pr(daw ? "axisd" : "axisb");
-        BridgeClient c(pr.plugin.get(), 80);
+        Client c(pr.plugin.get(), 80);
         CHECK(c.activate(48000, 128, 2, true));
         HostOptions o;
-        o.manual = true;
+        o.manual = true; o.clock = kVirtual;
         o.dawTime = daw == 1;
         HostBackend h(pr.body.get(), o);
-        wl::DeviceSession s(h, jamroom::audio::MonotonicClock{nullptr, [](void*) noexcept { return nowUs(); }});
+        wl::DeviceSession s(h, jamroom::audio::MonotonicClock{nullptr, [](void*) noexcept { return vNow; }});
         wl::DeviceTimeline tl;
         s.setTimeline(&tl);
         CHECK(s.open(req()) == wl::OpenError::none);
@@ -1077,8 +1086,8 @@ static void timeAxis() {
         // 1. Normal records: the axis point is the DAW entry (daw) or the processing time (body).
         d.call(c, 128);
         const U t1 = lastRecord().tUs;
-        std::this_thread::sleep_for(std::chrono::milliseconds(3));
-        const U before = nowUs();
+        vNow += 3000;
+        const U before = vNow;
         h.pump();
         wl::DeviceTimeline::Point p{};
         CHECK(tl.read(p) && p.frames == 0);
@@ -1089,15 +1098,15 @@ static void timeAxis() {
         // never "on time"; the following record is on time.
         d.call(c, 128);
         const U lateBefore = h.lateRecords(), underBefore = r.downUnderrun.load();
-        std::this_thread::sleep_for(std::chrono::milliseconds(3));  // > L (2.667 ms) after the entry
+        vNow += 3000;  // > L (2.667 ms) after the entry
         d.call(c, 128);  // reads position 256: record 128's output, not written yet
         CHECK(r.downUnderrun.load() == underBefore + 1);
         h.pump();
         CHECK(h.lateRecords() == lateBefore + 1);
         // 3. A supplied time in the future (untrusted value) is rejected: the axis keeps the processing time.
         d.call(c, 128);
-        lastRecord().tUs = nowUs() + 1000000;
-        const U before3 = nowUs();
+        lastRecord().tUs = vNow + 1000000;
+        const U before3 = vNow;
         h.pump();
         CHECK(tl.read(p) && p.frames == 384);
         CHECK(p.us >= before3 && p.us < before3 + 500000);
@@ -1118,11 +1127,11 @@ static void timeAxis() {
 }
 
 // BL-002: each cause of an underrun, produced on purpose, is named correctly.
-// 1024-frame blocks (21.3 ms) and 40 ms delays: a slow test machine does not
-// change which part is the largest.
+// Virtual time: 1024-frame blocks (21.3 ms), 40 ms delays, 50 us of work.
 static void underrunCause() {
     constexpr int B = 1024;
-    const auto wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(40)); };
+    const auto wait = [] { vNow += 40000; };
+    const auto work = [] { vNow += 50; };
     struct SlowSink final : wl::DeviceSink {
         std::function<void()> during;  // run once, inside the next render
         void started(double, int) noexcept override {}
@@ -1135,9 +1144,9 @@ static void underrunCause() {
     // Runs `act` after some normal calls and returns the causes seen.
     const auto run = [&](const char* tag, auto act) {
         Pair pr(tag);
-        BridgeClient c(pr.plugin.get(), 90);
+        Client c(pr.plugin.get(), 90);
         CHECK(c.activate(48000, B, 2, true));
-        HostOptions o; o.manual = true;
+        HostOptions o; o.manual = true; o.clock = kVirtual;
         HostBackend h(pr.body.get(), o);
         SlowSink sink;
         wl::Negotiated nego{};
@@ -1145,7 +1154,7 @@ static void underrunCause() {
         Daw d(B);
         for (int k = 0; k < 3; ++k) { d.call(c, B); h.pump(); wait(); }
         CHECK(pr.body.get()->downUnderrun.load() == 0);
-        const U t0 = nowUs();
+        const U t0 = vNow;
         act(c, h, sink, d, *pr.body.get());
         for (int k = 0; k < 3; ++k) { wait(); d.call(c, B); h.pump(); }  // the next record reports the underrun
         std::printf("%s ", tag);
@@ -1161,38 +1170,68 @@ static void underrunCause() {
     using V = std::vector<UnderrunCause>;
     using C = UnderrunCause;
     // The DAW calls twice in a row; the body is quick.
-    CHECK((run("interval", [&](auto& c, auto& h, auto&, auto& d, auto&) { d.call(c, B); d.call(c, B); h.pump(); }) == V{C::dawInterval}));
+    CHECK((run("interval", [&](auto& c, auto& h, auto&, auto& d, auto&) { d.call(c, B); d.call(c, B); work(); h.pump(); }) == V{C::dawInterval}));
     // The body sleeps past the next call.
-    CHECK((run("wake", [&](auto& c, auto& h, auto&, auto& d, auto&) { d.call(c, B); wait(); d.call(c, B); h.pump(); }) == V{C::wake}));
+    CHECK((run("wake", [&](auto& c, auto& h, auto&, auto& d, auto&) { d.call(c, B); wait(); d.call(c, B); work(); h.pump(); }) == V{C::wake}));
     // Rendering takes longer than a block: the call during it underruns
     // (process), and the record that waited for it is late in turn (backlog).
     CHECK((run("process", [&](auto& c, auto& h, auto& s, auto& d, auto&) {
         d.call(c, B);
-        s.during = [&] { wait(); d.call(c, B); };
+        s.during = [&] { wait(); d.call(c, B); work(); };
         h.pump();
     }) == V{C::process}));
     CHECK((run("backlog", [&](auto& c, auto& h, auto& s, auto& d, auto&) {
         d.call(c, B);
-        s.during = [&] { wait(); d.call(c, B); wait(); d.call(c, B); };
+        s.during = [&] { wait(); d.call(c, B); wait(); d.call(c, B); work(); };
         h.pump();
     }) == V{C::process, C::backlog}));
     // The DAW thread stopped after entering process(), before the record was
     // written: the body looked meanwhile and found nothing.
     CHECK((run("publish", [&](auto& c, auto& h, auto&, auto& d, auto& r) {
-        const U entry = nowUs();
+        const U entry = vNow;
         wait();
         h.pump();
         d.call(c, B);
         r.up[(r.upWrite.load() - 1) % kUpSlots].tUs = entry;
         d.call(c, B);
+        work();
         h.pump();
     }) == V{C::publish}));
     // Variable calls: the supplier is several records back.
     CHECK((run("variable", [&](auto& c, auto& h, auto&, auto& d, auto&) {
         for (int k = 0; k < 4; ++k) { d.call(c, B / 4); h.pump(); }  // on time
         for (int k = 0; k < 5; ++k) d.call(c, B / 4);                // the fifth needs the first of these
+        work();
         h.pump();
     }) == V{C::dawInterval}));
+
+    // The report of an underrun is the next record. If the body stood still
+    // past the plugin's patience (250 ms) that record is not written: the
+    // session ends (no_records) and says so; the plugin's count keeps the
+    // underrun, the causes do not have it (Windows CI 52387257727).
+    for (const U still : {U(240000), U(260000)}) {
+        Pair pr("still");
+        Client c(pr.plugin.get(), 90);
+        CHECK(c.activate(48000, B, 2, true));
+        HostOptions o; o.manual = true; o.clock = kVirtual;
+        HostBackend h(pr.body.get(), o);
+        SlowSink sink;
+        wl::Negotiated nego{};
+        CHECK(h.open(req(), nego) && h.start(sink));
+        Daw d(B);
+        d.call(c, B); h.pump(); wait();
+        d.call(c, B); wait(); d.call(c, B); work(); h.pump();  // `wake`
+        CHECK(pr.body.get()->downUnderrun.load() == 1 && h.underrunLogged() == 0);
+        vNow += still;
+        d.call(c, B); h.pump();
+        const bool ended = still > 250000;
+        std::printf("still_ms=%llu ended=%d stall=%s plugin_underruns=%llu logged=%llu\n", (unsigned long long)(still / 1000), int(h.faulted()),
+                    stallName(h.stallCause()), (unsigned long long)pr.body.get()->downUnderrun.load(), (unsigned long long)h.underrunLogged());
+        CHECK(h.faulted() == ended && h.stallCause() == (ended ? StallCause::noRecords : StallCause::none));
+        CHECK(pr.body.get()->downUnderrun.load() == 1 && h.underrunLogged() == (ended ? 0u : 1u));
+        CHECK(ended || h.underrun(0).cause == C::wake);
+        h.close();
+    }
 }
 
 // BL-017: how the DAW called the plugin, in virtual time: every number is known.
