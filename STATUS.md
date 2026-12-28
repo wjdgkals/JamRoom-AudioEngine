@@ -16,7 +16,7 @@
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | **최종 통합과 실측 준비(2026-12-28, D-105)**: 새 연구 옵션 중단, 미해결 항목을 A/B/C/D로 분류하고 A만 진행, 공식 최대 6명, 종료 조건 8개. 순서와 조건은 `ROADMAP.md` 3.1절. 앞선 전략(D-029, D-040, D-041)의 구조와 원칙은 유지 |
 | 진행 단계 | **Final-B 통합 엔진 검증(BL-023).** 6인 검증(BL-054)은 가상 시험과 CI까지 완료. Phase A–E, H의 자율 구현은 대부분 끝났고 F·G는 실제 장치를 기다린다. 128·64 브릿지 언더런(BL-002)은 미해결 |
-| 현재 작업 | BL-023 6명 최종 후보(시험·문서 완료, CI 확인만 남음) |
+| 현재 작업 | BL-055 DAW 브릿지 44.1 kHz |
 | 다음 작업 | `BACKLOG.md` 첫 절의 분류 A 순서: BL-055(DAW 44.1 kHz) → BL-056(세 대 이상 도구) → 실측 안내 → 종료 보고. 기준선 승격은 스스로 하지 않고 비교표를 만들어 APR-013으로 요청한다 |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032·D-037·D-046, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 **모드 5**(APR-008, D-074. 되돌리기 `occ=3`), `txLateBlocks`=리드, `steadyRefill` 켬, `aooResendLimit=-2`, **`autoLead` 켬**(APR-010, D-093. 되돌리기 `autolead=0`). `supplyHoldMs` 0, `trimStart`·`slackPerPeer` 꺼짐 |
 | 미해결 문제 | 두 컴퓨터의 시계 차이로 인한 끊김(BL-004)은 기본값에서 해결(가상, 실제 두 컴퓨터 확인 전), **실제 데이터 부족 한 번이 Recover까지의 무음이 되는 문제**(2명 128에서 불규칙 지각 최대 16 ms면 8/8 잠김. BL-013, BL-010), 공유 실행기에서 콜백이 마감을 넘기면 잠김(BL-028, 분류 완료·회귀 근거 없음, 선점 원인은 실제 장치에서 확인), 128·64 브릿지 언더런(BL-002, 보류·미해결), 128 장시간 지연 변화(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
@@ -24,13 +24,13 @@
 ## 현재 작업
 
 ```
-id: BL-023 6명 최종 후보: limiter와 repeatAuto를 더한 조합, 같은 조건의 CPU(Level 2, 시험만, 엔진 변경 없음)
-problem: 제품 후보에 두 옵션을 함께 켠 조합과 6명 CPU 비교가 없었다(docs/OPTIONS_BL023.md 6절의 남은 일)
-done_when: 결정적 시험, 옵션 충돌 표, CI 1회
-checkpoint: 시험 six-full-256/128, six-full-line-256/128 추가와 문서(docs/SIX_PLAYERS.md 3.9절) 완료. 로컬 결정적 727/727(20분 합주 포함). Windows 52325652213 진행 중. limiter는 후보에 포함, repeatAuto는 제외 제안(D-108)
-next_command: Linux 52317853242(앞 커밋)의 새니타이저 결과 반영 → 끝나면 Linux 디스패치(sanitizers, 새 시험 확인) → 다음 작업 BL-055(DAW 브릿지 44.1 kHz)
+id: BL-055 DAW 브릿지 44.1 kHz(Level 3, 브릿지가 받는 레이트 추가. 공유 메모리 배치는 그대로)
+problem: 44.1 kHz 프로젝트에서 VST3 브릿지가 연결되지 않음(rate_not_supported). 거부한 이유(엔진을 44.1 kHz에서 돌린 적 없음)는 BL-034·035·037 뒤로 사라짐
+done_when: 브릿지·엔진 결정적 시험 44.1 kHz판, 플러그인 바이너리와 pluginval, 48 kHz 회귀 없음, 새니타이저, 독립 리뷰 1명, CI
+checkpoint: 코드 확인 중(run-20261228-1557)
+next_command: HostBackend 허용 레이트와 요청 레이트 확인, BodySession의 48000 고정 환산, bridgehost·bridge_ci 단계, 시험 추가
 baseline: b640865 유지(승격은 APR-013으로 요청)
-open: BL-038 ②③④, BL-002, BL-028은 미해결 그대로. APR-009·APR-011 보류. APR-012 사용자 답 대기
+open: BL-023 시험의 Windows 52325652213·Linux 52317853242 결과 반영. BL-038 ②③④, BL-002, BL-028은 미해결 그대로. APR-009·APR-011 보류. APR-012 사용자 답 대기
 ```
 
 ## 진행 중 CI
