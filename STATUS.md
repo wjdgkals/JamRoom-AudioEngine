@@ -24,10 +24,10 @@
 ## 현재 작업
 
 ```
-id: BL-017·BL-018 실측 안내와 빌드 명령(Level 2, 단일 에이전트, 독립 리뷰 없음. 엔진 코드는 바꾸지 않음)
-done_when: windows.yml(asio=true)의 asio 작업에서 build.cmd가 성공(build_cmd_rc=0)
-checkpoint: 안내 docs/START_HERE_KO.md, 빌드 tools/windows/build.cmd(.ps1), 로그의 커밋 줄 cmake/BuildId.cmake, p2win run 판정 창과 로그 덮어쓰기 수정. 코드 6fbffb6 + 34d8ad0 + 04db550. 로컬 결정적 728/728(04db550의 PathLatency 경고 수정 전), 수정 뒤 관련 4개 통과. CI에서 확인된 것: ASIO를 켠 구성과 다섯 프로그램의 컴파일. 확인되지 않은 것: 한 폴더로 복사, 짧은 확인 단계
-next_command: ① Windows 52375951388의 msvc가 끝났으면 반영하고 windows.yml을 asio=true로 디스패치(이 실행은 한도 2회를 다 씀. msvc가 진행 중이면 취소되니 기다린다) ② Linux 52379836462 반영 ③ 둘 다 성공이면 BL-017·018 완료 표시와 ROADMAP 3.1절 조건 6 갱신 ④ CI를 기다리는 동안 다음 작업: BL-015의 256 초과 스테레오(지원하거나 거부), 그 뒤 APR-013 비교표
+id: BL-015 256보다 긴 블록의 스테레오(Level 3, 독립 리뷰 1명 진행 중)
+done_when: 나뉜 블록이 모노와 같은 규칙으로 처리됨(stereo-parts-*), 256 이하 출력이 표본까지 같음, 결정적 회귀, 새니타이저, Linux·Windows CI
+checkpoint: 코드 beb672b. 재현 시험은 수정 전 31개 판정 실패, 수정 뒤 0
+next_command: ① 리뷰 지적 반영 ② Linux 디스패치(sanitizers, bridge) ③ Windows 52387257727 반영. asio가 성공이면(build_cmd_rc=0) BL-017·018 완료 표시와 ROADMAP 3.1절 조건 6 갱신 ④ 그 뒤 APR-013 비교표
 baseline: b640865 유지(승격은 APR-013으로 요청)
 open: BL-038 ②③④, BL-002, BL-028은 미해결 그대로. APR-009·APR-011 보류. APR-012 사용자 답 대기
 ```
@@ -36,13 +36,14 @@ open: BL-038 ②③④, BL-002, BL-028은 미해결 그대로. APR-009·APR-011 
 
 | 워크플로 | 실행 ID | 커밋 | 입력 | 목적 | 시작 |
 |---|---|---|---|---|---|
-| Windows | 52375951388 | `34d8ad0` | asio(이미 F, 아래) | msvc: `p2win` 수정과 로그의 커밋 줄 | 2026-12-28 |
-| Linux | 52379836462 | `a37a131`(코드 `04db550`) | 기본(build-test 2개) | BL-017 | 2026-12-28 |
+| Windows | 52387257727 | `5923037`(코드 `beb672b`) | asio, bridge | `build.cmd` 재확인(BL-017), 나뉜 블록 수정(BL-015) | 2026-12-28 21:16 |
 
 ## CI 이력 (최근 것을 위에 추가)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-28 | Windows | 52375951388(최종) | `34d8ad0` | asio | 실행 전체는 **F**(asio의 `build.cmd` 1건, 아래 줄). msvc 성공(결정적 727/727, JUCE 3, 실시간 26/26). BL-017 |
+| 2026-12-28 | Linux | 52379836462 | `a37a131`(코드 `04db550`) | 기본 | **성공**(build-test 2/2). BL-017 |
 | 2026-12-28 | Windows | 52375951388(일부) | `34d8ad0` | asio | asio **F**: `build.cmd`가 ASIO를 켠 구성과 컴파일을 끝까지 했으나, 실행 파일을 옛 안내에 적힌 이름(`JamRoom AudioEngine P2.exe`)으로 찾아 복사에서 멈춤. 실제 이름은 `p2win.exe`. `04db550`에서 수정, Windows에서 다시 확인하지 않음. 뒤의 시험 단계는 돌지 않음. msvc 진행 중. BL-017 |
 | 2026-12-28 | Linux | 52373868345 | `58ae372`(코드 `873ccb0`) | 기본 | **성공**(build-test 2/2). BL-056 |
 | 2026-12-28 | Windows | 52375786348 | `c652ee4`(코드 `6fbffb6`) | asio | asio **F**: `build.cmd`가 PowerShell 7에서 시작되면 5.1이 자기 명령(`Get-FileHash`)을 찾지 못함. 빌드 전에 멈춤. `34d8ad0`에서 수정. msvc는 **취소**(52375951388로 다시 시작). BL-017 |
