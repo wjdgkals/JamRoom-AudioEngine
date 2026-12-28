@@ -485,6 +485,7 @@ struct Part {
     unsigned channels{1};  // BL-015: P2Config::sendChannels
     int inputs{1};         // BL-015: of its device
     bool sinc{};           // BL-016: P2Config::sincResampler
+    bool limiter{};        // BL-049: P2Config::limiter
     unsigned block{};  // BL-014: its own network block (0: Sim::block)
     double hostPpm{};  // 4.5.5f: this participant's engine clock runs ppm fast against virtual time
     std::vector<float> ref;  // identification signal by its own input frame index
@@ -608,6 +609,7 @@ static void make(Sim& s, unsigned slots) {
         c.amp = q.amp;
         c.sendChannels = q.channels;
         c.sincResampler = q.sinc || std::getenv("MDEV_SINC");
+        c.limiter = q.limiter || std::getenv("MDEV_LIMIT");
         c.lead = s.lead;
         if (s.autoLead >= 0) c.autoLead = s.autoLead != 0;
         if (const char* e = std::getenv("MDEV_AUTOLEAD")) c.autoLead = std::atoi(e) != 0;
@@ -9212,6 +9214,87 @@ int main(int argc, char** argv) {
             expect(delay[1] - delay[0] > 15 && std::fabs(mean[0] - delay[0]) < 1 && std::fabs(mean[1] - delay[1]) < 1, n + "with no network between them it is the whole delay");
         };
     }
+    // BL-049 (docs/LOUDNESS_BL049.md): four play, each at a level that is fine alone (peak
+    // 0.45); together they are above the ceiling. The same session at an eighth of the level is
+    // what it should sound like. `line`: the line of one breaks off and loses packets, two only.
+    for (const unsigned block : {256u, 128u, 64u})
+        tests["loud-" + std::to_string(block)] = [block] {
+            const std::string n = "loud " + std::to_string(block) + ": ";
+            const auto go = [block](double level, bool limiter, bool line) {
+                auto s = build(line ? 2 : 4);
+                s->block = block; s->lead = block == 256 ? 2 : block == 128 ? 3 : 4; s->aooMs = block == 256 ? 10 : 5;
+                s->noRef = true;
+                s->seconds = 18;
+                s->sizes.assign(s->p.size(), {block});
+                s->p[0].limiter = limiter;
+                if (line) {
+                    s->p[0].rec.supplyHoldMs = 500;
+                    s->p[0].rec.conceal = true;
+                    s->p[0].fault = std::make_unique<FaultPlan>();
+                    s->p[0].fault->lossByTime = true;
+                    s->p[0].fault->rules = {{0, 11, 11.1, 1, 0}, {0, 12, 15, 1, 0.05}};
+                }
+                make(*s, unsigned(s->p.size()) - 1);
+                for (std::size_t i = 0; i < s->p.size(); ++i)
+                    s->p[i].dev->gen = [i, level](U k) {  // bass, chord, drum; the listener's own is not heard
+                        const double t = double(k) / 48000, beat = std::fmod(t, 0.5), w = 6.283185307179586;
+                        if (i == 1) return float(level * 0.45 * std::exp(-beat / 0.4) * std::sin(w * 55 * t));
+                        if (i == 2) return float(level * 0.15 * (std::sin(w * 220 * t) + std::sin(w * 277.2 * t) + std::sin(w * 329.6 * t)));
+                        if (i == 3) return float(level * 0.45 * std::exp(-beat / 0.06) * std::sin(w * 90 * beat));
+                        return 0.f;
+                    };
+                if (line) s->p[1].dev->gen = [level](U k) { return float(level * 0.9 * std::sin(6.283185307179586 * std::fmod(220 * double(k) / 48000, 1.0))); };
+                mesh(*s, unsigned(s->p.size()));
+                double most = 0;
+                s->event = [&](double t, Sim& m) { if (t > 10) most = std::max(most, m.p[0].eng->summary().overDb); };
+                run(*s, line ? std::vector<std::size_t>{0, 1} : std::vector<std::size_t>{0, 1, 2, 3});
+                s->event = nullptr;
+                return std::make_pair(std::move(s), most);
+            };
+            const auto [ref, none] = go(0.125, false, false);
+            const auto [same, still] = go(0.125, true, false);
+            expect(hashOut(*ref) == hashOut(*same) && none == 0 && still == 0 && same->p[0].eng->session().reducedFrames() == 0, n + "below the ceiling the limiter changes no sample");
+            const auto [cut, cutDb] = go(1, false, false);
+            const auto [turned, turnedDb] = go(1, true, false);
+            // What is left of the output after the best gain, a straight line over each 10 ms.
+            double peak = 0;
+            const auto wrong = [&](const Sim& s) {
+                const auto &x = ref->p[0].dev->left, &y = s.p[0].dev->left;
+                double e = 0, all = 0;
+                for (U b = sec(10); b + 480 <= sec(17); b += 480) {
+                    double a00 = 0, a01 = 0, a11 = 0, b0 = 0, b1 = 0, g = 0, h = 0;
+                    const auto at = [&](U i) { const double r = double(i) / 480; return std::pair{(1 - r) * x[b + i], r * x[b + i]}; };
+                    for (U i = 0; i < 480; ++i) {
+                        const auto [u, v] = at(i);
+                        a00 += u * u; a01 += u * v; a11 += v * v; b0 += u * y[b + i]; b1 += v * y[b + i];
+                        peak = std::max(peak, 8 * std::fabs(double(x[b + i])));
+                    }
+                    if (const double d = a00 * a11 - a01 * a01; d > 1e-15) { g = (b0 * a11 - b1 * a01) / d; h = (a00 * b1 - a01 * b0) / d; }
+                    for (U i = 0; i < 480; ++i) {
+                        const auto [u, v] = at(i);
+                        const double r = y[b + i] - g * u - h * v;
+                        e += r * r; all += double(y[b + i]) * y[b + i];
+                    }
+                }
+                return 10 * std::log10(e / all + 1e-14);
+            };
+            const double was = wrong(*cut), is = wrong(*turned), over = 20 * std::log10(peak / 0.5);
+            const auto &a = cut->p[0].eng->session(), &b = turned->p[0].eng->session();
+            std::printf("INFO %smix up to %.2f (%.1f dB over); above the ceiling %.0f ms; distortion %.1f dB cut, %.1f dB turned down for %.0f ms\n", n.c_str(), peak, over, double(a.overFrames()) / 48, was, is, double(b.reducedFrames()) / 48);
+            expect(was > -26 && is < was - 8, n + "cut it distorts, turned down 8 dB less or better");  // measured: 10.0 to 12.0
+            expect(a.overFrames() > 4800 && a.reducedFrames() == 0 && b.overFrames() == a.overFrames() && b.reducedFrames() > b.overFrames(), n + "counted");
+            expect(std::fabs(cutDb - over) < 0.2 && std::fabs(turnedDb - over) < 0.2, n + "the summary says by how much");
+            for (const auto* s : {cut.get(), turned.get()}) expect(s->p[0].dev->overCeiling == 0 && s->p[0].dev->nonFinite == 0, n + "within the ceiling");
+            // Beside a hold, concealment and lost packets: the same interruptions, no other silence, no louder.
+            const auto [x, xDb] = go(1, false, true);
+            const auto [y, yDb] = go(1, true, true);
+            const auto &l = x->p[0].dev->left, &r = y->p[0].dev->left;
+            U apart = 0, louder = 0;
+            for (U i = sec(10); i < sec(17); ++i) { apart += (l[i] == 0) != (r[i] == 0); louder += std::fabs(r[i]) > std::fabs(l[i]) + 1e-7f; }
+            const auto &p0 = x->p[0].eng->peerStats(0), &p1 = y->p[0].eng->peerStats(0);
+            expect(p0.gaps > 0 && p0.gaps == p1.gaps && p0.framesZeroed > 0 && p0.framesZeroed == p1.framesZeroed && p0.framesConcealed == p1.framesConcealed && x->p[0].own.outages.size() == y->p[0].own.outages.size(), n + "a bad line: the same interruptions");
+            expect(apart == 0 && louder == 0 && y->p[0].dev->overCeiling == 0 && xDb > 5 && yDb > 5, n + "a bad line: silent when it was, never louder than cut");
+        };
     // Research, not in CTest: B block. What each part of it does.
     tests["candidate-parts"] = [candidateRun] {
         const unsigned block = unsigned(std::atoi(std::getenv("B")));

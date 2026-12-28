@@ -291,6 +291,7 @@ int main(int argc, char** argv) {
         else if (k == "loss") loss = std::atof(v.c_str());
         else if (k == "churn") churn = v == "1";
         else if (k == "sinc") cfg.sincResampler = v == "1";  // BL-016 research
+        else if (k == "limit") cfg.limiter = v == "1";  // BL-049 research
         else if (k == "conceal") cfg.recovery.conceal = v == "1";
         else if (k == "resync") cfg.recovery.resyncBlocks = unsigned(std::atoi(v.c_str()));
         else if (k == "reset") cfg.recovery.resetOnResume = v == "1";
@@ -573,7 +574,7 @@ int main(int argc, char** argv) {
             playing::TickMeter ticks;  // BL-025
             const U last = std::min<U>(to, s.tr.output.count());
             if (last > from) ticks.push(out + from, out + from, last - from);
-            std::printf("quality_output%s listener=%s %s cpu_pct=%.1f cpu_of=all_participants_and_virtual_devices\n", label, s.name.c_str(), playing::ticksText(ticks, 48000).c_str(), cpuPct);
+            std::printf("quality_output%s listener=%s %s %s cpu_pct=%.1f cpu_of=all_participants_and_virtual_devices\n", label, s.name.c_str(), playing::ticksText(ticks, 48000).c_str(), playing::loudText(s.eng->session(), 48000).c_str(), cpuPct);
             std::printf("outpcm%s listener=%s blocks=%llu silent_blocks=%llu longest_silent_run=%llu\n", label, s.name.c_str(),
                         (ull)blocksN, (ull)silent, (ull)longest);
         }

@@ -9,10 +9,12 @@
 #include "../VirtualDevice.hpp"
 #include "DeviceTimeline.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace jamroom::audio::windows_lab {
@@ -196,6 +198,9 @@ public:
         number_ = position_ = 0;
         delivering_ = false;
         held_.store(false, std::memory_order_relaxed);
+        peakNow_ = peakBefore_ = 0.f;
+        peakFrames_ = 0;
+        mixPeak_.store(0.f, std::memory_order_relaxed);
         starts_ = 0;
         if (feed_.reset) feed_.reset(feed_.data);
         if (capture_.reset) capture_.reset(capture_.data);
@@ -352,6 +357,18 @@ public:
         device_.setSupplyHold(ms, refill, fillMs);
         return true;
     }
+    // BL-049 (docs/LOUDNESS_BL049.md): owner thread, before open. Default off.
+    bool setLimiter(bool on) noexcept {
+        if (state_ != DeviceState::closed) return false;
+        device_.setLimiter(on);
+        return true;
+    }
+    // Of the blocks handed to the driver, frames whose mix was above the
+    // ceiling, and frames the limiter turned down. Counted only.
+    std::uint64_t overFrames() const noexcept { return overFrames_.load(std::memory_order_relaxed); }
+    std::uint64_t reducedFrames() const noexcept { return reducedFrames_.load(std::memory_order_relaxed); }
+    // The loudest the mix was, before the ceiling, in the last 1 to 2 s of played sound.
+    float mixPeak() const noexcept { return mixPeak_.load(std::memory_order_relaxed); }
     // The output is open but without a source, waiting for the remote supply / how often
     // that began / frames spent so. Counted only.
     bool supplyHeld() const noexcept { return held_.load(std::memory_order_relaxed); }
@@ -554,6 +571,18 @@ private:
             filledFrames_.fetch_add(device_.filledFrames(), std::memory_order_relaxed);
         }
         held_.store(held, std::memory_order_relaxed);
+        noteLevel(device_.lastAudio(), n);
+    }
+
+    // BL-049 (measurement only, driver thread).
+    void noteLevel(const BlockReport& r, std::size_t n) noexcept {
+        if (r.overFrames) overFrames_.fetch_add(r.overFrames, std::memory_order_relaxed);
+        if (r.reducedFrames) reducedFrames_.fetch_add(r.reducedFrames, std::memory_order_relaxed);
+        peakNow_ = std::max(peakNow_, r.mixPeak);
+        mixPeak_.store(std::max(peakNow_, peakBefore_), std::memory_order_relaxed);
+        if ((peakFrames_ += n) < std::uint64_t(negotiated_.rate)) return;
+        peakBefore_ = std::exchange(peakNow_, 0.f);
+        peakFrames_ = 0;
     }
 
     // BL-001 (diagnostics only, driver thread, atomics only): the first
@@ -614,6 +643,10 @@ private:
     std::atomic<std::uint64_t> axisSupplied_{}, axisRejected_{}, deadlineLocks_{}, lockAfterUsMax_{};
     std::atomic<bool> held_{false};                      // APR-002
     std::atomic<std::uint64_t> holds_{}, heldFrames_{}, filledFrames_{};
+    std::atomic<std::uint64_t> overFrames_{}, reducedFrames_{};  // BL-049
+    std::atomic<float> mixPeak_{};
+    float peakNow_{}, peakBefore_{};  // driver thread
+    std::uint64_t peakFrames_{};
     // BL-001 diagnostics
     bool delivering_{false};                 // driver thread: the previous callback was delivered
     OutputEnd refusal_{OutputEnd::none};     // driver thread: why deliverable() last refused

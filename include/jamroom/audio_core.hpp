@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -78,6 +79,42 @@ struct OutputControl { bool permitted{}; std::uint64_t recoverRevision{}; bool s
 // with a ready source.
 struct SupplyHold { std::uint32_t maxFrames{}, refill{10}, fillFrames{}; };
 
+// BL-049 (docs/LOUDNESS_BL049.md, default off): what to do with a mix above
+// outputCeiling. Off, each sample above it is cut there, which distorts. On, the
+// whole mix (both sides alike) is turned down at once, without any delay, by as
+// much as that peak needs, kept there for `hold` and brought back slowly. A mix
+// that stays below the ceiling is left as it is, bit for bit. The cut stays
+// behind it as the last word: turning down stops at `least`.
+class OutputLimiter {
+public:
+    static constexpr double holdSec = 0.030;    // a period of 33 Hz: no wavering within a bass note
+    static constexpr double releaseSec = 0.100;
+    static constexpr double least = 1.0 / 16;   // -24 dB: 8 participants at full scale
+    void prepare(unsigned rate) noexcept;
+    void reset() noexcept { gain_ = 1.0; left_ = 0; }
+    // The gain for a frame whose larger side is `peak`. `still`: do not come back up.
+    double next(double peak, bool still) noexcept {
+        const double level = peak * gain_;
+        if (level > outputCeiling) {
+            gain_ = std::max(least, double(outputCeiling) / peak * (1.0 - 1e-9));
+            left_ = hold_;
+        } else if (level >= 0.9 * outputCeiling) {
+            left_ = hold_;  // as loud as before: coming up now would only have to be undone
+        } else if (still || gain_ == 1.0) {
+        } else if (left_) {
+            --left_;
+        } else {
+            gain_ += (1.0 - gain_) * step_;
+            if (gain_ > 1.0 - 1e-6) gain_ = 1.0;
+        }
+        return gain_;
+    }
+
+private:
+    double gain_{1.0}, step_{};
+    std::uint32_t hold_{}, left_{};
+};
+
 enum class BlockStatus {
     rendered,
     locked,
@@ -107,6 +144,10 @@ struct BlockReport {
     std::size_t missingSources{}, staleSources{}, clampedSamples{};
     std::size_t filledFrames{};  // APR-006: held, and its first frames are concealment, not silence
     float outputPeak{};
+    // BL-049: the loudest frame of the mix before the ceiling (as it is played: with the
+    // recovery's fade), the frames above the ceiling, those the limiter turned down.
+    float mixPeak{};
+    std::size_t overFrames{}, reducedFrames{};
     bool outputWritten{};
 };
 
@@ -146,6 +187,9 @@ public:
 
     // Consumer quiescent. Applies from the next explicit recovery on.
     void setSupplyHold(SupplyHold hold) noexcept { hold_ = hold; holdUsed_ = std::uint64_t(hold.maxFrames) * hold.refill; heldFor_ = 0; }
+
+    // Consumer quiescent. BL-049: see OutputLimiter. Default off.
+    void setLimiter(bool on) noexcept { limit_ = on; limiter_.reset(); }
 
     // Consumer, between process calls: frames the budget still allows.
     std::uint64_t supplyLeft() const noexcept {
@@ -194,6 +238,8 @@ private:
     std::uint64_t holdUsed_{};  // budget used, frames x refill
     std::uint64_t heldFor_{};   // APR-006: frames of the outage going on
     bool hasBlock_{};
+    bool limit_{};
+    OutputLimiter limiter_{};
 };
 
 } // namespace jamroom::audio

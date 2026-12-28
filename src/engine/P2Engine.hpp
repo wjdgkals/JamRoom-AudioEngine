@@ -751,6 +751,10 @@ struct P2Config {
     // BL-036: it also keeps what a sender of a much higher rate plays above this
     // device's range from being heard as another sound. Without it that folds.
     bool sincResampler{false};
+    // BL-049 (docs/LOUDNESS_BL049.md, default off): a mix above the output
+    // ceiling is turned down as a whole instead of being cut (OutputLimiter). No
+    // delay, and what stays below the ceiling is the same bit for bit.
+    bool limiter{false};
     static constexpr U rightSeed = 500009;  // synthetic ident input: seed of the right side - seed
     // Research comparison only: tag spacing at the nominal rate (no fitted
     // rate). Default: the fitted device rate.
@@ -1066,7 +1070,8 @@ inline std::string optionsText(const P2Config& c) {
            " trim=" + std::to_string(int(c.trimStart)) + " refill=" + std::to_string(int(c.steadyRefill)) +
            " slack_peer=" + std::to_string(int(c.slackPerPeer)) + " resend=" + std::to_string(c.aooResendLimit) +
            " conceal=" + std::to_string(int(c.recovery.conceal)) + " adapt=" + c.adaptive.text() + " skip=" + std::to_string(int(c.recovery.skipStall)) +
-           " autolead=" + std::to_string(int(c.autoLead)) + " stereo=" + std::to_string(int(c.sendChannels == 2)) + " sinc=" + std::to_string(int(c.sincResampler));
+           " autolead=" + std::to_string(int(c.autoLead)) + " stereo=" + std::to_string(int(c.sendChannels == 2)) + " sinc=" + std::to_string(int(c.sincResampler)) +
+           " limit=" + std::to_string(int(c.limiter));
 }
 
 // Lock-free counters: one writer each, read by the owner.
@@ -1409,6 +1414,11 @@ struct EngineSummary {
     bool callbackTooLong{};
     unsigned leadNeeded{};
     LeadInfo lead{};                 // APR-010: of the last open()
+    // BL-049: how much louder than the output ceiling the participants together
+    // were at most in the last second or two (dB), 0: not. Without
+    // P2Config::limiter that is cut off and sounds distorted; with it they
+    // are turned down for the moment. Turning them down by this much avoids both.
+    double overDb{};
     bool sending{};                  // own sound goes out
     SendOff sendOff{SendOff::start}; // !sending: why
     std::array<Peer, packetSources> peers{};  // by slot
@@ -1472,6 +1482,7 @@ public:
         sizeBuffer(rate_);
         session_.setSources(cfg_.peers);
         if (cfg_.deviceStallMs) session_.setStallLimit(std::max(100u, cfg_.deviceStallMs) * U(1000));
+        session_.setLimiter(cfg_.limiter);
         session_.setSupplyHold(cfg_.recovery.supplyHoldMs, cfg_.recovery.supplyHoldRefill, cfg_.recovery.conceal ? VirtualDevice::maxSupplyFillMs : 0);
         for (auto& sl : *slots_) sl.queue.reset(cfg_.block, adaptive_ ? FrameQueue::slots : FrameQueue::normal, cfg_.recovery.skipStall);
         input_.setInputOpen(true);
@@ -1817,6 +1828,7 @@ public:
         }
         if (!r.ownerLost && session_.outputOpen()) {
             r.output = session_.supplyHeld() ? Out::waiting : Out::open;
+            if (const double peak = session_.mixPeak(); peak > outputCeiling) r.overDb = 20 * std::log10(peak / outputCeiling);
             r.action = Act::none;
             r.why = OutputEnd::none;
             return r;

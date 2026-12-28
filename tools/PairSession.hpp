@@ -96,7 +96,7 @@ struct Options {
     static const Map& keys() {
         static const Map k{{"peer", ""}, {"port", "47800"}, {"peer_port", ""}, {"seconds", "600"}, {"status_s", "10"}, {"level_db", "-30"},
                            {"input", "ident"}, {"log", ""}, {"block", "256"}, {"lead", "2"}, {"autolead", ""}, {"aoo_ms", ""}, {"occ", ""}, {"adapt", ""},
-                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"skip", ""}, {"stereo", "0"}, {"sinc", "0"}, {"echo", "0"}, {"legacy", "0"}};
+                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"skip", ""}, {"stereo", "0"}, {"sinc", "0"}, {"limit", "0"}, {"echo", "0"}, {"legacy", "0"}};
         return k;
     }
     static bool number(const std::string& s, double lo, double hi, double& v) {
@@ -146,6 +146,8 @@ struct Options {
         cfg.sendChannels = v == 1 ? 2 : 1;  // BL-015
         if (!num("sinc", 0, 1, v)) return false;
         cfg.sincResampler = v == 1;  // BL-016
+        if (!num("limit", 0, 1, v)) return false;
+        cfg.limiter = v == 1;  // BL-049
         if (!num("echo", 0, 1, v)) return false;
         echo = v == 1;
         if (!get("conceal").empty()) { if (!num("conceal", 0, 1, v)) return false; cfg.recovery.conceal = v == 1; }
@@ -574,7 +576,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
                      lat.echo.text().c_str(), lat.echo.ms.size(), lat.echoTried, playing::number(both && !lat.echo.ms.empty() ? lat.echo.middle() - 2 * mean : playing::unknown, 2).c_str());
     }
     log.line("PAIR summary quality %s latency_ms=%s\n", playing::soundText(heard, breaks, rate).c_str(), lat.heard.ms.empty() ? "not_measured" : playing::number(mine, 2).c_str());
-    log.line("PAIR summary quality_output %s cpu_pct=%.1f cpu_of=this_program (from the first r on, while neither side had ended it)\n", playing::ticksText(metered.meter(), rate).c_str(), cpuPct);
+    log.line("PAIR summary quality_output %s %s cpu_pct=%.1f cpu_of=this_program (from the first r on, while neither side had ended it)\n", playing::ticksText(metered.meter(), rate).c_str(), playing::loudText(e.session(), rate).c_str(), cpuPct);
     v.ran = !link.self();
     v.contact = s.contact;
     v.ends = std::accumulate(std::begin(ends), std::end(ends), U(0));

@@ -9,6 +9,7 @@
 #include <limits>
 #include <new>
 #include <string_view>
+#include <vector>
 #if defined(_MSC_VER)
 #include <malloc.h>
 #endif
@@ -517,8 +518,134 @@ void supplyFill() {
     CHECK(beside.status == BlockStatus::rendered && beside.missingSources == 1 && beside.filledFrames == 0 && rig.left[3] == 0.1f);
 }
 
+// BL-049 (docs/LOUDNESS_BL049.md). What is not a gain that moves slowly, in dB
+// of the signal: over each 10 ms the best straight line of gain is taken away.
+double distortion(const std::vector<float>& clean, const std::vector<float>& heard) {
+    constexpr std::size_t w = 480;
+    double wrong = 0, all = 0;
+    for (std::size_t b = 0; b + w <= clean.size(); b += w) {
+        double a00 = 0, a01 = 0, a11 = 0, b0 = 0, b1 = 0, p = 0, q = 0;
+        for (std::size_t i = 0; i < w; ++i) {
+            const double t = double(i) / w, u = (1 - t) * clean[b + i], v = t * clean[b + i];
+            a00 += u * u; a01 += u * v; a11 += v * v; b0 += u * heard[b + i]; b1 += v * heard[b + i];
+        }
+        if (const double d = a00 * a11 - a01 * a01; d > 1e-12) { p = (b0 * a11 - b1 * a01) / d; q = (a00 * b1 - a01 * b0) / d; }
+        for (std::size_t i = 0; i < w; ++i) {
+            const double t = double(i) / w, e = heard[b + i] - ((1 - t) * p + t * q) * clean[b + i];
+            wrong += e * e;
+            all += double(heard[b + i]) * heard[b + i];
+        }
+    }
+    return 10 * std::log10(wrong / all + 1e-14);
+}
+
+struct Heard { std::vector<float> left, right; std::size_t clamped{}, over{}, reduced{}; float peak{}; };
+// One stereo source through a core that is open from the first block on.
+Heard hear(bool limiter, const std::vector<float>& l, const std::vector<float>& r, std::size_t block) {
+    Rig rig;
+    rig.core.setLimiter(limiter);
+    const auto id = rig.core.registerMono(1.0f);
+    Heard h;
+    for (std::size_t at = 0; at + block <= l.size(); at += block) {
+        const SourceBlock s{id, l.data() + at, block, true, 0, r.data() + at};
+        const auto x = rig.push({&s, 1}, block, at ? OutputControl{true} : rig.recover());
+        CHECK(x.status == BlockStatus::rendered);
+        h.clamped += x.clampedSamples; h.over += x.overFrames; h.reduced += x.reducedFrames;
+        h.peak = std::max(h.peak, x.mixPeak);
+        for (std::size_t i = 0; i < block; ++i) {
+            CHECK(std::abs(rig.left[i]) <= outputCeiling && std::abs(rig.right[i]) <= outputCeiling);
+            h.left.push_back(rig.left[i]);
+            h.right.push_back(rig.right[i]);
+        }
+    }
+    return h;
+}
+
+void loud() {
+    const auto tone = [](double hz, double level, std::size_t from, std::size_t to, std::size_t n) {
+        std::vector<float> x(n);
+        for (std::size_t i = from; i < to; ++i) x[i] = float(level * std::sin(tau * hz * double(i) / 48000));
+        return x;
+    };
+    constexpr std::size_t n = 96000 / 1024 * 1024;
+    // Up to the ceiling nothing changes, not one bit, and nothing is counted.
+    {
+        const auto l = tone(220, 0.4999, 0, n, n), r = tone(331, 0.3, 0, n, n);
+        const auto off = hear(false, l, r, 256), on = hear(true, l, r, 256);
+        CHECK(off.left == on.left && off.right == on.right && on.over == 0 && on.reduced == 0);
+    }
+    // Above it: cut, or turned down as a whole.
+    for (const double hz : {41.2, 110.0, 1000.0}) {
+        const auto l = tone(hz, 1.0, 0, n, n), r = tone(hz, 0.5, 0, n, n);
+        const auto off = hear(false, l, r, 256), on = hear(true, l, r, 256);
+        const double cut = distortion(l, off.left), turned = distortion(l, on.left);
+        std::cout << "loud " << hz << " Hz, 6 dB too much: cut " << cut << " dB, turned down " << turned << " dB\n";
+        CHECK(cut > -20 && turned < cut - 20);  // what is left is the first rise, cut once
+        CHECK(off.clamped > n / 2 && off.reduced == 0 && on.clamped == 0 && on.over == off.over && on.reduced > n - 1000);
+        CHECK(std::abs(on.peak - 1.0f) < 1e-3f);
+        // Both sides alike: the place in the stereo picture stays.
+        for (std::size_t i = 0; i < n; ++i) CHECK(std::abs(on.left[i] - 2 * on.right[i]) < 1e-6f);
+        // Steady: the gain does not waver once it is there.
+        for (std::size_t i = 4800; i < n; ++i) CHECK(std::abs(on.left[i] - 0.5f * l[i]) < 1e-4f);
+    }
+    // A loud moment: the quiet sound after it is back to itself, to the bit, within 1.6 s, without a step.
+    {
+        auto l = tone(220, 0.2, 0, n, n);
+        for (std::size_t i = 4800; i < 7200; ++i) l[i] *= 10;
+        const auto on = hear(true, l, l, 128);
+        double before = 0;
+        for (std::size_t i = 7200; i < n; ++i) {
+            if (std::abs(l[i]) < 0.01f) continue;
+            const double g = on.left[i] / l[i];
+            CHECK(g >= before - 1e-5 && g <= 1.0 + 1e-6);  // only up
+            before = g;
+        }
+        CHECK(std::abs(on.left[7201] / l[7201] - 0.25f) < 1e-3f);  // still down: held
+        CHECK(std::equal(l.begin() + 7200 + 76800, l.end(), on.left.begin() + 7200 + 76800));
+        // The same whatever the size of the callbacks.
+        for (const std::size_t block : {std::size_t(64), std::size_t(1024)}) {
+            auto quietStart = l;
+            std::fill_n(quietStart.begin(), 1024, 0.f);  // the fade of Recover is as long as a block
+            CHECK(hear(true, quietStart, quietStart, block).left == hear(true, quietStart, quietStart, 256).left);
+        }
+    }
+    // Any level: never above the ceiling (checked in hear). More than the limiter takes is cut.
+    {
+        auto l = tone(300, 1.0, 0, 4096, 4096), r = l;
+        l[2000] = std::numeric_limits<float>::max();
+        r[2001] = -std::numeric_limits<float>::max();
+        const auto on = hear(true, l, r, 128);
+        CHECK(on.clamped > 0 && std::isfinite(on.left[4095]) && on.peak == std::numeric_limits<float>::max());
+        CHECK(std::abs(on.left[2100] - l[2100] / 16) < 1e-6f);
+    }
+    // Every Recover starts anew; concealment in a held output is not louder than what was heard.
+    {
+        Rig rig;
+        rig.core.setLimiter(true);
+        rig.core.setSupplyHold({48000, 10, 4096});
+        const auto id = rig.core.registerMono(1.0f);
+        std::array<float, 1024> high, low;
+        high.fill(1.0f);
+        low.fill(0.25f);
+        const SourceBlock loudOne{id, high.data(), 1024, true}, quiet{id, low.data(), 1024, true}, fill{id, low.data(), 1024, false, 1024};
+        CHECK(rig.push({&loudOne, 1}, 1024, rig.recover()).status == BlockStatus::rendered);
+        CHECK(rig.push({&quiet, 1}, 1024).reducedFrames == 1024 && rig.left[1023] == rig.left[0]);  // held down
+        CHECK(rig.push({&quiet, 1}, 1024).status == BlockStatus::rendered && rig.left[1023] > rig.left[0]);  // coming up
+        const float last = rig.left[1023];
+        const auto held = rig.push({&fill, 1}, 1024, {true, 0, true});
+        CHECK(held.status == BlockStatus::held && held.filledFrames == 1024 && rig.left[0] == last && rig.left[1023] == last);
+        CHECK(rig.push({&quiet, 1}, 1024).status == BlockStatus::rendered && rig.left[1023] > last);
+        rig.core.stopOutput();
+        const auto locked = rig.push({&loudOne, 1}, 1024);
+        CHECK(locked.status == BlockStatus::locked && locked.mixPeak == 0 && locked.overFrames == 0 && locked.reducedFrames == 0);
+        rig.silent(1024);
+        CHECK(rig.push({&quiet, 1}, 1024, rig.recover()).reducedFrames == 0 && rig.left[1023] == 0.25f);
+    }
+}
+
 void noAllocation() {
     Rig rig;
+    rig.core.setLimiter(true);
     float pcm[256]{0.25f};
     const SourceBlock source{rig.core.registerMono(0.5f), pcm, 256, true};
     const SourceBlockView view{&source, 1};
@@ -550,6 +677,7 @@ int main(int argc, char** argv) {
     else if (name == "supply_hold") supplyHold();
     else if (name == "supply_fill") supplyFill();
     else if (name == "stereo") stereo();
+    else if (name == "loud") loud();
     else if (name == "no_allocation") noAllocation();
     else return 2;
 }

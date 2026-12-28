@@ -69,6 +69,12 @@ bool safeOutput(StereoOutputView out, SourceBlockView sources,
 
 } // namespace
 
+void OutputLimiter::prepare(unsigned rate) noexcept {
+    hold_ = static_cast<std::uint32_t>(holdSec * rate);
+    step_ = 1.0 - std::exp(-1.0 / (releaseSec * rate));
+    reset();
+}
+
 bool AudioCore::prepare(Format actual, Limits limits, Workspace& workspace, Context generation) noexcept {
     shutdown();
     if (actual.sampleRate < 8000 || actual.sampleRate > 192000
@@ -78,6 +84,7 @@ bool AudioCore::prepare(Format actual, Limits limits, Workspace& workspace, Cont
     context_ = generation;
     limits_ = limits;
     workspace_ = &workspace;
+    limiter_.prepare(actual.sampleRate);
     return true;
 }
 
@@ -296,6 +303,25 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         report.outputPeak = std::max(report.outputPeak, std::abs(result));
         return result;
     };
+    const auto writeFrame = [&](std::size_t sample, double l, double r, bool still) noexcept {
+        const double peak = std::max(std::abs(l), std::abs(r));
+        report.mixPeak = std::max(report.mixPeak, static_cast<float>(std::min(peak, double(std::numeric_limits<float>::max()))));
+        report.overFrames += peak > outputCeiling;
+        if (limit_) {
+            const double gain = limiter_.next(peak, still);
+            if (gain < 1.0) {
+                l *= gain;
+                r *= gain;
+                ++report.reducedFrames;
+            }
+        }
+        out.left[sample] = writeSample(l);
+        out.right[sample] = writeSample(r);
+    };
+    const auto nothingPlayed = [&]() noexcept {
+        report.outputPeak = report.mixPeak = 0.0f;
+        report.clampedSamples = report.overFrames = report.reducedFrames = 0;
+    };
     if (control.permitted && ready == 0 && control.supplyOut && hold_.maxFrames && hold_.refill && !control.recoverRevision) {
         // Only an output that was open at this very revision: any Stop, lock,
         // deadline or fault since moved the revision on and is never undone.
@@ -307,17 +333,14 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
             && (!hooks.gate || hooks.gate(hooks.data, false)) && safetyRevision() == revision) {
             // APR-006: the outage's first fillFrames may carry concealment.
             const auto sounding = before < hold_.fillFrames ? std::min<std::uint64_t>(filled, hold_.fillFrames - before) : 0;
-            for (std::size_t sample = 0; sample < sounding; ++sample) {
-                out.left[sample] = writeSample(left[sample]);
-                out.right[sample] = writeSample(right[sample]);
-            }
+            // BL-049: not louder than the original was: the limiter does not come up meanwhile.
+            for (std::size_t sample = 0; sample < sounding; ++sample) writeFrame(sample, left[sample], right[sample], true);
             if (sounding && ((hooks.gate && !hooks.gate(hooks.data, false)) || safetyRevision() != revision)) {
                 // Stopped, locked or no longer permitted meanwhile: silent at once, and not a hold any more.
                 silence();
                 openRevision_ = 0;
                 resetRamps();
-                report.outputPeak = 0.0f;
-                report.clampedSamples = 0;
+                nothingPlayed();
                 report.status = BlockStatus::locked;
                 report.safetyRevision = safetyRevision();
                 return report;
@@ -359,14 +382,13 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         const auto mixed = static_cast<float>(std::clamp(value, -floatLimit, floatLimit));
         return mixed * fade;
     };
+    if (recovery) limiter_.reset();
     for (std::size_t sample = 0; sample < stamp.frames; ++sample) {
         if (recovery) {
             const auto fade = static_cast<float>(sample + 1) / static_cast<float>(stamp.frames);
-            out.left[sample] = writeSample(applyRecovery(left[sample], fade));
-            out.right[sample] = writeSample(applyRecovery(right[sample], fade));
+            writeFrame(sample, applyRecovery(left[sample], fade), applyRecovery(right[sample], fade), false);
         } else {
-            out.left[sample] = writeSample(left[sample]);
-            out.right[sample] = writeSample(right[sample]);
+            writeFrame(sample, left[sample], right[sample], false);
         }
     }
 
@@ -376,8 +398,7 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         silence();
         openRevision_ = 0;
         resetRamps();
-        report.outputPeak = 0.0f;
-        report.clampedSamples = 0;
+        nothingPlayed();
         report.status = BlockStatus::locked;
         return report;
     }

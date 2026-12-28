@@ -230,4 +230,11 @@ inline std::string ticksText(const TickMeter& m, double rate) {
     return t;
 }
 
+// BL-049: how long the mix was above the output ceiling, and how long the limiter had it turned down.
+inline std::string loudText(const DeviceSession& s, double rate) {
+    char t[96];
+    std::snprintf(t, sizeof t, "over_ceiling_ms=%.1f turned_down_ms=%.1f", double(s.overFrames()) * 1000 / rate, double(s.reducedFrames()) * 1000 / rate);
+    return t;
+}
+
 }  // namespace jamroom::audio::p2::playing

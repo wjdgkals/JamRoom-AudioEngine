@@ -64,6 +64,8 @@ public:
         holdMs_ = ms < maxSupplyHoldMs ? ms : maxSupplyHoldMs;
         holdRefill_ = refill > 5 ? refill : 5;  // held at most about 1/6 of the time in the long run
     }
+    // BL-049, before open: OutputLimiter. Default off.
+    void setLimiter(bool on) noexcept { core_.setLimiter(on); }
     // Stage 4.5.5d: `sources` mono sources (1..packetSources; was always 2).
     // The core gets one spare slot, so a sole source can be replaced without
     // emptying the core (which would lock output).
@@ -143,6 +145,7 @@ public:
     std::uint64_t supplyLeft() const noexcept { return core_.supplyLeft(); }
     // Callback thread: frames of the last block that were concealment in a held output.
     std::size_t filledFrames() const noexcept { return last_.audio.filledFrames; }
+    const BlockReport& lastAudio() const noexcept { return last_.audio; }  // callback thread
     // Callback thread: safety revision of the block the last checks were made
     // on (not the core's current revision, which a Stop may have moved since).
     std::uint64_t checkedRevision() const noexcept { return last_.audio.safetyRevision; }

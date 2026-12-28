@@ -316,6 +316,7 @@ int main(int argc, char** argv) {
         else if (k == "skip") cfg.recovery.skipStall = v == "1";  // BL-022 research: after a stall of the own device go on with the sound of now
         else if (k == "stereo") cfg.sendChannels = v == "1" ? 2 : 1;  // BL-015: everyone sends two channels (the same signal on both)
         else if (k == "sinc") cfg.sincResampler = v == "1";  // BL-016 research
+        else if (k == "limit") cfg.limiter = v == "1";  // BL-049 research
         else if (k == "conceal") cfg.recovery.conceal = v == "1";  // BL-014 research
         else if (k == "autolead") cfg.autoLead = v == "1";  // APR-010 (default 1): enough lead for the device's callbacks
         else if (k == "refill") cfg.steadyRefill = v == "1";  // BL-027 (default 1, APR-004): no false underrun while playing
@@ -582,7 +583,7 @@ int main(int argc, char** argv) {
         if (last > from) ticks.push(out.data() + from, out.data() + from, last - from);
         std::printf("quality %s %s latency_ms_p50=%s p95=%s p99=%s growth_ms=%s latency_kind=virtual_devices\n", i == 0 ? "b->a" : "a->b", playing::soundText(S[i]->heard, b, 48000).c_str(),
                     playing::number(m.p50, 2).c_str(), playing::number(m.p95, 2).c_str(), playing::number(m.p99, 2).c_str(), playing::number(growths[i], 2).c_str());
-        std::printf("quality_output listener=%s %s cpu_pct=%.1f cpu_of=both_participants_and_virtual_devices\n", S[i]->name, playing::ticksText(ticks, 48000).c_str(), cpuPct);
+        std::printf("quality_output listener=%s %s %s cpu_pct=%.1f cpu_of=both_participants_and_virtual_devices\n", S[i]->name, playing::ticksText(ticks, 48000).c_str(), playing::loudText(S[i]->eng->session(), 48000).c_str(), cpuPct);
     }
     if (bridge) {
         // The same two directions at the body's device (HostBackend callbacks):
