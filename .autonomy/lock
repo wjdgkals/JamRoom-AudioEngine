@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261228-1757 2026-12-28T19:01:23Z BL-056 implemented and reviewed, CI pending
+state=held
+holder=run-20261228-1957
+started=2026-12-28T19:57:51Z
+heartbeat=2026-12-28T19:57:51Z
+note=-
