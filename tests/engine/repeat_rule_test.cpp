@@ -103,6 +103,24 @@ int main(int argc, char** argv) {
         m.says = [lose = sometimes(5, 1)](double t, bool copies) mutable { return Answer{!copies, lose(t)}; };
         m.run(40);
         expect(m.fails.size() == 1 && m.onS < 0.8, "full: so does silence");
+        // A queue too slow for the trial to see, on a line that is held up now and then (its
+        // losses come with that): found out later, and as a failure, not every few seconds anew.
+        for (const double perS : {0.003, 0.02, 0.1})
+            for (const bool spikes : {false, true}) {
+                Line q;
+                double queue = 0, worst = 0, last = 0;
+                q.says = [&, lose = sometimes(2, 1)](double t, bool copies) mutable {
+                    queue = std::max(0.0, queue + (t - std::exchange(last, t)) * (copies ? perS : -perS));
+                    worst = std::max(worst, queue);
+                    const int n = lose(t);
+                    return Answer{true, copies ? 0 : n, 20000 + std::int64_t(queue * 1e6) + (spikes && std::fmod(t, 2.0) < 0.2 ? 300000 : 0)};
+                };
+                q.run(1800);
+                char b[160];
+                std::snprintf(b, sizeof b, "full: a queue growing %.0f ms a second%s: ", perS * 1000, spikes ? ", held up every 2 s" : "");
+                std::printf("INFO %sbegun %zu, given up %zu, on %.0f s, worst %.0f ms\n", b, q.starts.size(), q.fails.size(), q.onS, worst * 1000);
+                expect(q.starts.size() <= 6 && q.fails.size() + 1 >= q.starts.size() && worst < 0.25, std::string(b) + "given up, ever more rarely");
+            }
     } else if (which == "rough") {
         // A rough line that copies do help: spikes of delay, answers lost, short stops after which
         // all that waited comes at once.
@@ -148,15 +166,20 @@ int main(int argc, char** argv) {
         U z = 7;
         RepeatRule r;
         U now = 1000000;
+        int trials = 0;
         for (int i = 0; i < 2000000; ++i) {
             z = z * 6364136223846793005ull + 1442695040888963407ull;
             now += (z >> 60) * 1000;
             const std::int64_t age = (z >> 58) & 1 ? std::int64_t(z) : (z >> 57) & 1 ? INT64_MIN : INT64_MAX;
             r.report(now, std::int32_t(z >> 13), age);
+            const auto was = r.phase();
             (void)r.step(now, (z >> 50) & 1);
-            if (!(z >> 54)) r.idle();
+            trials += was == Phase::watch && r.phase() == Phase::trial;
         }
-        expect(true, "hostile: any numbers are taken");
+        std::printf("INFO hostile: %d trials in %.0f s\n", trials, double(now) / 1e6);
+        expect(trials > 0 && double(trials) < double(now) / 1e6 / 3, "hostile: any numbers are taken, and trials stay seconds apart");
+        r.idle();
+        expect(!r.on(), "hostile: idle ends it");
     } else {
         std::printf("unknown scenario %s\n", which.c_str());
         return 2;

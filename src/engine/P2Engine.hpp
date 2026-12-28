@@ -1964,7 +1964,10 @@ public:
                 if (!aoo_source_process(src_, send, int32_t(cfg_.block), oscAt(tagNs)))
                     stats_.txEnqueueFail.fetch_add(1, std::memory_order_relaxed);
                 else if (trace_ && on) trace_->log[trace::enqueue].add(trace::nowNs(), input_.lastPullFrame(), 0);
-                if (cfg_.repeatAuto) decideCopies(now, on);
+                if (cfg_.repeatAuto) {
+                    tagAhead_ = std::llround(tagUs - txClock_.timeUs(double(s * cfg_.block)));
+                    decideCopies(now, on);
+                }
                 copyBlock_ = s;
                 copyToken_ = token;
                 copyAt_ = now;
@@ -2934,6 +2937,7 @@ private:
             if (e == sl.txSeen) continue;
             if (sl.txAdded) aoo_source_remove_sink(src_, &sl.txEp, 1);
             sl.txAdded = false;
+            sl.copying.store(false, std::memory_order_relaxed);
             if (PeerState(c & 3) == PeerState::active) {
                 sl.txEp = {&tx_, sl.peerRx};
                 sl.copies.clear();
@@ -2964,14 +2968,15 @@ private:
             for (unsigned i = 0; i < cfg_.peers; ++i) any |= (*slots_)[i].txAdded && (*slots_)[i].rule.phase() == RepeatRule::Phase::trial;
             return any;
         };
-        const bool before = tries();
-        bool trying = before;
+        bool trying = tries();
+        // Large callbacks bring this thread here as rarely as they come.
+        const U held = std::max<U>(100000, U(2e6 * double(biggest_.load(std::memory_order_relaxed)) / (rate_ > 0 ? rate_ : 48000.0)));
         for (unsigned i = 0; i < cfg_.peers; ++i) {
             auto& sl = (*slots_)[i];
             if (!sl.txAdded) continue;
             const auto was = sl.rule.phase();
             if (quiet) sl.rule.idle();
-            else if (sl.rule.step(now, !trying)) {
+            else if (sl.rule.step(now, !trying, held)) {
                 stats_.txRepeatFails.fetch_add(1, std::memory_order_relaxed);
                 for (unsigned j = 0; j < cfg_.peers; ++j) if (j != i) (*slots_)[j].rule.disturbed(now);
             }
@@ -2984,12 +2989,14 @@ private:
             if (!sl.rule.on()) sl.copies.n = 0;
             sl.copying.store(sl.rule.on(), std::memory_order_relaxed);
         }
-        if (const bool after = tries(); after != before) (void)askEvery(after ? RepeatRule::trialPingMs : RepeatRule::pingMs);
+        // Whoever was in a trial may also have left.
+        if (const int32_t ms = tries() ? RepeatRule::trialPingMs : RepeatRule::pingMs; ms != askedMs_) (void)askEvery(ms);
     }
     // AOO's own rule is once a second, to everyone.
-    bool askEvery(int32_t ms) noexcept { return aoo_source_set_option(src_, aoo_opt_ping_interval, &ms, sizeof(ms)) != 0; }
+    bool askEvery(int32_t ms) noexcept { askedMs_ = ms; return aoo_source_set_option(src_, aoo_opt_ping_interval, &ms, sizeof(ms)) != 0; }
     // A participant's answer to a ping: what it could not play since the last one,
-    // and the time of the block the ping went out with.
+    // and the time of the block the ping went out with. That time is on the tags' axis,
+    // which never follows a step of the device (a dropout): tagAhead_ takes it back.
     static int32_t sourceEvents(void* user, const aoo_event** ev, int32_t n) {
         auto& e = *static_cast<P2Engine*>(user);
         for (int32_t k = 0; e.cfg_.repeatAuto && k < n; ++k) {
@@ -2997,7 +3004,7 @@ private:
             const auto& p = *reinterpret_cast<const aoo_ping_event*>(ev[k]);
             const U now = e.clock_.now(e.clock_.data);
             for (unsigned i = 0; i < e.cfg_.peers; ++i)
-                if (auto& sl = (*e.slots_)[i]; sl.txAdded && p.endpoint == &sl.txEp) sl.rule.report(now, p.lost_blocks, std::int64_t(now) - usOf(p.tt1));
+                if (auto& sl = (*e.slots_)[i]; sl.txAdded && p.endpoint == &sl.txEp) sl.rule.report(now, p.lost_blocks, std::int64_t(now) - (usOf(p.tt1) - e.tagAhead_));
         }
         return 1;
     }
@@ -4081,6 +4088,7 @@ private:
             if (sl.sink) aoo_sink_free(sl.sink);
             sl.sink = nullptr;
             sl.txAdded = sl.rxOn = false;
+            sl.copying.store(false, std::memory_order_relaxed);
         }
     }
     void initThread() noexcept {
@@ -4577,6 +4585,8 @@ private:
     U copyBlock_{}, copyToken_{}, copyAt_{};  // BL-050, TX worker: what is being sent
     bool copying_{};
     U refusedAt_{};                           // BL-051: since when nothing sent may be heard (0: it may)
+    std::int64_t tagAhead_{};                 // of the last block: its tag minus its device time (us)
+    int32_t askedMs_{};                       // the time between pings now
     bool toDeadline_{};  // BL-029: aooResendLimit -2
     bool adaptive_{};    // BL-013 C2
     int askAfter_{};     // C4: JamroomResend::after
