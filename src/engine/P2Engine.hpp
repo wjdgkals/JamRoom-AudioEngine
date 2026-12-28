@@ -803,7 +803,7 @@ struct P2Config {
         // +1 one such block was played (CP6: played but not identified).
         unsigned resyncBlocks{0};
         unsigned starveBlocks{19}; // unplayable RX ticks before `gap` becomes `starved` (~100 ms)
-        unsigned staleArrivals{6}; // datagrams in one RX tick of a returning stream: a stale backlog (more if its blocks are shorter: Slot::steady)
+        unsigned staleArrivals{6}; // blocks in one RX tick of a returning stream: a stale backlog (more if its blocks are shorter: Slot::steady)
         bool resetOnResume{true};  // reset the participant's AOO source queue when it returns
         unsigned rampFrames{64};   // fade-in when a slot plays after unplayed frames (0: off)
         // BL-014 (docs/CONCEAL_BL014.md, research, default off): one stage for
@@ -1299,7 +1299,7 @@ struct StreamEvent {
     unsigned slot{};
     StreamState from{}, to{};   // equal: an unplayable tick without a change
     bool playable{};
-    unsigned arrived{};         // datagrams since the previous tick
+    unsigned arrived{};         // blocks since the previous tick
     U sinceArrivalUs{};         // since the newest datagram (~0: none yet)
     U wakeLateUs{};             // this tick ran this long after it was due
     float fill{};               // AOO queue fill ratio after the tick (-1: unknown)
@@ -2238,7 +2238,7 @@ private:
         bool rxOn{};
         // 4.5.5e RX worker: stream state machine of the current participant
         StreamState st{StreamState::absent};
-        U arrived{};       // datagrams since the last tick
+        U arrived{};       // blocks since the last tick (their first datagrams)
         U lastArrivalUs{}; // BL-001 log only: newest datagram (engine clock)
         U newestUs{};      // BL-048, `adaptive`: when block `newest` came
         U downSince{};     // first unplayable tick of the current outage
@@ -2261,8 +2261,8 @@ private:
         // APR-005: the latest requests with the time (us) left until the block
         // was to play, the time that must be left for one to be of use (as
         // learned), requests that may be made, when to try a hopeless one again.
-        // done: the block has come.
-        struct Ask { int32_t seq{-1}; U n{}; bool known{}; double left{}; bool done{}; };
+        // done: the block has come; parts: which of it in this answer (one bit each).
+        struct Ask { int32_t seq{-1}; U n{}; bool known{}; double left{}; bool done{}; U parts{}; };
         std::array<Ask, 32> asks{};
         U askN{};
         double askNeed{-1e9}, askCredit{askBurst}, probeAt{};
@@ -2356,7 +2356,7 @@ private:
         U usual{};       // BL-010: most datagrams in one RX tick while playing, since the last return
         bool dropped{};  // BL-010: the early drop was used in this outage
         unsigned least{}, leastWas{}, leastOf{};  // smallest burst of these and of the 32 before (0: none)
-        U burst{};       // 4.5.5f: most datagrams in one RX tick since the outage began
+        U burst{};       // 4.5.5f: most blocks in one RX tick since the outage began
         // published: epoch << 8 | StreamState (RX writes, anyone reads)
         std::atomic<U> stream{0};
         // 4.5.5e device thread: fade-in / concealment across callbacks
@@ -3143,8 +3143,9 @@ private:
     // <id> <salt> <seq> ..., or the compact "/d" <salt> <seq> ...) the stream it is
     // of and its sequence number (4.5.5f), of a format ("/aoo/sink/<id>/format" <id>
     // <version> <salt> ...) the stream it begins (BL-042). The OSC address, type tags
-    // and big-endian int32 only. seq: -1 if it is not data.
-    struct Header { int32_t seq{-1}, salt{}; bool format{}; };
+    // and big-endian int32 only. seq: -1 if it is not data. part: BL-015, of a block
+    // too long for one datagram, 0 for the first and for a whole one (compact: always).
+    struct Header { int32_t seq{-1}, salt{}; bool format{}; int32_t part{}; };
     static Header header(const char* x, int l) noexcept {
         if (l < 16 || x[0] != '/') return {};
         int a = 0;
@@ -3168,7 +3169,9 @@ private:
         };
         if (format) return {-1, number(last), true};
         const auto seq = number(last);
-        return {seq == INT32_MAX ? -1 : seq, number(last - 1), false};  // BL-032: the sink refuses it, too (there is none after it)
+        // <id> <salt> <seq> <rate, 8 bytes> <channel> <size> <parts> <part>
+        const int32_t part = !compact && t + 9 < l && !std::memcmp(x + t + 1, "iiidiiii", 8) && v + 36 <= l ? number(8) : 0;
+        return {seq == INT32_MAX ? -1 : seq, number(last - 1), false, std::clamp(part, 0, 63)};  // BL-032: the sink refuses it, too (there is none after it)
     }
     static U digest(const char* x, int l) noexcept {  // FNV-1a
         U h = 0xcbf29ce484222325ull;
@@ -3196,7 +3199,7 @@ private:
         sl.shift = nothing;
     }
     void deliver(Slot& sl, const char* x, int l) {
-        const auto [seq, salt, format] = header(x, l);
+        const auto [seq, salt, format, part] = header(x, l);
         bool behind = false, back = false;
         // BL-050: a copy of what AOO was given already. Nothing here may count it
         // as data that came: not as a backlog, a late block or the return of the stream.
@@ -3238,10 +3241,11 @@ private:
         // BL-042: only of the stream AOO plays. What still comes of the one before
         // it, or comes before its format, AOO refuses: it says nothing here either.
         if (seq >= 0 && sl.saltSet && salt == sl.salt) {
-            sl.stats.resendCame.fetch_add(seq <= sl.newest, std::memory_order_relaxed);
-            behind = seq <= sl.newest;
-            if (!behind) sl.askCredit = std::min(double(askBurst), sl.askCredit + 1.0 / 16);
-            measure(sl, seq);
+            const bool more = part > 0 && seq == sl.newest;  // BL-015: the rest of the newest block
+            behind = seq <= sl.newest && !more;
+            sl.stats.resendCame.fetch_add(behind, std::memory_order_relaxed);
+            if (seq > sl.newest) sl.askCredit = std::min(double(askBurst), sl.askCredit + 1.0 / 16);
+            if (!more) measure(sl, seq);
             if (sl.newest >= 0 && seq > sl.newest + 1) sl.missTo = seq - 1;
             if (seq > sl.newest) {
                 sl.newest = seq;
@@ -3273,8 +3277,9 @@ private:
             sl.saltSet = true;
             newStream(sl);
         }
-        if (behind) answered(sl, seq, taken);
-        sl.arrived += !(behind && sl.copied);
+        if (behind) answered(sl, seq, part, taken);
+        // Blocks, not datagrams: in parts each was taken for as many (BL-015).
+        sl.arrived += part == 0 && !(behind && sl.copied);
         if (streamLog_) sl.lastArrivalUs = clock_.now(clock_.data);
         sl.stats.arrivals.fetch_add(1, std::memory_order_relaxed);
     }
@@ -3316,11 +3321,17 @@ private:
     // request back, one for a block that had come after all takes it again: what
     // helps is not limited, what does not (a line without room, a sender that
     // does not answer, blocks merely out of order) stays under 1/16 of the stream.
-    void answered(Slot& sl, int32_t seq, bool taken) noexcept {
+    void answered(Slot& sl, int32_t seq, int32_t part, bool taken) noexcept {
+        const U bit = U(1) << part;
         Slot::Ask *first = nullptr, *last = nullptr;  // the requests for this block, by age
         for (auto& a : sl.asks) {
             if (a.seq != seq) continue;
-            if (a.done) { sl.askCredit = std::max(-double(askBurst), sl.askCredit - 1); return; }  // it was there already
+            if (a.done) {
+                const bool again = a.parts & bit;  // it was there already; else the rest of the same answer (BL-015)
+                if (again) sl.askCredit = std::max(-double(askBurst), sl.askCredit - 1);
+                a.parts = again ? bit : a.parts | bit;  // once for each answer, not for each of its parts
+                return;
+            }
             if (!first || a.n < first->n) first = &a;
             if (!last || a.n > last->n) last = &a;
         }
@@ -3332,6 +3343,7 @@ private:
         if (taken) {
             *last = by;
             last->done = true;
+            last->parts = bit;
             sl.askCredit = std::min(double(askBurst), sl.askCredit + 1);
             if (by.known && by.left < sl.askNeed) {
                 sl.askNeed = by.left;
@@ -4120,9 +4132,9 @@ private:
         f.header.codec = AOO_CODEC_PCM;
         f.header.samplerate = int32_t(rate_);
         const int32_t channels = int32_t(cfg_.sendChannels);
-        // BL-015: a block of up to 256 frames stays one datagram. In two, either
-        // one lost is the block lost, and the receiver counts datagrams as blocks.
-        const int32_t datagram = channels == 2 ? 1200 : 600;
+        // BL-015: a block stays one datagram as long as a path takes it whole (mono up
+        // to 560 frames, stereo up to 280). In two, either one lost is the block lost.
+        constexpr int32_t datagram = 1200;
         f.header.nchannels = channels;
         f.header.blocksize = int32_t(cfg_.block);
         f.bitdepth = AOO_PCM_INT16;

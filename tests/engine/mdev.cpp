@@ -2539,6 +2539,7 @@ int main(int argc, char** argv) {
         double jitterMs{}, jitterSec{};  // until then
         unsigned seed{1};
         double rateLater{};   // from 12 s on, the sender's device opened again (0: not)
+        unsigned channels{1};  // the sender's
     };
     struct PairHeard {
         std::unique_ptr<Sim> s;
@@ -2552,6 +2553,7 @@ int main(int argc, char** argv) {
         auto& s = *r.s;
         s.lead = 3; s.aooMs = c.aooMs; s.resend = c.resend; s.noRef = true; s.wakeTimes = true; s.seconds = c.seconds; s.adapt = c.adapt;
         s.p[0].block = c.mine; s.p[1].block = c.theirs;
+        s.p[1].channels = c.channels; s.p[1].inputs = int(c.channels);
         s.sizes = {{c.mine}, {c.callback ? c.callback : c.theirs}};
         s.p[0].rec.supplyHoldMs = 500;
         s.p[0].fault = std::make_unique<FaultPlan>();
@@ -2704,6 +2706,54 @@ int main(int argc, char** argv) {
             pairLine(n, r);
             expect(int(r.st().bufferFrames) == made * 64, n + "the buffer made: " + std::to_string(r.st().bufferFrames.load()) + " frames");
             expect(int(e.advisedBlocks(0)) == made && r.st().margin.seconds > 0, n + "advised from it");
+        }
+    };
+    // BL-015: a block too long for one datagram comes in parts. They are one block:
+    // as datagrams, two of 512 were a burst to a listener of 128, never its rhythm,
+    // and what the queue needs for it was drained.
+    for (const unsigned theirs : {512u, 1024u})
+        tests["stereo-parts-" + std::to_string(theirs)] = [pairRun, pairLine, pairName, theirs] {
+            for (const unsigned mine : {512u, 256u, 128u, 64u})
+                for (const unsigned cb : {512u, 1024u})
+                    for (const double ms : {0.0, 12.0, 60.0}) {
+                        if (ms > 12 && theirs > 512) continue;  // docs/STEREO_BL015.md, section 6
+                        Pair c;
+                        c.mine = mine; c.theirs = theirs; c.callback = cb; c.seconds = 26; c.stallMs = ms; c.aooMs = 20;
+                        const std::string n = pairName("stereo-parts", c) + "callbacks of " + std::to_string(cb) + ", " + std::to_string(int(ms)) + " ms late: ";
+                        const auto one = pairRun(c);
+                        c.channels = 2;
+                        const auto two = pairRun(c);
+                        pairLine(n + "mono ", one); pairLine(n + "stereo ", two);
+                        if (ms > 12) {  // how much comes in the first tick after it depends on the number of datagrams
+                            expect(two.st().gaps <= 1 && two.lost == 0 && two.after > 0 && two.after < two.before + 0.5, n + "one interruption, and no delay that stays");
+                            continue;
+                        }
+                        expect(two.st().gaps == 0 && two.lost == 0 && two.before == one.before && two.after == one.after, n + "what mono gives");
+                        // Two blocks at once to a listener of as long ones are drained a little in mono as well.
+                        if (mine < 512) expect(two.after > 0 && std::fabs(two.after - two.before) < 0.5, n + "the delay stays what it began with");
+                    }
+        };
+    // Late at random, and blocks lost whole: every part of an answer is of use.
+    tests["stereo-parts-rough"] = [pairRun, pairLine, pairName] {
+        for (const unsigned mine : {128u, 64u}) for (const unsigned seed : {1u, 2u, 3u}) {
+            Pair c;
+            c.mine = mine; c.theirs = 512; c.channels = 2; c.seconds = 60; c.aooMs = 20;
+            std::minstd_rand rnd{seed};
+            const auto u = [&] { return double(rnd() - 1) / double(std::minstd_rand::max()); };
+            for (double at = 11; at < 58; at += 0.1 + 0.9 * u()) c.late.push_back({0, at, at + 24 * u() / 1000, 2, 0});
+            const auto r = pairRun(c);
+            const std::string n = pairName("stereo-parts-rough", c) + std::to_string(seed) + ": ";
+            pairLine(n, r);
+            expect(r.gaps == 0 && r.lost == 0 && r.before > 0 && std::fabs(r.after - r.before) < 0.5, n + "not interrupted, the delay stays");
+        }
+        for (const unsigned mine : {512u, 256u, 128u}) {
+            Pair c;
+            c.mine = mine; c.theirs = 512; c.channels = 2; c.seconds = 60; c.aooMs = 60; c.rttMs = 4;
+            for (double at = 11; at < 58; at += 0.2) c.late.push_back({0, at, at + 0.0107, 1, 0});  // one block of nineteen: what new blocks earn
+            const auto r = pairRun(c);
+            const std::string n = pairName("stereo-parts-rough", c) + "one block of nineteen lost: ";
+            pairLine(n, r);
+            expect(r.gaps == 0 && r.used > 400 && r.lost * 20 < r.used, n + "asked for and repaired");
         }
     };
     // The sender comes back with blocks of another length: nothing counted in the
@@ -4089,6 +4139,7 @@ int main(int argc, char** argv) {
         };
     tests["repeat-parts"] = [twiceRun, twiceLine] {
         Twice c{512, 3, 20, 0, 0.03};
+        c.with = [](Sim& s) { for (auto& q : s.p) q.channels = 2; };  // in mono 512 frames are one
         const auto off = twiceRun(c);
         twiceLine("repeat-parts: ", c, off);
         c.repeat = 1;

@@ -312,7 +312,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               life-short-rough-256 life-short-rough-128 life-short-rough-64
               stereo-mixed-256 stereo-mixed-128 stereo-mixed-64 stereo-mixed-variable-256 stereo-mixed-variable-128 stereo-mixed-variable-64  # BL-015
               stereo-same-256 stereo-same-128 stereo-same-64 stereo-loss-256 stereo-loss-128 stereo-loss-64
-              stereo-daw-256 stereo-daw-128 stereo-daw-64 stereo-balance stereo-change stereo-stop stereo-load
+              stereo-daw-256 stereo-daw-128 stereo-daw-64 stereo-balance stereo-change stereo-stop stereo-load stereo-parts-512 stereo-parts-1024 stereo-parts-rough
               sinc-same-256 sinc-same-128 sinc-same-64 sinc-quality sinc-rates rate-ticks rate-far-256 rate-far-128 rate-far-64 rate-blocks rate-fold  # BL-016
               pair-callbacks-256 pair-callbacks-128 pair-callbacks-64 pair-resend pair-rough pair-late pair-rates pair-advice pair-change pair-start  # BL-037
               drift-plain drift-adapt drift-conceal drift-stereo drift-sinc drift-all drift-reopen drift-bursts-128 drift-bursts-64 drift-callbacks-256 drift-callbacks-128 uneven-callbacks-256 uneven-callbacks-128 drift-calms headroom-policy
