@@ -444,7 +444,7 @@ if(JAE_BUILD_TOOLS)
             target_link_libraries(pair_session_test PRIVATE ws2_32 winmm)
         endif()
         add_test(NAME pair_options COMMAND pair_session_test options ${CMAKE_CURRENT_BINARY_DIR})  # BL-056
-        foreach(s held reopen silent stall self leave latency echo large own three)
+        foreach(s held reopen silent stall self leave latency echo large own three back)
             add_test(NAME engine_pair_${s} COMMAND pair_session_test ${s} ${CMAKE_CURRENT_BINARY_DIR})
             set_tests_properties(engine_pair_${s} PROPERTIES TIMEOUT 120 LABELS realtime)
         endforeach()

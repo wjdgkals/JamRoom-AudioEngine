@@ -281,6 +281,8 @@ public:
     void state(bool sending, std::int32_t inputFrames) noexcept { sending_ = sending; inputFrames_ = inputFrames; }
     // Any thread: whether what comes from this peer is played.
     void open(std::size_t i, bool yes) noexcept { from_[i].open = yes; }
+    // Any thread: whether this peer may be sent pieces of our input. Not before it has answered.
+    void may(std::size_t i, bool yes) noexcept { from_[i].may = yes; }
     // The latency in ms of `s`, which came in at `at` of our clock; none: not found.
     static std::optional<double> search(const Tap& tap, const Snippet& s, double at, double before, double after, unsigned others = 0) {
         Tap::Heard h;
@@ -294,7 +296,7 @@ public:
 private:
     struct Coming { std::uint32_t id{}; unsigned have{}; Snippet s; };
     struct From {  // one peer
-        std::atomic<bool> open{false};
+        std::atomic<bool> open{false}, may{false};
         Coming coming{};
         Snippet theirs{};
         bool isTheirs{};
@@ -325,6 +327,7 @@ private:
         for (const float v : s.x) peak = std::max(peak, std::fabs(v));
         ++id_;
         for (std::size_t to = 0; to < from_.size(); ++to) {
+            if (!from_[to].may) continue;
             double hears;
             { std::lock_guard<std::mutex> g(m_); hears = from_[to].r.heard.middle(); }
             for (unsigned k = 0; k < Piece::pieces; ++k) {

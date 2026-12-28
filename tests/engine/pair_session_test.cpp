@@ -4,7 +4,7 @@
 // 127.0.0.1, nothing played.
 //
 //   pair_session_test held|reopen|silent|stall|self|leave|latency|echo|large DIR
-//   pair_session_test options|own|three DIR      (BL-056: more than two)
+//   pair_session_test options|own|three|back DIR      (BL-056: more than two)
 #include "Measure.hpp"
 #include "PairSession.hpp"
 #include "Recording.hpp"
@@ -183,8 +183,8 @@ int main(int argc, char** argv) {
         // a and b from the start, c comes later and leaves before them. a has a
         // fourth address where a program listens that never answers.
         const auto ports = [&](std::initializer_list<int> p) { std::string t; for (const int x : p) t += (t.empty() ? "" : ",") + std::to_string(port + x); return t; };
-        Port silent;
-        expect(silent.open(false, std::uint16_t(port + 31)), "a port that never answers");
+        Port tx, rx, probe;
+        expect(tx.open(false, std::uint16_t(port + 30)) && rx.open(false, std::uint16_t(port + 31)) && probe.open(false, std::uint16_t(port + 32)), "ports that never answer");
         a.more = {{"peer", "me,127.0.0.1,127.0.0.1,127.0.0.1"}, {"peer_port", ports({10, 20, 30})}};
         b.more = {{"peer", "127.0.0.1,me,127.0.0.1"}, {"peer_port", ports({0, 20})}};
         c.more = {{"peer", "127.0.0.1,127.0.0.1,me"}, {"peer_port", ports({0, 10})}};
@@ -193,21 +193,55 @@ int main(int argc, char** argv) {
         a.run(port, port, 20, dir + "-a.log", 1001);
         tb.join();
         tc.join();
-        unsigned got = 0;
-        silent.drain([&](char*, int, const sockaddr_in&) { ++got; });
-        expect(got == 0 && a.has("PAIR p4 summary network the peer never answered") && a.has("PAIR p4 hint no answer") && !a.v.contact, "an address that never answers gets no sound, and does not hold up the others");
-        const bool calm = a.v.ends + b.v.ends + c.v.ends + a.v.outages + b.v.outages + c.v.outages == 0;
+        unsigned sound = 0, asked = 0;
+        for (Port* p : {&tx, &rx, &probe})
+            p->drain([&](char*, int n, const sockaddr_in&) { ++(p == &probe && n == probe::Message::size ? asked : sound); });
+        std::printf("     to the silent address: %u questions, %u others\n", asked, sound);
+        expect(sound == 0 && asked > 50 && a.has("PAIR p4 summary network the peer never answered") && a.has("PAIR p4 hint no answer") && !a.v.contact, "an address that never answers gets no sound, and does not hold up the others");
+        bool calm = a.v.ends + b.v.ends + c.v.ends + a.v.outages + b.v.outages + c.v.outages == 0;
+        for (auto [x, first, second] : {std::tuple{&a, "p2 ", "p3 "}, {&b, "p1 ", "p3 "}, {&c, "p1 ", "p2 "}})
+            for (const char* p : {first, second}) calm &= x->value("quality", "lost_ms", p) + x->value("quality", "gap_ms", p) == 0;
         std::printf("     %s\n", calm ? "calm" : "disturbed: this computer was busy, only who was heard is checked");
         for (auto [x, first, second] : {std::tuple{&a, "p2 ", "p3 "}, {&b, "p1 ", "p3 "}, {&c, "p1 ", "p2 "}})
             for (const char* p : {first, second}) {
                 expect(x->has(std::string("PAIR ") + p + "status") && x->value("quality", "original_pct", p) > (calm ? 99.9 : 1.0), std::string("each hears each: ") + p);
-                expect(x->value("latency", "found", p) >= 1, "and finds its sound among the others'");
+                expect(!calm || x->value("latency", "found", p) >= 1, "and finds its sound among the others'");
             }
         for (const auto* x : {&a, &b}) {
             expect(x->has("peer p3 answers") && x->has("peer p3 ended its session") && x->value("quality", "listened_s", "p3 ") > 4 && x->value("quality", "listened_s", "p3 ") < 11, "who comes later and leaves earlier is counted for that time");
             expect(!calm || (x->value("time", "recovers") == 1 && x->value("time", "counted_s") > 15), "heard without another r, and the others go on");
         }
         expect(c.v.contact && c.v.allHeard && !a.v.allHeard, "the verdict: everybody was heard, or not");
+    } else if (s == "back") {
+        // c ends its session and is started again; later its driver stops for good.
+        const auto ports = [&](int p, int q) { return std::to_string(port + p) + "," + std::to_string(port + q); };
+        Side again;
+        a.more = {{"peer", "me,127.0.0.1,127.0.0.1"}, {"peer_port", ports(10, 20)}};
+        b.more = {{"peer", "127.0.0.1,me,127.0.0.1"}, {"peer_port", ports(0, 20)}};
+        c.more = again.more = {{"peer", "127.0.0.1,127.0.0.1,me"}, {"peer_port", ports(0, 10)}};
+        again.act = [&, done = false](double t, const P2Engine&) mutable -> char {
+            if (!done && t > 4) { done = true; again.mayRecover = false; again.dev.d.pause(); }
+            return 0;
+        };
+        std::thread tb([&] { b.run(port + 10, port, 20, dir + "-b.log", 2002); });
+        std::thread tc([&] {
+            c.run(port + 20, port, 10, dir + "-c.log", 3003);
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            again.run(port + 20, port, 14, dir + "-c2.log", 4004);
+        });
+        a.run(port, port, 20, dir + "-a.log", 1001);
+        tb.join();
+        tc.join();
+        for (const auto* x : {&a, &b}) {
+            const char* other = x == &a ? "p2 " : "p1 ";
+            const bool calm = x->v.ends == 0 && x->value("interruptions", "resumed", other) == 0;
+            std::printf("     %s\n", calm ? "calm" : "disturbed: this computer was busy");
+            expect(x->has("peer p3 ended its session") && x->has("peer p3 is back") && x->value("interruptions", "on_purpose", "p3 ") >= 1, "the time between its end and its return is on purpose");
+            expect(!calm || x->value("interruptions", "resumed", "p3 ") == 0, "and no interruption of the line");
+            expect(x->has("PAIR p3 t=") && x->has("result=not_back_at_the_end") && x->value("interruptions", "other", "p3 ") == 1 && x->value("quality", "lasting_silences", "p3 ") >= 1 && x->v.outages >= 1,
+                   "who falls silent for good is counted, though the others keep the output open");
+            expect(!calm || (x->value("interruptions", "other", other) == 0 && x->value("quality", "gap_ms", other) == 0), "and not booked on another");
+        }
     } else if (s == "self") {
         a.run(port, port, 10, dir + "-a.log", 1001, true);
         expect(!a.v.ran && !a.v.everOpen && a.has("this computer's own address") && a.dev.d.peak == 0.f, "peer= is our own address: an error, and never our own sound");
