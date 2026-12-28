@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Written by cmake/BuildId.cmake at configure.
+#pragma once
+#define JAE_BUILD_COMMIT "@JAE_BUILD_COMMIT@"

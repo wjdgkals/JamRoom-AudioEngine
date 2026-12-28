@@ -14,6 +14,7 @@
 // The word `me` in the list keeps this side's own place, so that everybody can
 // use the same order and p3 is the same person in every log. With several, a
 // peer gets our sound and is heard only once it has answered.
+#include "BuildId.hpp"
 #include "PathLatency.hpp"
 #include "PeerProbe.hpp"
 #include "PlayingQuality.hpp"
@@ -370,6 +371,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     if (!several && !join(dirs[0])) return fail("peer address");
     const auto free = [&] { return !host.deviceIsFree || host.deviceIsFree(); };
     if (!free()) return fail("daw_bridge_active (a JamRoom Bridge plugin is active in a DAW; the DAW owns the audio device)");
+    log.line("PAIR build commit=%s (the same on every computer?)\n", JAE_BUILD_COMMIT);
     log.line("PAIR config rate=%u buffer=%d inputs=%d input=%s level_db=%.1f block=%u lead=%u aoo_ms=%d seconds=%.0f same_computer=%d echo=%d stall_ms=%u %s\n", request.rate, request.buffer,
              request.inputs, o.input.c_str(), o.levelDb, o.cfg.block, o.cfg.lead, o.cfg.aooBufferMs, o.seconds, int(o.loopback), int(o.echo), o.cfg.deviceStallMs, optionsText(o.cfg).c_str());
     if (several) log.line("PAIR config peers=%zu me=%s (p1, p2, ...: the place in peer=)\n", o.peers.size(), o.me ? ("p" + std::to_string(o.me)).c_str() : "not_given");

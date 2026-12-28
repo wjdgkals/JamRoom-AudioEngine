@@ -97,6 +97,11 @@ endif()
 
 add_library(jae_engine INTERFACE)
 target_include_directories(jae_engine INTERFACE src/engine platform/windows tools)
+if(JAE_BUILD_TOOLS)
+    include(cmake/BuildId.cmake)  # for the logs of the tools
+    jae_write_build_id("${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_include_directories(jae_engine INTERFACE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+endif()
 target_link_libraries(jae_engine INTERFACE jae_device jae_aoo)
 if(WIN32)
     target_link_libraries(jae_engine INTERFACE winmm avrt)  # platform/windows/EngineHost.hpp

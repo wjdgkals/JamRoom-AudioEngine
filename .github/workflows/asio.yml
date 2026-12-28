@@ -22,7 +22,7 @@ permissions:
 jobs:
   asio:
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 150  # the deterministic tests alone take over an hour (windows.yml)
     defaults:
       run:
         shell: pwsh
@@ -30,15 +30,6 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           persist-credentials: false
-      - name: SonoBus checkout at the pinned commit (JUCE 7.0.8 inside)
-        run: |
-          $src = Join-Path $env:RUNNER_TEMP 'sonobus'
-          git -c core.autocrlf=false init -q $src
-          git -C $src remote add origin https://github.com/sonosaurus/sonobus.git
-          git -C $src -c core.autocrlf=false fetch -q --depth 1 origin 35f1062dab196b9838a4bb529c4bf6592b7f5987
-          git -C $src -c core.autocrlf=false -c advice.detachedHead=false checkout -q FETCH_HEAD
-          if ($LASTEXITCODE) { exit 1 }
-          "SONOBUS=$src" >> $env:GITHUB_ENV
       - name: Official ASIO SDK (steinberg.net; runner temp only; checksum and GPLv3 text checked)
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'asiosdk.zip'
@@ -57,30 +48,34 @@ jobs:
           $gpl | ForEach-Object { "gpl_text=$($_.FullName.Substring($root.Length + 1))" } | Tee-Object -FilePath sdk.log -Append
           $readme = Get-ChildItem $root -File -Filter 'README*' | Select-Object -First 1
           if ($readme) { "readme_first_line=$((Get-Content $readme.FullName -TotalCount 1))" | Tee-Object -FilePath sdk.log -Append }
-          "ASIOSDK=$root" >> $env:GITHUB_ENV
           "ASIOZIP=$zip" >> $env:GITHUB_ENV
-      - name: JUCE ASIO compatibility patch (tools/asio/asio_compat.py, temporary checkout only)
-        run: python tools/asio/asio_compat.py $env:SONOBUS $env:ASIOSDK $env:ASIOZIP 2>&1 | Tee-Object -FilePath sdk.log -Append; exit $LASTEXITCODE
-      - name: Configure (JAE_ASIO=ON, pinned SonoBus, AOO and JUCE checksums)
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_WINDOWS_DEVICE=ON -DJAE_ASIO=ON "-DJAE_ASIO_SDK=$env:ASIOSDK" "-DJAE_SONOBUS_SOURCE=$env:SONOBUS" 2>&1 | Tee-Object configure.log; exit $LASTEXITCODE
+      - name: The command a person uses (tools/windows/build.cmd, Windows PowerShell 5.1; docs/START_HERE_KO.md)
+        run: |
+          cmd /c "tools\windows\build.cmd -AsioSdkZip $env:ASIOZIP"
+          $rc = $LASTEXITCODE
+          "build_cmd_rc=$rc" | Tee-Object -FilePath sdk.log -Append
+          # 3: a wall-clock check on a shared runner (engine_pair_realtime, also in the msvc job). Told, not hidden.
+          if ($rc -eq 3) { "::warning::build.cmd: the real-time check of this runner did not pass" }
+          elseif ($rc -ne 0) { exit 1 }
+          foreach ($f in 'p2win.exe', 'p2pair.exe', 'p2bridge.exe', 'p2rec.exe', 'JamRoom Bridge.vst3\Contents\x86_64-win\JamRoom Bridge.vst3') {
+            if (-not (Test-Path "out\JamRoomTest\$f")) { "::error::$f missing in out/JamRoomTest"; exit 1 }
+          }
+          exit 0
       - name: Build everything with JUCE_ASIO=1 (device_juce, p2win, engine, tests)
         run: |
-          cmake --build build --config Release --parallel 2 2>&1 | Tee-Object build.log
+          cmake --build build-asio --config Release --parallel 2 2>&1 | Tee-Object build.log
           $rc = $LASTEXITCODE
-          $w = @(Select-String -Path build.log -Pattern 'juce_ASIO_windows.*warning|p2win.*warning|JuceWasapi.*warning')
+          $w = @(Select-String -Path build.log, build-asio/jamroom-build.log -Pattern 'juce_ASIO_windows.*warning|p2win.*warning|JuceWasapi.*warning')
           "asio_related_warnings=$($w.Count)" | Tee-Object -FilePath sdk.log -Append
           $w | Select-Object -First 20 | ForEach-Object { "::warning::$($_.Line)" }
           exit $rc
       - name: Deterministic tests (same set as the ASIO-off build)
-        run: ctest --test-dir build -C Release -LE "realtime|windows-juce|long" --output-on-failure --parallel 4 --timeout 600 2>&1 | Tee-Object ctest.log; exit $LASTEXITCODE
+        run: ctest --test-dir build-asio -C Release -LE "realtime|windows-juce|long" --output-on-failure --parallel 4 --timeout 600 2>&1 | Tee-Object ctest.log; exit $LASTEXITCODE
       - name: JUCE adapter tests with ASIO compiled in (no driver is loaded)
-        run: ctest --test-dir build -C Release -L windows-juce -V --timeout 60 2>&1 | Tee-Object juce.log; exit $LASTEXITCODE
+        run: ctest --test-dir build-asio -C Release -L windows-juce -V --timeout 60 2>&1 | Tee-Object juce.log; exit $LASTEXITCODE
       - name: p2win list (registry names only; the runner has no ASIO driver)
         run: |
-          # JUCE console app: build/p2win_artefacts/Release/<PRODUCT_NAME>.exe
-          $exe = Get-ChildItem build/p2win_artefacts/Release -Filter *.exe | Select-Object -First 1
-          if (-not $exe) { "::error::p2win executable not built"; exit 1 }
-          $out = & $exe.FullName list 2>&1
+          $out = & .\out\JamRoomTest\p2win.exe list 2>&1
           $rc = $LASTEXITCODE
           $out | Set-Content p2win-list.log
           $out
@@ -96,7 +91,7 @@ jobs:
           if-no-files-found: warn
           path: |
             sdk.log
-            configure.log
+            build-asio/jamroom-build.log
             build.log
             ctest.log
             juce.log

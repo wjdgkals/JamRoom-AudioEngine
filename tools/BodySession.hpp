@@ -162,6 +162,7 @@ inline int run(const Options& o, const Host& host, pair::Log& log) {
         const U now = br::nowUs();
         log.line("event t_ms=%.3f abs_us=%llu %s %s\n", double(now - t0Abs) / 1e3, ull(now), what, detail.c_str());
     };
+    log.line("BODY build commit=%s\n", JAE_BUILD_COMMIT);
     log.line("BODY config block=%u lead=%u aoo_ms=%d seconds=%.0f axis=%s wake=%s bridge_version=%u %s\n", o.cfg.block, o.cfg.lead, o.cfg.aooBufferMs, o.seconds, o.dawAxis ? "daw" : "body",
              br::wakeName(o.wake), br::kVersion, optionsText(o.cfg).c_str());
     log.line("body waiting for the JamRoom Bridge plugin (48 or 44.1 kHz, blocks up to 1024)\n");

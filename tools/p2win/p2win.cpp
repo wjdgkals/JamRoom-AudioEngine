@@ -54,6 +54,7 @@
 #include "device/SimDevice.hpp"
 #include "device/JuceWasapi.hpp"
 #include "WinTimer.hpp"
+#include "BuildId.hpp"
 #include "bridge/PcmBridge.hpp"
 #include "PairSession.hpp"
 
@@ -247,7 +248,10 @@ int main(int argc, char** argv) {
         kv[a.substr(0, eq)] = a.substr(eq + 1);
     }
     Log log;
-    if (!kv["log"].empty()) log.f = std::fopen(kv["log"].c_str(), "w");
+    if (!kv["log"].empty()) {  // an earlier result is never overwritten (as pair::Log)
+        if (auto* old = std::fopen(kv["log"].c_str(), "r")) { std::fclose(old); std::fprintf(stderr, "log file exists already\n"); return 1; }
+        if (!(log.f = std::fopen(kv["log"].c_str(), "w"))) { std::fprintf(stderr, "log file cannot be written\n"); return 1; }
+    }
     const double levelDb = std::clamp(std::atof(kv["level_db"].c_str()), -60.0, -12.0);
     const float amp = float(std::pow(10.0, levelDb / 20.0));
     P2Config cfg{};
@@ -296,6 +300,7 @@ int main(int argc, char** argv) {
     wl::DeviceRequest ra{kv["device"], unsigned(std::atoi(kv["rate"].c_str())), std::atoi(kv["buffer"].c_str()),
                          std::atoi(kv["first_out"].c_str()), inputs, std::atoi(kv["first_in"].c_str()), kv["input_device"]};
     const wl::DeviceRequest rb{"virtual", 48000, 0, 0, 1, 0, ""};
+    log.line("P2WIN build commit=%s\n", JAE_BUILD_COMMIT);
     log.line("P2WIN config type=%s rate=%u buffer=%d inputs=%d input=%s level_db=%.1f lead=%u block=%u aoo_ms=%d seconds=%.0f\n",
              kv["type"].c_str(), ra.rate, ra.buffer, inputs, in.c_str(), levelDb, cfg.lead, cfg.block, cfg.aooBufferMs, seconds);
     if (jamroom::bridge::bridgePluginActive()) {
@@ -333,6 +338,8 @@ int main(int argc, char** argv) {
     U aId = 0;
     std::atomic<char> cmd{0};
     std::atomic<bool> quit{false};
+    // What A sends is silence until the operator's first r: judged from 1 s after it.
+    U judgeFrom = 0;
     std::thread input([&] {
         std::string s;
         while (!quit && std::getline(std::cin, s))
@@ -359,6 +366,7 @@ int main(int argc, char** argv) {
         while (A.poll(r)) {
             if (r.command.id == aId && r.outcome == Outcome::applied) {
                 A.enableSend();
+                if (!judgeFrom) judgeFrom = trB.output.count() + 48000;
                 log.line("P2WIN t=%.3f recover applied (output open)\n", t);
             } else if (r.command.id == aId) {
                 log.line("P2WIN t=%.3f recover not applied outcome=%d reason=%d\n", t, int(r.outcome), int(r.reason));
@@ -416,18 +424,21 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     quit = true;
+    const U judgeTo = trB.output.count();  // before the stop, whose silence is no fault
     A.emergencyStop();
     B.emergencyStop();
     A.close();
     B.close();
     (void)aRequested;
     // A -> B: the real device's input timing (synthetic or captured) to the
-    // virtual output, both on this machine's steady clock. From 4 s (B open)
-    // to the end; only meaningful while A's send was enabled (after `r`).
-    const auto m = measure::analyse(trB.output, trB.log[trace::handoff], trA.log[trace::ring], 1001, amp, U(4 * 48000),
-                                    trB.output.count());
-    measure::print("P2WIN e2e a->b", m);
-    if (log.f) measure::print("P2WIN e2e a->b", m, log.f);
+    // virtual output, both on this machine's steady clock. From 1 s after the
+    // first `r` to the end: a later s, t or b of the operator counts against it.
+    measure::Summary m{};
+    if (judgeFrom && judgeFrom < judgeTo) {
+        m = measure::analyse(trB.output, trB.log[trace::handoff], trA.log[trace::ring], 1001, amp, judgeFrom, judgeTo);
+        measure::print("P2WIN e2e a->b", m);
+        if (log.f) measure::print("P2WIN e2e a->b", m, log.f);
+    } else log.line("P2WIN e2e a->b not measured: the output was never opened with r\n");
     log.line("P2WIN trace_lost a=%llu b=%llu\n", (unsigned long long)trA.lost(), (unsigned long long)trB.lost());
     // 4.5.5i: A's callback timeline (one core record per callback: host time, frames).
     {
