@@ -1,5 +1,5 @@
-state=held
-holder=run-20261228-1357
-started=2026-12-28T13:57:57Z
-heartbeat=2026-12-28T14:15:05Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261228-1357 2026-12-28T14:42:40Z BL-054 done, BL-023 levels and input list; next: CI 52312901134 and 52317853242, then six-player CPU and combined candidate
