@@ -1,5 +1,5 @@
-state=held
-holder=run-20261228-1957
-started=2026-12-28T19:57:51Z
-heartbeat=2026-12-28T20:32:12Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261228-1957 2026-12-28T20:35:10Z BL-017 guide and build command written, build.cmd to be checked again on Windows CI
