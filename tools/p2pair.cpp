@@ -3,8 +3,9 @@
 // session between two processes or computers on the virtual device. Nothing is
 // played. It checks the network path and the log before a real device is used.
 //
-//   p2pair --allow-network-and-recover peer=<IPv4 address> [key=value ...]
+//   p2pair --allow-network-and-recover peer=<IPv4 address>[,<address>...] [key=value ...]
 //
+// BL-056: up to five peers, peer_port= then takes one port for each.
 // Keys: those of tools/PairSession.hpp, and
 //   buffer=<block>  the virtual device's callback
 //   ppm=0           the virtual device's clock
@@ -29,7 +30,7 @@ using namespace jamroom::audio::p2;
 
 int main(int argc, char** argv) {
     if (argc < 3 || std::string(argv[1]) != "--allow-network-and-recover") {
-        std::fprintf(stderr, "usage: p2pair --allow-network-and-recover peer=<IPv4 address> [key=value ...]\n");
+        std::fprintf(stderr, "usage: p2pair --allow-network-and-recover peer=<IPv4 address>[,<address>...] [key=value ...]\n");
         return 2;
     }
     pair::Options::Map kv{{"buffer", ""}, {"ppm", "0"}, {"clock_ppm", "0"}, {"auto", "0"}, {"check", "0"}, {"start_s", "0"}, {"quiet", "0"}};
@@ -88,7 +89,10 @@ int main(int argc, char** argv) {
     int left = int(autoN);
     host.script = [&](const P2Engine& e) -> char {
         const U now = steadyUs(nullptr);
-        if (left <= 0 || now < nextTry || e.session().outputOpen() || e.peerStream(0) != StreamState::playing) return 0;
+        if (left <= 0 || now < nextTry || e.session().outputOpen()) return 0;
+        bool any = false;  // those that come later are heard without another r
+        for (unsigned i = 0; i < e.peerSlots(); ++i) any |= e.peerStream(i) == StreamState::playing;
+        if (!any) return 0;
         nextTry = now + 1000000;
         --left;
         return 'r';
@@ -96,7 +100,7 @@ int main(int argc, char** argv) {
     const auto v = pair::run(dev, {"virtual", 48000, 0, 0, 1, 0, ""}, o, host, log);
     const bool safe = dev.overCeiling == 0;
     log.line("PAIR virtual peak=%.4f over_ceiling=%llu device_schedule_slips=%llu\n", double(dev.peak.load()), pair::ull(dev.overCeiling.load()), pair::ull(dev.late.load()));
-    const bool ok = v.ran && v.contact && v.everOpen && v.ends == 0 && v.outages == 0 && v.sentAll && safe && dev.peak > o.cfg.amp / 2;
+    const bool ok = v.ran && v.contact && v.allHeard && v.everOpen && v.ends == 0 && v.outages == 0 && v.sentAll && safe && dev.peak > o.cfg.amp / 2;
     if (check == 1) log.line("PAIR check %s\n", ok ? "PASS" : "FAIL");
     return !v.ran ? 2 : check == 1 && !ok ? 3 : 0;
 }

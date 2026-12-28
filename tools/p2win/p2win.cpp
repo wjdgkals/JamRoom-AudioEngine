@@ -13,7 +13,7 @@
 //     (console only), then closes it.
 //   p2win run --allow-loopback-and-recover type=wasapi-shared device="<exact output name>" [key=value ...]
 //
-//   p2win pair --allow-network-and-recover peer=<IPv4 address> type=... device="<exact output name>" [key=value ...]
+//   p2win pair --allow-network-and-recover peer=<IPv4 address>[,<address>...] type=... device="<exact output name>" [key=value ...]
 //     (BL-017) one side of a session between two computers, on the real
 //     device: docs/PAIR_TEST_GUIDE_KO.md, keys in tools/PairSession.hpp. The
 //     only mode that sends anything to another computer: to the one address
@@ -166,7 +166,7 @@ int probeDevice(int argc, char** argv) {
     return 0;
 }
 
-// BL-017: one side of a session between two computers.
+// BL-017, BL-056: one side of a session between computers.
 int runPair(int argc, char** argv) {
     pair::Options::Map kv{{"type", ""}, {"device", ""}, {"input_device", ""}, {"rate", "48000"}, {"buffer", ""},
                           {"inputs", "0"}, {"first_out", "0"}, {"first_in", "0"}};
@@ -233,7 +233,7 @@ int main(int argc, char** argv) {
     if (argc >= 3 && std::string(argv[1]) == "pair" && std::string(argv[2]) == "--allow-network-and-recover") return runPair(argc, argv);
     if (argc < 3 || std::string(argv[1]) != "run" || std::string(argv[2]) != "--allow-loopback-and-recover") {
         std::fprintf(stderr, "usage: p2win list | p2win probe ... | p2win run --allow-loopback-and-recover type=... device=... [key=value ...]\n"
-                             "       p2win pair --allow-network-and-recover peer=<IPv4 address> type=... device=... [key=value ...]\n");
+                             "       p2win pair --allow-network-and-recover peer=<IPv4 address>[,<address>...] type=... device=... [key=value ...]\n");
         return 1;
     }
     std::map<std::string, std::string> kv{{"type", ""}, {"device", ""}, {"input_device", ""}, {"rate", "48000"},

@@ -4,6 +4,7 @@
 // 127.0.0.1, nothing played.
 //
 //   pair_session_test held|reopen|silent|stall|self|leave|latency|echo|large DIR
+//   pair_session_test options|own|three DIR      (BL-056: more than two)
 #include "Measure.hpp"
 #include "PairSession.hpp"
 #include "Recording.hpp"
@@ -13,6 +14,7 @@
 
 #include <fstream>
 #include <iterator>
+#include <tuple>
 
 using namespace jamroom::audio;
 using namespace jamroom::audio::p2;
@@ -75,9 +77,9 @@ struct Side {
         pair::Options o;
         pair::Options::Map kv{{"peer", toItself ? "10.0.0.1" : "127.0.0.1"}, {"port", std::to_string(port)}, {"peer_port", std::to_string(peerPort)},
                       {"seconds", std::to_string(seconds)}, {"status_s", "2"}, {"stall_ms", stallMs}, {"log", path}};
-        kv.insert(more.begin(), more.end());
+        for (const auto& [k, x] : more) kv[k] = x;
         if (!o.parse(kv)) { expect(false, o.error); return; }
-        if (toItself) inet_pton(AF_INET, "127.0.0.1", &o.peer.sin_addr);  // as one's own address in a network: every interface is open
+        if (toItself) inet_pton(AF_INET, "127.0.0.1", &o.peers.back().address.sin_addr);  // as one's own address in a network: every interface is open
         {
             pair::Log log;
             expect(log.open(path), "log opened");
@@ -109,7 +111,10 @@ struct Side {
             h.script = [&](const P2Engine& e) -> char {
                 const U now = steadyUs(nullptr);
                 if (act) if (const char k = act(double(now - t0) / 1e6, e)) return k;
-                if (!mayRecover || now < next || e.session().outputOpen() || e.peerStream(0) != StreamState::playing) return 0;
+                if (!mayRecover || now < next || e.session().outputOpen()) return 0;
+                bool any = false;
+                for (unsigned i = 0; i < e.peerSlots(); ++i) any |= e.peerStream(i) == StreamState::playing;
+                if (!any) return 0;
                 next = now + 500000;
                 return 'r';
             };
@@ -119,15 +124,38 @@ struct Side {
         text.assign(std::istreambuf_iterator<char>(f), {});
     }
     bool has(const std::string& s) const { return text.find(s) != std::string::npos; }
-    // The number after `key` in the summary line `line`, -1: not there.
-    double value(const std::string& line, const std::string& key) const {
-        const auto a = text.find("PAIR summary " + line + " ");
+    // The number after `key` in the summary line `line`, -1: not there. peer: "p2 " with several.
+    double value(const std::string& line, const std::string& key, const std::string& peer = "") const {
+        const auto a = text.find("PAIR " + peer + "summary " + line + " ");
         if (a == std::string::npos) return -1;
         const auto b = text.find(" " + key + "=", a);
         if (b == std::string::npos || b > text.find('\n', a)) return -1;
         return std::atof(text.c_str() + b + key.size() + 2);
     }
 };
+
+// BL-056: what peer= and peer_port= may be. No session, nothing is opened.
+static void options() {
+    const auto parse = [](const std::string& peer, const std::string& ports, const std::string& port, pair::Options& o, const std::string& echo = "0") {
+        o = {};
+        return o.parse({{"peer", peer}, {"peer_port", ports}, {"port", port}, {"echo", echo}});
+    };
+    pair::Options o;
+    expect(parse("10.0.0.2", "", "47800", o) && o.peers.size() == 1 && o.peers[0].port == 47800 && o.cfg.peers == 1 && !o.loopback && o.cfg.net.anyInterface, "one address, as before");
+    expect(parse("10.0.0.2", "", "50000", o) && o.peers[0].port == 50000, "port= is the peer's, too, unless peer_port= says otherwise");
+    expect(parse("10.0.0.1,me,10.0.0.3,10.0.0.4,10.0.0.5,10.0.0.6", "", "47800", o) && o.peers.size() == 5 && o.me == 2 && o.cfg.peers == 5 && o.peers[0].number == 1 && o.peers[1].number == 3 &&
+               o.peers[4].number == 6, "six musicians: the place in the list is the number, one's own is kept");
+    expect(parse("10.0.0.1,10.0.0.2", "", "47800", o) && o.me == 0 && o.peers[1].number == 2, "me may be left out");
+    expect(!parse("10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4,10.0.0.5,10.0.0.6", "", "47800", o), "a sixth peer is refused");
+    for (const char* bad : {"", "me", "10.0.0.1,", ",10.0.0.1", "10.0.0.1,,10.0.0.2", "10.0.0.1, 10.0.0.2", "10.0.0.1,me,me", "10.0.0.1,name", "10.0.0.1,0.0.0.0", "10.0.0.1,224.0.0.1", "10.0.0.1,127.0.0.1", "127.0.0.1,10.0.0.1"})
+        expect(!parse(bad, "", "47800", o), std::string("refused: peer=") + bad);
+    expect(!parse("10.0.0.1,10.0.0.1", "", "47800", o) && !parse("10.0.0.1,10.0.0.1", "47800,47802", "47800", o), "the same address and ports twice");
+    expect(parse("10.0.0.1,10.0.0.1", "47800,47803", "47800", o) && o.peers[1].port == 47803, "two computers behind one address, each with ports of its own");
+    expect(!parse("127.0.0.1,127.0.0.1", "47810,47802", "47800", o) && !parse("127.0.0.1,127.0.0.1", "47810,47811", "47800", o) && parse("127.0.0.1,127.0.0.1", "47810,47820", "47800", o),
+           "on one computer all ports are apart");
+    expect(!parse("10.0.0.1,me,10.0.0.3", "1,2,3", "47800", o) && !parse("10.0.0.1,10.0.0.2", "47800,", "47800", o) && !parse("10.0.0.1,10.0.0.2", "47800,80", "47800", o), "refused: ports that are too many or impossible");
+    expect(!parse("10.0.0.1,10.0.0.2", "", "47800", o, "1") && parse("10.0.0.1", "", "47800", o, "1"), "echo=1 with one peer only");
+}
 
 int main(int argc, char** argv) {
     if (argc < 3) return 2;
@@ -139,13 +167,48 @@ int main(int argc, char** argv) {
     aoo_initialize();
     const std::string s = argv[1], dir = std::string(argv[2]) + "/pair-session-" + argv[1];
     const int port = 23000 + int(std::random_device{}() % 700) * 10;
-    Side a, b;
+    Side a, b, c;
     const auto both = [&](double sa, double sb) {
         std::thread t([&] { b.run(port + 5, port, sb, dir + "-b.log", 2002); });
         a.run(port, port + 5, sa, dir + "-a.log", 1001);
         t.join();
     };
-    if (s == "self") {
+    if (s == "options") {
+        options();
+    } else if (s == "own") {
+        a.more = {{"peer", "10.0.0.1,10.0.0.2"}, {"peer_port", std::to_string(port + 5) + "," + std::to_string(port)}};
+        a.run(port, port, 10, dir + "-a.log", 1001, true);
+        expect(!a.v.ran && !a.v.everOpen && a.has("PAIR p2 error=peer= is this computer's own address") && a.dev.d.peak == 0.f, "one of several addresses is our own: an error, and never our own sound");
+    } else if (s == "three") {
+        // a and b from the start, c comes later and leaves before them. a has a
+        // fourth address where a program listens that never answers.
+        const auto ports = [&](std::initializer_list<int> p) { std::string t; for (const int x : p) t += (t.empty() ? "" : ",") + std::to_string(port + x); return t; };
+        Port silent;
+        expect(silent.open(false, std::uint16_t(port + 31)), "a port that never answers");
+        a.more = {{"peer", "me,127.0.0.1,127.0.0.1,127.0.0.1"}, {"peer_port", ports({10, 20, 30})}};
+        b.more = {{"peer", "127.0.0.1,me,127.0.0.1"}, {"peer_port", ports({0, 20})}};
+        c.more = {{"peer", "127.0.0.1,127.0.0.1,me"}, {"peer_port", ports({0, 10})}};
+        std::thread tb([&] { b.run(port + 10, port, 20, dir + "-b.log", 2002); });
+        std::thread tc([&] { std::this_thread::sleep_for(std::chrono::seconds(4)); c.run(port + 20, port, 10, dir + "-c.log", 3003); });
+        a.run(port, port, 20, dir + "-a.log", 1001);
+        tb.join();
+        tc.join();
+        unsigned got = 0;
+        silent.drain([&](char*, int, const sockaddr_in&) { ++got; });
+        expect(got == 0 && a.has("PAIR p4 summary network the peer never answered") && a.has("PAIR p4 hint no answer") && !a.v.contact, "an address that never answers gets no sound, and does not hold up the others");
+        const bool calm = a.v.ends + b.v.ends + c.v.ends + a.v.outages + b.v.outages + c.v.outages == 0;
+        std::printf("     %s\n", calm ? "calm" : "disturbed: this computer was busy, only who was heard is checked");
+        for (auto [x, first, second] : {std::tuple{&a, "p2 ", "p3 "}, {&b, "p1 ", "p3 "}, {&c, "p1 ", "p2 "}})
+            for (const char* p : {first, second}) {
+                expect(x->has(std::string("PAIR ") + p + "status") && x->value("quality", "original_pct", p) > (calm ? 99.9 : 1.0), std::string("each hears each: ") + p);
+                expect(x->value("latency", "found", p) >= 1, "and finds its sound among the others'");
+            }
+        for (const auto* x : {&a, &b}) {
+            expect(x->has("peer p3 answers") && x->has("peer p3 ended its session") && x->value("quality", "listened_s", "p3 ") > 4 && x->value("quality", "listened_s", "p3 ") < 11, "who comes later and leaves earlier is counted for that time");
+            expect(!calm || (x->value("time", "recovers") == 1 && x->value("time", "counted_s") > 15), "heard without another r, and the others go on");
+        }
+        expect(c.v.contact && c.v.allHeard && !a.v.allHeard, "the verdict: everybody was heard, or not");
+    } else if (s == "self") {
         a.run(port, port, 10, dir + "-a.log", 1001, true);
         expect(!a.v.ran && !a.v.everOpen && a.has("this computer's own address") && a.dev.d.peak == 0.f, "peer= is our own address: an error, and never our own sound");
     } else if (s == "held") {

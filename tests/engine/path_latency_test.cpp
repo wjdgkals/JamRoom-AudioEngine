@@ -35,8 +35,20 @@ static void finding() {
     for (std::size_t i = 0; i < y.size(); ++i) y[i] = trace::ident(8, i, 0.03f);
     expect(find(s, y).at == -1, "not in other noise");
     expect(find(s, std::vector<float>(20000)).at == -1 && find(s, std::vector<float>(100)).at == -1, "nor in silence, nor in too little");
+    // BL-056: five equally loud participants, of which this is one.
+    std::vector<float> many(20000), others(20000);
+    for (std::size_t i = 0; i < many.size(); ++i) {
+        for (U k = 0; k < 4; ++k) others[i] += trace::ident(20 + k, i, 0.03f);
+        many[i] = trace::ident(7, i + 5000 - 3000, 0.03f) + others[i];
+    }
+    const auto among = find(s, many, 4);
+    std::printf("     one of five: at %ld like %.3f next %.3f\n", among.at, among.like, among.next);
+    expect(among.at == 3000, "noise is found among that of four others");
+    expect(find(s, others, 4).at == -1, "and not where only the others are");
+    expect(find(s, many).at == -1, "with one peer the rule is as strict as it was");
     const auto tone = scene([](std::size_t i) { return float(0.1 * std::sin(double(i) * 2 * 3.14159265358979 * 220 / 48000)); }, 3000, 20000, 1);
     expect(find(tone.first, tone.second).at == -1, "a steady tone fits everywhere: no answer rather than a wrong one");
+    expect(find(tone.first, tone.second, 4).at == -1, "nor with others");
     const auto pluck = scene([](std::size_t i) {  // struck at 5200: a string with 12 partials, silence before
         if (i < 5200) return 0.f;
         double v = 0;

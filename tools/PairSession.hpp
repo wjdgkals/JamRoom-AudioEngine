@@ -5,15 +5,22 @@
 // virtual one, for the tests). Each side runs its own; nothing is merged here.
 //
 // The output starts locked and opens only when the operator types r (explicit
-// Recover); nothing reopens it by itself. UDP goes to the one address given
+// Recover); nothing reopens it by itself. UDP goes to the addresses given
 // with peer=, unencrypted and without authentication: known peers only.
 // The log carries no addresses, device names, user names or paths.
+//
+// BL-056: up to five peers, peer=<address>,<address>,... Each has a number, its
+// place in the list; what concerns one direction is logged as `PAIR p<number>`.
+// The word `me` in the list keeps this side's own place, so that everybody can
+// use the same order and p3 is the same person in every log. With several, a
+// peer gets our sound and is heard only once it has answered.
 #include "PathLatency.hpp"
 #include "PeerProbe.hpp"
 #include "PlayingQuality.hpp"
 #include "SilenceReport.hpp"
 #include "device/SimDevice.hpp"  // faultName, openErrorName
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -25,6 +32,7 @@
 #include <numeric>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace jamroom::audio::p2::pair {
 
@@ -84,12 +92,24 @@ private:
 
 struct Options {
     P2Config cfg{};
-    sockaddr_in peer{};       // address only, the port is peerPort
-    int port{47800}, peerPort{47800};  // three in a row: the engine sends from the first, receives on the second, the probe has the third
+    struct Far {
+        sockaddr_in address{};  // the port is `port`
+        int port{47800};
+        unsigned number{1};     // its place in peer=
+        sockaddr_in at(int offset) const {
+            auto a = address;
+            a.sin_port = htons(std::uint16_t(port + offset));
+            return a;
+        }
+    };
+    static constexpr std::size_t mostPeers = 5;  // six musicians (D-105)
+    std::vector<Far> peers;
+    unsigned me{};            // our own place in peer=, 0: not given
+    int port{47800};          // three in a row: the engine sends from the first, receives on the second, the probe has the third
     double seconds{600}, statusS{10}, levelDb{-30};
     std::string input{"ident"}, log;
     bool echo{};              // BL-017: the peer sends our sound back through a cable; time it
-    bool loopback{};          // the peer is on this computer: loopback only
+    bool loopback{};          // the peers are on this computer: loopback only
     std::string error;
 
     using Map = std::map<std::string, std::string>;
@@ -104,6 +124,14 @@ struct Options {
         v = std::strtod(s.c_str(), &end);
         return !s.empty() && end && !*end && v >= lo && v <= hi;
     }
+    static std::vector<std::string> split(const std::string& s) {
+        std::vector<std::string> v(1);
+        for (const char c : s) {
+            if (c == ',') v.emplace_back();
+            else v.back() += c;
+        }
+        return v;
+    }
     // Every key with a value: refused if it is not a possible one, never replaced by another.
     bool parse(const Map& kv) {
         const auto get = [&](const char* k) { const auto i = kv.find(k); return i == kv.end() ? keys().at(k) : i->second; };
@@ -113,19 +141,47 @@ struct Options {
             return false;
         };
         double v = 0;
-        peer.sin_family = AF_INET;
-        const std::string ip = get("peer");
-        const bool parsed = inet_pton(AF_INET, ip.c_str(), &peer.sin_addr) == 1;
-        const U a = parsed ? ntohl(peer.sin_addr.s_addr) : 0;
-        if (!parsed || a >> 24 == 0 || a >> 28 >= 14) { error = "peer= must be the other computer's IPv4 address"; return false; }
-        loopback = a >> 24 == 127;
         if (!num("port", 1024, 65533, v)) return false;
-        port = peerPort = int(v);
-        if (!get("peer_port").empty()) {
-            if (!num("peer_port", 1024, 65533, v)) return false;
-            peerPort = int(v);
+        port = int(v);
+        peers.clear();
+        me = 0;
+        const auto ips = split(get("peer")), ports = split(get("peer_port"));
+        for (std::size_t i = 0; i < ips.size(); ++i) {
+            if (ips[i] == "me") {
+                if (me) { error = "peer= has me twice"; return false; }
+                me = unsigned(i + 1);
+                continue;
+            }
+            Far f;
+            f.number = unsigned(i + 1);
+            f.address.sin_family = AF_INET;
+            const bool parsed = inet_pton(AF_INET, ips[i].c_str(), &f.address.sin_addr) == 1;
+            const U a = parsed ? ntohl(f.address.sin_addr.s_addr) : 0;
+            if (!parsed || a >> 24 == 0 || a >> 28 >= 14) { error = "peer= must be the other computer's IPv4 address, or several with commas between them"; return false; }
+            if (!peers.empty() && loopback != (a >> 24 == 127)) { error = "peer= mixes this computer with others"; return false; }
+            loopback = a >> 24 == 127;
+            f.port = port;
+            peers.push_back(f);
         }
-        if (loopback && std::abs(port - peerPort) < 3) { error = "two sessions on one computer need ports at least 3 apart (port=, peer_port=)"; return false; }
+        if (peers.empty() || peers.size() > mostPeers) { error = "peer= takes one to five addresses"; return false; }
+        // One port for all, or one for each address in the same order.
+        if (!get("peer_port").empty()) {
+            if (ports.size() != 1 && ports.size() != peers.size()) { error = "peer_port= takes one port, or one for each address (none for me)"; return false; }
+            for (std::size_t i = 0; i < peers.size(); ++i) {
+                const auto& t = ports[ports.size() == 1 ? 0 : i];
+                if (!number(t, 1024, 65533, v)) { error = "peer_port=" + t + " (from 1024 to 65533)"; return false; }
+                peers[i].port = int(v);
+            }
+        }
+        for (std::size_t i = 0; i < peers.size(); ++i) {
+            if (loopback && std::abs(port - peers[i].port) < 3) { error = "two sessions on one computer need ports at least 3 apart (port=, peer_port=)"; return false; }
+            for (std::size_t j = 0; j < i; ++j)
+                if (peers[i].address.sin_addr.s_addr == peers[j].address.sin_addr.s_addr && std::abs(peers[i].port - peers[j].port) < 3) {
+                    error = "peer= has an address twice (two computers behind one address need ports at least 3 apart, peer_port=)";
+                    return false;
+                }
+        }
+        cfg.peers = unsigned(peers.size());
         if (!num("seconds", 10, 7200, seconds) || !num("status_s", 1, 600, statusS) || !num("level_db", -60, -12, levelDb)) return false;
         if (get("legacy") == "1") cfg.previousDefaults();
         else if (get("legacy") != "0") { error = "legacy=0|1"; return false; }
@@ -157,6 +213,7 @@ struct Options {
         const bool priority = v == 1;  // BL-052
         if (!num("echo", 0, 1, v)) return false;
         echo = v == 1;
+        if (echo && peers.size() > 1) { error = "echo=1 is for two computers only"; return false; }
         if (!get("conceal").empty()) { if (!num("conceal", 0, 1, v)) return false; cfg.recovery.conceal = v == 1; }
         if (!get("adapt").empty() && !cfg.adaptive.set(get("adapt"))) { error = "adapt=0|1|low|stability"; return false; }
         input = get("input");
@@ -167,11 +224,6 @@ struct Options {
         cfg.net = {!loopback, std::uint16_t(port), std::uint16_t(port + 1), priority};
         log = get("log");
         return true;
-    }
-    sockaddr_in at(int offset) const {
-        auto a = peer;
-        a.sin_port = htons(std::uint16_t(peerPort + offset));
-        return a;
     }
 };
 
@@ -188,7 +240,8 @@ struct Host {
 };
 
 struct Verdict {
-    bool ran{}, everOpen{}, contact{};
+    bool ran{}, everOpen{}, contact{};  // contact: with every peer
+    bool allHeard{};      // something of every peer was played
     U ends{}, outages{};  // locks and interruptions, not those after an end on purpose (peer or operator)
     bool sentAll{};       // the input was sent all the time the output was open
     double openS{};
@@ -243,6 +296,43 @@ struct Middle {
     }
 };
 
+// What the session keeps of one peer, and counts of its sound.
+struct Direction {
+    struct Counts {
+        U lost{}, zeroed{}, late{}, asked{}, resent{}, breaks{}, fillSum{}, fillN{};
+        Counts& operator+=(const Counts& b) { return apply(b, 1); }
+        Counts operator-(const Counts& b) const { Counts a = *this; a.apply(b, ~U(0)); return a; }
+    private:
+        Counts& apply(const Counts& b, U k) {
+            lost += k * b.lost; zeroed += k * b.zeroed; late += k * b.late; asked += k * b.asked; resent += k * b.resent; breaks += k * b.breaks;
+            fillSum += k * b.fillSum; fillN += k * b.fillN;
+            return *this;
+        }
+    };
+    static Counts counts(const PeerStats& p) {
+        Counts c;
+        c.lost = p.aooLost; c.zeroed = p.framesZeroed; c.late = p.margin.tooLate; c.asked = p.resendAsked; c.resent = p.aooResent; c.breaks = p.gaps;
+        c.fillSum = p.fillSum; c.fillN = p.fillN;
+        return c;
+    }
+    const Options::Far* far{};
+    std::string tag;   // "" for the only peer, else "p2 "
+    std::string name;  // "peer", "peer p2"
+    int slot{-1};      // in the engine, -1: not added yet
+    U answered{};      // its last answer, 0: none yet
+    bool left{}, there{};
+    // Counted while the output is open and the peer has not ended its session.
+    Counts was{}, from{}, total{};
+    bool counting{}, openWhole{};
+    unsigned channels{};  // BL-015: of the peer's stream
+    double awayS{};
+    U outN[4]{}, outWhy[4]{}, outMeant{}, outLong{}, outFrames{};
+    QueueTrack queue;
+    playing::Listening heard;
+    playing::Breaks breaks;
+    Middle peerPpm;
+};
+
 inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Options& o, const Host& host, Log& log) {
     Verdict v;
     const auto fail = [&](const char* why) { log.line("PAIR error=%s\n", why); return v; };
@@ -250,21 +340,34 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     probe::Link link(host.clock);
     if (!link.open(!o.loopback, std::uint16_t(o.port + 2))) return fail("port in use (port= gives the first of three)");
     NetPriority linkPriority;  // after the link: gone before its port
-    if (o.cfg.net.priority) link.prioritize(linkPriority, o.at(2));
+    if (o.cfg.net.priority) for (const auto& f : o.peers) link.prioritize(linkPriority, f.at(2));
     playing::MeteredDevice metered(device);  // BL-025: destroyed after the engine that uses it
     metered.meter().watch(false);
     latency::Tap tap(metered, host.clock);  // BL-017
     P2Engine e(tap, o.cfg, host.clock, host.sleeper);
     if (o.cfg.input != InputSource::device) tap.synthetic(&e);
-    latency::Meter meter(tap, link, host.clock, o.echo);
+    latency::Meter meter(tap, link, host.clock, o.echo, o.peers.size());
     meter.listen();
     if (!e.portsOpen()) return fail("port in use (port= gives the first of three)");
     if (host.threadInit) e.setThreadInit(host.threadInit);
-    if (e.addRemote(o.at(1), o.at(0), 1) != 0) return fail("peer address");
+    const bool several = o.peers.size() > 1;
+    std::vector<Direction> dirs(o.peers.size());
+    for (std::size_t i = 0; i < dirs.size(); ++i) {
+        auto& d = dirs[i];
+        d.far = &o.peers[i];
+        const std::string p = "p" + std::to_string(d.far->number);
+        d.tag = several ? p + " " : "";
+        d.name = several ? "peer " + p : "peer";
+    }
+    // Several: only once the peer has answered. Until then the address could be
+    // this computer's own, or nobody's, and others are heard already.
+    const auto join = [&](Direction& d) { return (d.slot = e.addRemote(d.far->at(1), d.far->at(0), d.far->number)) >= 0; };
+    if (!several && !join(dirs[0])) return fail("peer address");
     const auto free = [&] { return !host.deviceIsFree || host.deviceIsFree(); };
     if (!free()) return fail("daw_bridge_active (a JamRoom Bridge plugin is active in a DAW; the DAW owns the audio device)");
     log.line("PAIR config rate=%u buffer=%d inputs=%d input=%s level_db=%.1f block=%u lead=%u aoo_ms=%d seconds=%.0f same_computer=%d echo=%d stall_ms=%u %s\n", request.rate, request.buffer,
              request.inputs, o.input.c_str(), o.levelDb, o.cfg.block, o.cfg.lead, o.cfg.aooBufferMs, o.seconds, int(o.loopback), int(o.echo), o.cfg.deviceStallMs, optionsText(o.cfg).c_str());
+    if (several) log.line("PAIR config peers=%zu me=%s (p1, p2, ...: the place in peer=)\n", o.peers.size(), o.me ? ("p" + std::to_string(o.me)).c_str() : "not_given");
     auto err = e.open(request);
     if (err != OpenError::none) {
         log.line("PAIR error=device open %s\n", eng::openErrorName(err));
@@ -282,45 +385,28 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     };
     opened();
     e.start();
-    link.start(o.at(2), std::uint16_t(o.cfg.block));
+    {
+        std::vector<sockaddr_in> to;
+        for (const auto& f : o.peers) to.push_back(f.at(2));
+        link.start(to, std::uint16_t(o.cfg.block));
+    }
     meter.start();
     log.line("PAIR ready: r=Recover (opens the output), s=emergency Stop, t=restart device, i=status, q=quit\n");
 
     const double toMs = 1000.0 / (e.rate() > 0 ? e.rate() : 48000.0);
-    const auto& p = e.peerStats(0);
     const auto& st = e.stats();
-    struct Counts {
-        U lost{}, zeroed{}, late{}, asked{}, resent{}, breaks{}, txLate{}, rxLate{}, fillSum{}, fillN{};
-        Counts& operator+=(const Counts& b) { return apply(b, 1); }
-        Counts operator-(const Counts& b) const { Counts a = *this; a.apply(b, ~U(0)); return a; }
-    private:
-        Counts& apply(const Counts& b, U k) {
-            lost += k * b.lost; zeroed += k * b.zeroed; late += k * b.late; asked += k * b.asked; resent += k * b.resent; breaks += k * b.breaks;
-            txLate += k * b.txLate; rxLate += k * b.rxLate; fillSum += k * b.fillSum; fillN += k * b.fillN;
-            return *this;
-        }
-    };
-    const auto counts = [&] {
-        Counts c;
-        c.lost = p.aooLost; c.zeroed = p.framesZeroed; c.late = p.margin.tooLate; c.asked = p.resendAsked; c.resent = p.aooResent; c.breaks = p.gaps;
-        c.txLate = st.txLate; c.rxLate = st.rxLate; c.fillSum = p.fillSum; c.fillN = p.fillN;
-        return c;
-    };
-    // What counts for the summary: while the output is open and the peer has not ended its session.
-    Counts was{}, from{}, total{};
-    unsigned channels = 0;  // BL-015: of the peer's stream
-    bool counting = false, open = false, left = false, there = false, sending = false, openWhole = false, wasSending = true;
-    double countS = 0, openS = 0, openSince = 0, countSince = 0, silentS = 0, awayS = 0, lastT = 0, longestPause = 0, statusAt = 0;
+    // Of this side, while the output is open and not every peer has ended its session.
+    struct Late { U tx{}, rx{}; } lateWas{}, lateFrom{}, lateTotal{};
+    const auto lateNow = [&] { return Late{st.txLate.load(), st.rxLate.load()}; };
+    bool counting = false, open = false, sending = false, wasSending = true;
+    bool left = false;  // every peer that ever answered has ended its session
+    double countS = 0, openS = 0, openSince = 0, countSince = 0, silentS = 0, lastT = 0, longestPause = 0, statusAt = 0;
     double nextStatus = o.statusS;
     U pauses = 0, sendOffs = 0, recovers = 0, recoverId = 0, deviceSince = steadyUs(nullptr);
     U ends[6]{}, meant[6]{};  // locks by reason; meant: after the peer's or the operator's own end
     U seen[6]{};
-    U outN[4]{}, outWhy[4]{}, outMeant = 0, outLong = 0, outFrames = 0;
-    QueueTrack queue;
-    playing::Listening heard;
-    playing::Breaks breaks;
     const double cpu0 = playing::cpuSeconds();
-    Middle devicePpm, peerPpm;
+    Middle devicePpm;
     bool stoppedByOperator = false, faulted = false, deviceSilent = false;
     U callbacksWere = 0, callbackAt = steadyUs(nullptr);
     constexpr OutputEnd reasons[]{OutputEnd::none, OutputEnd::noReadySources, OutputEnd::deadline, OutputEnd::stopped, OutputEnd::fault, OutputEnd::other};
@@ -328,15 +414,19 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         Outage x{};
         while (e.takeOutage(x)) {
             if (!x.heard) continue;  // the output was locked: nobody heard it
-            if (left || stoppedByOperator) { ++outMeant; continue; }
-            breaks.add(x, toMs);
-            ++outN[std::size_t(x.result) & 3];
-            ++outWhy[std::size_t(x.why) & 3];
-            if (x.lasting()) log.line("PAIR t=%.1f interruption why=%s result=locked (silent until r)\n", t, shortageName(x.why));
+            Direction* of = nullptr;
+            for (auto& d : dirs) if (d.slot == int(x.slot)) of = &d;
+            if (!of) continue;  // cannot be: slots are only taken, never given back
+            auto& d = *of;
+            if (d.left || stoppedByOperator) { ++d.outMeant; continue; }
+            d.breaks.add(x, toMs);
+            ++d.outN[std::size_t(x.result) & 3];
+            ++d.outWhy[std::size_t(x.why) & 3];
+            if (x.lasting()) log.line("PAIR %st=%.1f interruption why=%s result=locked (silent until r)\n", d.tag.c_str(), t, shortageName(x.why));
             else {
-                outLong = std::max(outLong, x.frames);
-                outFrames += x.frames;
-                log.line("PAIR t=%.1f interruption ms=%.1f why=%s result=%s silent_ms=%.1f filled_ms=%.1f\n", t, double(x.frames) * toMs, shortageName(x.why), outageResultName(x.result),
+                d.outLong = std::max(d.outLong, x.frames);
+                d.outFrames += x.frames;
+                log.line("PAIR %st=%.1f interruption ms=%.1f why=%s result=%s silent_ms=%.1f filled_ms=%.1f\n", d.tag.c_str(), t, double(x.frames) * toMs, shortageName(x.why), outageResultName(x.result),
                          double(x.silent) * toMs, double(x.filled) * toMs);
             }
         }
@@ -348,15 +438,23 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
             const bool onPurpose = left || stoppedByOperator;
             (onPurpose ? meant : ends)[i] += n - seen[i];
             seen[i] = n;
-            log.line("PAIR t=%.1f output_locked reason=%s%s\n", t, outputEndName(reasons[i]), left ? " (the peer ended its session)" : " (type r to open it again)");
+            log.line("PAIR t=%.1f output_locked reason=%s%s\n", t, outputEndName(reasons[i]), left ? several ? " (every peer ended its session)" : " (the peer ended its session)" : " (type r to open it again)");
         }
     };
-    // Counting begins or ends when the output opens or closes, or the peer leaves or comes back.
+    // Counting begins or ends when the output opens or closes, or a peer leaves or comes back.
     const auto count = [&](bool yes, double t) {
         if (yes == counting) return;
         counting = yes;
-        if (yes) { from = counts(); countSince = t; }
-        else { total += counts() - from; countS += t - countSince; }
+        const auto n = lateNow();
+        if (yes) { lateFrom = n; countSince = t; }
+        else { lateTotal.tx += n.tx - lateFrom.tx; lateTotal.rx += n.rx - lateFrom.rx; countS += t - countSince; }
+    };
+    const auto countOf = [&](Direction& d, bool yes) {
+        if (yes == d.counting) return;
+        d.counting = yes;
+        const auto n = Direction::counts(e.peerStats(unsigned(d.slot)));
+        if (yes) d.from = n;
+        else d.total += n - d.from;
     };
     // BL-023: what an app would show, told once it has stayed so for a while.
     struct { EngineSummary::Output output{}; EngineSummary::Action action{}; OutputEnd why{}; bool lost{}; double since{-1}; bool said{}; } app;
@@ -367,10 +465,13 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         if (app.since < 0 || r.output != app.output || r.action != app.action || r.why != app.why || r.ownerLost != app.lost) app = {r.output, r.action, r.why, r.ownerLost, t, false};
         if (app.said || t - app.since < 0.25) return;
         app.said = true;
-        log.line("PAIR t=%.1f app output=%s action=%s why=%s owner_lost=%d peer=%s\n", t, summaryName(r.output), summaryName(r.action), outputEndName(r.why), int(r.ownerLost), summaryName(r.peers[0].sound));
+        std::string sounds;
+        for (const auto& d : dirs) sounds += (several ? (sounds.empty() ? "p" : ",p") + std::to_string(d.far->number) + ":" : "") + (d.slot < 0 ? "none" : summaryName(r.peers[std::size_t(d.slot)].sound));
+        log.line("PAIR t=%.1f app output=%s action=%s why=%s owner_lost=%d %s=%s\n", t, summaryName(r.output), summaryName(r.action), outputEndName(r.why), int(r.ownerLost), several ? "peers" : "peer", sounds.c_str());
     };
     const U t0 = steadyUs(nullptr);
     double t = 0;
+    bool broken = false;
     for (bool quit = false; !quit;) {
         t = double(steadyUs(nullptr) - t0) / 1e6;
         if (t >= o.seconds) break;
@@ -381,10 +482,17 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
             longestPause = std::max(longestPause, pause);
             log.line("PAIR t=%.1f this program was held up for %.0f ms\n", t, pause * 1000);
         }
-        if (link.self()) {
-            log.line("PAIR error=peer= is this computer's own address\n");
-            break;
+        for (std::size_t i = 0; i < dirs.size() && !broken; ++i) {
+            auto& d = dirs[i];
+            if (link.self(i)) {
+                broken = true;
+                log.line("PAIR %serror=peer= is this computer's own address\n", d.tag.c_str());
+            } else if (d.slot < 0 && link.lastAnswerUs(i) && !join(d)) {
+                broken = true;
+                log.line("PAIR %serror=the peer cannot be added\n", d.tag.c_str());
+            }
         }
+        if (broken) break;
         const auto state = e.service();
         // Said when it happens: the next status line may come after a restart.
         if (const bool f = state == DeviceState::faulted; f != faulted) {
@@ -415,13 +523,15 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
                 log.line("PAIR t=%.1f recover not applied%s (reason %d)\n", t, r.reason == Reason::streamNotReady ? ": nothing to play from the peer yet, type r again" : "", int(r.reason));
             }
         }
-        const U answered = link.lastAnswerUs();
+        bool anyAnswered = false;
+        for (std::size_t i = 0; i < dirs.size(); ++i) anyAnswered |= (dirs[i].answered = link.lastAnswerUs(i)) != 0;
         char key = host.command ? host.command() : 0;
         if (!key && host.script) key = host.script(e);
         switch (key) {
         case 'r': {
             // Until the peer has answered it could be this computer itself: its own sound in its own output.
-            if (!answered) { log.line("PAIR t=%.1f recover refused: the peer has not answered yet, type r again when it has\n", t); break; }
+            // With several, those that have not are not played (join above).
+            if (!anyAnswered) { log.line("PAIR t=%.1f recover refused: %s answered yet, type r again when %s\n", t, several ? "no peer has" : "the peer has not", several ? "one has" : "it has"); break; }
             const auto q = e.submitRecover(++recoverId);
             log.line("PAIR t=%.1f recover requested%s\n", t, q.outcome == Outcome::accepted ? "" : ": refused");
             break;
@@ -438,7 +548,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
             if (err == OpenError::none) e.start();  // restart() starts the workers only if they ran: not after one that failed
             deviceSince = callbackAt = steadyUs(nullptr);
             deviceSilent = faulted = false;  // another device now: said again if it is no better
-            queue.restart();
+            for (auto& d : dirs) d.queue.restart();
             log.line("PAIR t=%.1f restart %s (output locked: type r)\n", t, eng::openErrorName(err));
             if (err == OpenError::none) opened();
             else if (err == OpenError::callback) log.line("PAIR t=%.1f %s\n", t, silence::leadText(e).c_str());
@@ -447,23 +557,28 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         case 'i': nextStatus = t; break;
         default: break;
         }
-        if (link.peerLeft() != left) {
-            left = !left;
-            log.line("PAIR t=%.1f peer %s\n", t, left ? "ended its session" : "is back");
-        }
         const U now = clock();
-        const bool isThere = answered && now - std::min(now, answered) < 3000000;
-        if (isThere != there) {
-            there = isThere;
-            log.line("PAIR t=%.1f peer %s\n", t, there ? "answers" : "has not answered for 3 s");
+        left = anyAnswered;
+        for (std::size_t i = 0; i < dirs.size(); ++i) {
+            auto& d = dirs[i];
+            if (link.peerLeft(i) != d.left) {
+                d.left = !d.left;
+                log.line("PAIR t=%.1f %s %s\n", t, d.name.c_str(), d.left ? "ended its session" : "is back");
+            }
+            const bool isThere = d.answered && now - std::min(now, d.answered) < 3000000;
+            if (isThere != d.there) {
+                d.there = isThere;
+                log.line("PAIR t=%.1f %s %s\n", t, d.name.c_str(), d.there ? "answers" : "has not answered for 3 s");
+            }
+            if (d.answered && !d.there && !d.left) d.awayS += pause;
+            left &= d.left || !d.answered;
         }
-        if (answered && !there && !left) awayS += pause;
+        if (!several) left = dirs[0].left;
         tellApp(t);
         const bool isOpen = e.session().outputOpen();
         if (isOpen != open) {
             open = isOpen;
-            openWhole = false;
-            queue.restart();
+            for (auto& d : dirs) { d.openWhole = false; d.queue.restart(); }
             if (open) openSince = t;
             else openS += t - openSince;
         }
@@ -471,7 +586,12 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         count(open && !left, t);
         // From the first r on: the output is meant to be open, unless the operator or the peer ended it.
         const bool due = v.everOpen && !left && !stoppedByOperator;
-        heard.step(pause, due, open, playing::framesOf(p));
+        for (auto& d : dirs) {
+            if (d.slot < 0) continue;
+            countOf(d, open && !d.left);
+            d.heard.step(pause, v.everOpen && !d.left && !stoppedByOperator, open, playing::framesOf(e.peerStats(unsigned(d.slot))));
+            if (const unsigned n = e.peerChannels(unsigned(d.slot))) d.channels = n;
+        }
         metered.meter().watch(due);
         noteEnds(t);
         takeOutages(t);
@@ -484,122 +604,152 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
         if (counting && !sending && t - countSince > 0.1) { silentS += pause; wasSending = false; }
         // The rate of a device that is open: from 25 s on its estimate has settled.
         const bool deviceOpen = state == DeviceState::open;
-        if (const unsigned n = e.peerChannels(0)) channels = n;
         const std::int64_t ppm = deviceOpen ? st.clockMilliPpm.load(std::memory_order_relaxed) : INT64_MIN;
         const bool ppmKnown = ppm != INT64_MIN && steadyUs(nullptr) - deviceSince > 25000000;
         link.tell(ppmKnown ? ppm : INT64_MIN, open, sending);
-        meter.state(sending && !left, open && !left, driver.first);
+        meter.state(sending && !left, driver.first);
+        for (std::size_t i = 0; i < dirs.size(); ++i) meter.open(i, open && dirs[i].slot >= 0 && !dirs[i].left);
         if (t >= nextStatus) {
             nextStatus = t + o.statusS;
-            const auto s = link.state();
-            link.clearRecent();
-            const auto c = counts(), d = c - was;
             const double over = t - std::exchange(statusAt, t);
-            const double queued = deviceOpen && d.fillN ? double(d.fillSum) / 1000 / double(d.fillN) * double(e.bufferBlocks() * o.cfg.block) * toMs : -1;
-            const double corr = double(p.corrMilliPpm.load()) / 1000;
-            if (d.breaks) queue.restart();
-            else if (open && openWhole && queued >= 0 && over > 0.5) queue.add(t, over, queued, corr);
-            openWhole = open;
+            const auto late = lateNow();
             if (ppmKnown) devicePpm.add(double(ppm) / 1000);
-            const bool peerKnown = there && s.about.milliPpm != INT32_MIN;
-            if (peerKnown) peerPpm.add(double(s.about.milliPpm) / 1000);
-            char rtt[48] = "none";
-            if (s.recent.n) std::snprintf(rtt, sizeof rtt, "%.1f/%.1f/%.1f", s.recent.ms(0.5), s.recent.ms(0.99), s.recent.maxUs / 1000);
-            const auto f = s.clock.fit();
-            const auto flags = s.about.flags;
-            const auto lat = meter.report();
-            log.line("PAIR status t=%.0f over_s=%.1f state=%s%s output=%s sending=%s stream=%s peer=%s peer_output=%s peer_sending=%s rtt_ms=%s queue_ms=%s reserve_ms=%.1f lost=%llu zeroed_ms=%.1f "
-                     "late=%llu asked=%llu resent=%llu breaks=%llu tx_late=%llu rx_late=%llu device_ppm=%s peer_device_ppm=%s peer_clock_ppm=%s correction_ppm=%.1f heard_after_ms=%s callbacks_total=%llu\n",
-                     t, over, deviceOpen ? "open" : state == DeviceState::faulted ? "faulted:" : "closed", state == DeviceState::faulted ? eng::faultName(e.session().fault()) : "",
-                     open ? "open" : "locked", sending ? "yes" : "no", deviceOpen ? streamStateName(e.peerStream(0)) : "unknown", left ? "ended" : there ? "there" : answered ? "away" : "no_answer",
-                     !there ? "unknown" : flags & probe::About::outputOpen ? "open" : "locked", !there ? "unknown" : flags & probe::About::sending ? "yes" : "no", rtt,
-                     queued >= 0 ? Middle::number(queued).c_str() : "none", double(p.extraNow.load()) * o.cfg.block * toMs, ull(d.lost), double(d.zeroed) * toMs, ull(d.late), ull(d.asked),
-                     ull(d.resent), ull(d.breaks), ull(d.txLate), ull(d.rxLate), ppmKnown ? Middle::number(double(ppm) / 1000).c_str() : "unknown",
-                     peerKnown ? Middle::number(double(s.about.milliPpm) / 1000).c_str() : "unknown", f.valid ? Middle::number(f.ppm).c_str() : "unknown", corr,
-                     lat.heard.ms.empty() ? "unknown" : Middle::number(lat.heard.ms.back()).c_str(), ull(st.callbacks.load()));
-            if (!answered && t < 4 * o.statusS)
-                log.line("PAIR hint no answer from the peer: is its program running, is its address right, does its firewall let UDP ports %d-%d in?\n", o.peerPort, o.peerPort + 2);
-            if (!answered && (link.strangers() || st.rxUnknown.load() || st.txUnknown.load()))
+            for (std::size_t i = 0; i < dirs.size(); ++i) {
+                auto& q = dirs[i];
+                const auto s = link.state(i);
+                link.clearRecent(i);
+                static const PeerStats none;
+                const auto& p = q.slot < 0 ? none : e.peerStats(unsigned(q.slot));
+                const auto c = Direction::counts(p), d = c - q.was;
+                const double queued = deviceOpen && d.fillN ? double(d.fillSum) / 1000 / double(d.fillN) * double(e.bufferBlocks() * o.cfg.block) * toMs : -1;
+                const double corr = double(p.corrMilliPpm.load()) / 1000;
+                if (d.breaks) q.queue.restart();
+                else if (open && q.openWhole && queued >= 0 && over > 0.5) q.queue.add(t, over, queued, corr);
+                q.openWhole = open;
+                const bool peerKnown = q.there && s.about.milliPpm != INT32_MIN;
+                if (peerKnown) q.peerPpm.add(double(s.about.milliPpm) / 1000);
+                char rtt[48] = "none";
+                if (s.recent.n) std::snprintf(rtt, sizeof rtt, "%.1f/%.1f/%.1f", s.recent.ms(0.5), s.recent.ms(0.99), s.recent.maxUs / 1000);
+                const auto f = s.clock.fit();
+                const auto flags = s.about.flags;
+                const auto lat = meter.report(i);
+                log.line("PAIR %sstatus t=%.0f over_s=%.1f state=%s%s output=%s sending=%s stream=%s peer=%s peer_output=%s peer_sending=%s rtt_ms=%s queue_ms=%s reserve_ms=%.1f lost=%llu zeroed_ms=%.1f "
+                         "late=%llu asked=%llu resent=%llu breaks=%llu tx_late=%llu rx_late=%llu device_ppm=%s peer_device_ppm=%s peer_clock_ppm=%s correction_ppm=%.1f heard_after_ms=%s callbacks_total=%llu\n",
+                         q.tag.c_str(), t, over, deviceOpen ? "open" : state == DeviceState::faulted ? "faulted:" : "closed", state == DeviceState::faulted ? eng::faultName(e.session().fault()) : "",
+                         open ? "open" : "locked", sending ? "yes" : "no", deviceOpen && q.slot >= 0 ? streamStateName(e.peerStream(unsigned(q.slot))) : "unknown",
+                         q.left ? "ended" : q.there ? "there" : q.answered ? "away" : "no_answer", !q.there ? "unknown" : flags & probe::About::outputOpen ? "open" : "locked",
+                         !q.there ? "unknown" : flags & probe::About::sending ? "yes" : "no", rtt, queued >= 0 ? Middle::number(queued).c_str() : "none", double(p.extraNow.load()) * o.cfg.block * toMs,
+                         ull(d.lost), double(d.zeroed) * toMs, ull(d.late), ull(d.asked), ull(d.resent), ull(d.breaks), ull(late.tx - lateWas.tx), ull(late.rx - lateWas.rx),
+                         ppmKnown ? Middle::number(double(ppm) / 1000).c_str() : "unknown", peerKnown ? Middle::number(double(s.about.milliPpm) / 1000).c_str() : "unknown",
+                         f.valid ? Middle::number(f.ppm).c_str() : "unknown", corr, lat.heard.ms.empty() ? "unknown" : Middle::number(lat.heard.ms.back()).c_str(), ull(st.callbacks.load()));
+                if (!q.answered && t < 4 * o.statusS)
+                    log.line("PAIR %shint no answer from the peer: is its program running, is its address right, does its firewall let UDP ports %d-%d in?%s\n", q.tag.c_str(), q.far->port, q.far->port + 2,
+                             several ? " Does its peer= have this computer's address?" : "");
+                q.was = c;
+            }
+            const auto unanswered = std::any_of(dirs.begin(), dirs.end(), [](const Direction& d) { return !d.answered; });
+            if (unanswered && (link.strangers() || (!several && (st.rxUnknown.load() || st.txUnknown.load()))))  // several: the engine does not know a peer before it has joined
                 log.line("PAIR hint packets come from another address or port than peer= says (a router in between changes them: use a VPN, docs/PAIR_TEST_GUIDE_KO.md)\n");
-            was = c;
+            lateWas = late;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     if (open) openS += t - openSince;
     count(false, t);
+    for (auto& d : dirs) countOf(d, false);
     noteEnds(t);
     takeOutages(t);
     metered.meter().watch(false);
     const double cpuPct = t > 0 ? 100 * (playing::cpuSeconds() - cpu0) / t : playing::unknown;
     meter.stop();
-    if (!link.self()) link.goodbye();  // the engine goes on until the peer knows
+    if (!broken) link.goodbye();  // the engine goes on until the peer knows
     (void)e.emergencyStop();
     e.close();
     link.stop();
-    const auto s = link.state();
-    const auto f = s.clock.fit();
-    log.line("PAIR summary time seconds=%.0f output_open_s=%.1f counted_s=%.1f recovers=%llu (counted: output open, peer not at its end)\n", t, openS, countS, ull(recovers));
-    log.line("PAIR summary locks no_ready_sources=%llu deadline=%llu fault=%llu stopped=%llu other=%llu on_purpose=%llu (on_purpose: after s or t, or the peer's end)\n", ull(ends[1]), ull(ends[2]),
-             ull(ends[4]), ull(ends[3]), ull(ends[5]), ull(std::accumulate(std::begin(meant), std::end(meant), U(0))));
+    // First what concerns this side, then each direction.
+    log.line("PAIR summary time seconds=%.0f output_open_s=%.1f counted_s=%.1f recovers=%llu (counted: output open, %s)\n", t, openS, countS, ull(recovers), several ? "not every peer at its end" : "peer not at its end");
+    log.line("PAIR summary locks no_ready_sources=%llu deadline=%llu fault=%llu stopped=%llu other=%llu on_purpose=%llu (on_purpose: after s or t, or %s end)\n", ull(ends[1]), ull(ends[2]),
+             ull(ends[4]), ull(ends[3]), ull(ends[5]), ull(std::accumulate(std::begin(meant), std::end(meant), U(0))), several ? "every peer's" : "the peer's");
+    int copying = 0;  // peers that are sent copies now
+    unsigned advised = 0;
+    for (const auto& d : dirs) {
+        if (d.slot < 0) continue;
+        copying += e.sendsCopies(unsigned(d.slot));
+        advised = std::max(advised, e.advisedBlocks(unsigned(d.slot)));
+    }
     log.line("PAIR summary copies repeat=%s sent=%llu begun=%llu given_up=%llu now=%d (what this side sends a second time; begun, given_up: repeat=auto)\n",
-             o.cfg.repeatAuto ? "auto" : std::to_string(o.cfg.repeatAfter).c_str(), ull(st.txRepeats.load()), ull(st.txRepeatTrials.load()), ull(st.txRepeatFails.load()), int(e.sendsCopies(0)));
+             o.cfg.repeatAuto ? "auto" : std::to_string(o.cfg.repeatAfter).c_str(), ull(st.txRepeats.load()), ull(st.txRepeatTrials.load()), ull(st.txRepeatFails.load()), copying);
     if (o.cfg.net.priority) {
         const auto a = e.priority(), b = linkPriority.state();
         log.line("PAIR summary priority asked=%u accepted=%u refused=%u (what this computer's system answered; whether the router looks at it is not known)\n", a.asked + b.asked, a.accepted + b.accepted, a.refused + b.refused);
     }
     log.line("PAIR summary sending stopped_times=%llu silent_while_open_s=%.1f program_held_up=%llu longest_ms=%.0f\n", ull(sendOffs), silentS, ull(pauses), longestPause * 1000);
-    if (s.all.n)
-        log.line("PAIR summary network rtt_ms_min=%.2f p50=%.1f p99=%.1f max=%.1f questions=%llu lost=%llu peer_away_s=%.1f refused=%llu unknown_senders=%llu udp_errors=%u\n", s.all.minUs / 1000,
-                 s.all.ms(0.5), s.all.ms(0.99), s.all.maxUs / 1000, ull(s.lost + s.answers), ull(s.lost), awayS, ull(s.bad),
-                 ull(link.strangers() + st.rxUnknown.load() + st.txUnknown.load()), e.txPort().errors + e.rxPort().errors);
-    else log.line("PAIR summary network the peer never answered, unknown_senders=%llu\n", ull(link.strangers() + st.rxUnknown.load() + st.txUnknown.load()));
-    if (f.valid) log.line("PAIR summary clock peer_clock_ppm=%.2f (above 0: the peer's clock runs faster) over_s=%.0f residual_us=%.0f\n", f.ppm, f.spanS, f.residualUs);
-    else log.line("PAIR summary clock peer_clock_ppm=unknown (needs two minutes of answers)\n");
-    log.line("PAIR summary devices device_ppm=%s peer_device_ppm=%s (each against its own computer's clock, middle of %zu and %zu status values)\n", devicePpm.text().c_str(), peerPpm.text().c_str(),
-             devicePpm.v.size(), peerPpm.v.size());
-    if (const auto& q = queue.longest(); q.valid())
-        log.line("PAIR summary queue over_s=%.0f first_ms=%.2f last_ms=%.2f lowest_ms=%.2f highest_ms=%.2f trend_ms_per_min=%.3f mean_correction_ppm=%.1f (longest time without a break, from its second minute on)\n",
-                 q.span(), q.first, q.last, q.low, q.high, q.perMinute(), q.corr / q.n);
-    else log.line("PAIR summary queue unknown (never two minutes without a break)\n");
-    log.line("PAIR summary sound lost_blocks=%llu zeroed_ms=%.1f late_blocks=%llu asked_again=%llu resent=%llu stream_breaks=%llu (in counted_s)\n", ull(total.lost),
-             double(total.zeroed) * toMs, ull(total.late), ull(total.asked), ull(total.resent), ull(total.breaks));
-    log.line("PAIR summary interruptions resumed=%llu locked=%llu other=%llu longest_ms=%.1f total_ms=%.1f why data_short=%llu false_underrun=%llu missing_block=%llu not_written=%llu on_purpose=%llu "
-             "not_logged=%llu (ms: of those that resumed)\n",
-             ull(outN[0]), ull(outN[1]), ull(outN[2] + outN[3]), double(outLong) * toMs, double(outFrames) * toMs, ull(outWhy[0]), ull(outWhy[1]), ull(outWhy[2]), ull(outWhy[3]), ull(outMeant),
-             ull(e.outagesLost()));
-    log.line("PAIR summary engine tx_late=%llu rx_late=%llu (in counted_s) rx_wake_late_max_ms=%.2f clock_steps=%llu advised_buffer_blocks=%u of %u threads_priority=%u own_stalls_skipped=%llu skipped_ms=%.1f\n", ull(total.txLate),
-             ull(total.rxLate), double(st.rxWakeLateMaxUs.load()) / 1000, ull(st.clockSteps.load()), e.advisedBlocks(0), e.bufferBlocks(), e.threadInitOk(), ull(st.stallSkips.load()),
-             double(st.stallFrames.load()) * toMs);
+    const auto engineLine = [&] {
+        log.line("PAIR summary engine tx_late=%llu rx_late=%llu (in counted_s) rx_wake_late_max_ms=%.2f clock_steps=%llu advised_buffer_blocks=%u of %u threads_priority=%u own_stalls_skipped=%llu skipped_ms=%.1f\n",
+                 ull(lateTotal.tx), ull(lateTotal.rx), double(st.rxWakeLateMaxUs.load()) / 1000, ull(st.clockSteps.load()), advised, e.bufferBlocks(), e.threadInitOk(), ull(st.stallSkips.load()),
+                 double(st.stallFrames.load()) * toMs);
+    };
+    if (several) engineLine();
     const double rate = 1000 / toMs;
-    log.line("PAIR summary channels sent=%u heard=%u (0: unknown)\n", o.cfg.sendChannels, channels);
-    const auto lat = meter.report();
-    const double mine = lat.heard.middle();
-    {
-        // One way needs the difference of the two clocks, which an asymmetric
-        // line falsifies: by as much too little here as too much at the peer.
-        const bool both = !lat.heard.ms.empty() && lat.peerHearsMs >= 0;
-        const double mean = both ? (mine + lat.peerHearsMs) / 2 : playing::unknown;
-        const auto frames = [&](int n) { return n < 0 ? playing::unknown : double(n) * toMs; };
-        log.line("PAIR summary latency heard_ms %s found=%zu of=%u unsure_ms=%.2f peer_hears_ms=%s mean_of_both_ms=%s (callback to callback; mean_of_both: exact whatever the line, the others +-unsure)\n",
-                 lat.heard.text().c_str(), lat.heard.ms.size(), lat.heardTried, lat.unsureMs, playing::number(lat.peerHearsMs >= 0 ? lat.peerHearsMs : playing::unknown, 2).c_str(),
-                 playing::number(mean, 2).c_str());
-        const double in = frames(lat.peerInput), out = frames(driver.second);
-        log.line("PAIR summary latency_drivers peer_input_ms=%s own_output_ms=%s heard_with_drivers_ms=%s (what the drivers say, not measured)\n", playing::number(in, 2).c_str(),
-                 playing::number(out, 2).c_str(), playing::number(lat.heard.ms.empty() ? playing::unknown : mine + in + out, 2).c_str());
-        if (o.echo)
-            log.line("PAIR summary latency_echo there_and_back_ms %s found=%zu of=%u peer_device_ms=%s (measured through the peer's cable; peer_device: its output, cable and input)\n",
-                     lat.echo.text().c_str(), lat.echo.ms.size(), lat.echoTried, playing::number(both && !lat.echo.ms.empty() ? lat.echo.middle() - 2 * mean : playing::unknown, 2).c_str());
+    v.contact = v.allHeard = true;
+    for (std::size_t i = 0; i < dirs.size(); ++i) {
+        const auto& d = dirs[i];
+        const char* tag = d.tag.c_str();
+        const auto s = link.state(i);
+        const auto f = s.clock.fit();
+        if (s.all.n)
+            log.line("PAIR %ssummary network rtt_ms_min=%.2f p50=%.1f p99=%.1f max=%.1f questions=%llu lost=%llu peer_away_s=%.1f refused=%llu unknown_senders=%llu udp_errors=%u\n", tag, s.all.minUs / 1000,
+                     s.all.ms(0.5), s.all.ms(0.99), s.all.maxUs / 1000, ull(s.lost + s.answers), ull(s.lost), d.awayS, ull(s.bad),
+                     ull(link.strangers() + st.rxUnknown.load() + st.txUnknown.load()), e.txPort().errors + e.rxPort().errors);
+        else log.line("PAIR %ssummary network the peer never answered, unknown_senders=%llu\n", tag, ull(link.strangers() + st.rxUnknown.load() + st.txUnknown.load()));
+        if (f.valid) log.line("PAIR %ssummary clock peer_clock_ppm=%.2f (above 0: the peer's clock runs faster) over_s=%.0f residual_us=%.0f\n", tag, f.ppm, f.spanS, f.residualUs);
+        else log.line("PAIR %ssummary clock peer_clock_ppm=unknown (needs two minutes of answers)\n", tag);
+        log.line("PAIR %ssummary devices device_ppm=%s peer_device_ppm=%s (each against its own computer's clock, middle of %zu and %zu status values)\n", tag, devicePpm.text().c_str(),
+                 d.peerPpm.text().c_str(), devicePpm.v.size(), d.peerPpm.v.size());
+        if (const auto& q = d.queue.longest(); q.valid())
+            log.line("PAIR %ssummary queue over_s=%.0f first_ms=%.2f last_ms=%.2f lowest_ms=%.2f highest_ms=%.2f trend_ms_per_min=%.3f mean_correction_ppm=%.1f (longest time without a break, from its second minute on)\n",
+                     tag, q.span(), q.first, q.last, q.low, q.high, q.perMinute(), q.corr / q.n);
+        else log.line("PAIR %ssummary queue unknown (never two minutes without a break)\n", tag);
+        log.line("PAIR %ssummary sound lost_blocks=%llu zeroed_ms=%.1f late_blocks=%llu asked_again=%llu resent=%llu stream_breaks=%llu (in counted_s)\n", tag, ull(d.total.lost),
+                 double(d.total.zeroed) * toMs, ull(d.total.late), ull(d.total.asked), ull(d.total.resent), ull(d.total.breaks));
+        log.line("PAIR %ssummary interruptions resumed=%llu locked=%llu other=%llu longest_ms=%.1f total_ms=%.1f why data_short=%llu false_underrun=%llu missing_block=%llu not_written=%llu on_purpose=%llu "
+                 "not_logged=%llu (ms: of those that resumed)\n",
+                 tag, ull(d.outN[0]), ull(d.outN[1]), ull(d.outN[2] + d.outN[3]), double(d.outLong) * toMs, double(d.outFrames) * toMs, ull(d.outWhy[0]), ull(d.outWhy[1]), ull(d.outWhy[2]), ull(d.outWhy[3]),
+                 ull(d.outMeant), ull(e.outagesLost()));
+        if (!several) engineLine();
+        else if (d.slot >= 0) log.line("PAIR %ssummary buffer advised_buffer_blocks=%u of %u\n", tag, e.advisedBlocks(unsigned(d.slot)), e.bufferBlocks());
+        log.line("PAIR %ssummary channels sent=%u heard=%u (0: unknown)\n", tag, o.cfg.sendChannels, d.channels);
+        const auto lat = meter.report(i);
+        const double mine = lat.heard.middle();
+        {
+            // One way needs the difference of the two clocks, which an asymmetric
+            // line falsifies: by as much too little here as too much at the peer.
+            const bool both = !lat.heard.ms.empty() && lat.peerHearsMs >= 0;
+            const double mean = both ? (mine + lat.peerHearsMs) / 2 : playing::unknown;
+            const auto frames = [&](int n) { return n < 0 ? playing::unknown : double(n) * toMs; };
+            log.line("PAIR %ssummary latency heard_ms %s found=%zu of=%u unsure_ms=%.2f peer_hears_ms=%s mean_of_both_ms=%s (callback to callback; mean_of_both: exact whatever the line, the others +-unsure)\n",
+                     tag, lat.heard.text().c_str(), lat.heard.ms.size(), lat.heardTried, lat.unsureMs, playing::number(lat.peerHearsMs >= 0 ? lat.peerHearsMs : playing::unknown, 2).c_str(),
+                     playing::number(mean, 2).c_str());
+            const double in = frames(lat.peerInput), out = frames(driver.second);
+            log.line("PAIR %ssummary latency_drivers peer_input_ms=%s own_output_ms=%s heard_with_drivers_ms=%s (what the drivers say, not measured)\n", tag, playing::number(in, 2).c_str(),
+                     playing::number(out, 2).c_str(), playing::number(lat.heard.ms.empty() ? playing::unknown : mine + in + out, 2).c_str());
+            if (o.echo)
+                log.line("PAIR summary latency_echo there_and_back_ms %s found=%zu of=%u peer_device_ms=%s (measured through the peer's cable; peer_device: its output, cable and input)\n",
+                         lat.echo.text().c_str(), lat.echo.ms.size(), lat.echoTried, playing::number(both && !lat.echo.ms.empty() ? lat.echo.middle() - 2 * mean : playing::unknown, 2).c_str());
+        }
+        log.line("PAIR %ssummary quality %s latency_ms=%s\n", tag, playing::soundText(d.heard, d.breaks, rate).c_str(), lat.heard.ms.empty() ? "not_measured" : playing::number(mine, 2).c_str());
+        v.contact &= s.contact;
+        v.allHeard &= d.heard.frames().original > 0;
+        v.outages += d.outN[0] + d.outN[1] + d.outN[2] + d.outN[3];
     }
-    log.line("PAIR summary quality %s latency_ms=%s\n", playing::soundText(heard, breaks, rate).c_str(), lat.heard.ms.empty() ? "not_measured" : playing::number(mine, 2).c_str());
-    log.line("PAIR summary quality_output %s %s cpu_pct=%.1f cpu_of=this_program (from the first r on, while neither side had ended it)\n", playing::ticksText(metered.meter(), rate).c_str(), playing::loudText(e.session(), rate).c_str(), cpuPct);
+    log.line("PAIR summary quality_output %s %s cpu_pct=%.1f cpu_of=this_program (from the first r on, while %s)\n", playing::ticksText(metered.meter(), rate).c_str(), playing::loudText(e.session(), rate).c_str(), cpuPct,
+             several ? "not every peer had ended it" : "neither side had ended it");
     {   // BL-053: of the whole run
         const auto& in = e.input().probe;
         log.line("PAIR summary input full_scale_ms=%.1f cut_by_gain_ms=%.1f (own input, all channels, since the program started: the first: turn the interface down, the second: the gain)\n", double(in.clipIn.load()) * toMs, double(in.clipOut.load()) * toMs);
     }
-    v.ran = !link.self();
-    v.contact = s.contact;
+    v.ran = !broken;
     v.ends = std::accumulate(std::begin(ends), std::end(ends), U(0));
-    v.outages = outN[0] + outN[1] + outN[2] + outN[3];
     v.sentAll = wasSending;
     v.openS = openS;
     return v;

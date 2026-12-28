@@ -82,12 +82,16 @@ private:
 struct Match {
     long at{-1};        // index in y, -1: not found
     double like{}, next{};  // correlation there, and the best one outside its own peak
-    bool clear() const {
+    // BL-056, others: how many more participants may sound in y at the same
+    // time. Each as loud as this one takes its share of the likeness (noise:
+    // 1 / sqrt(how many)); in turn the next best place must be far behind.
+    bool clear(unsigned others = 0) const {
+        if (others && like >= 0.6 / std::sqrt(1.0 + others) && next <= 0.5 * like) return true;
         if (like >= 0.6 && next <= 0.8 * like) return true;
         return like >= 0.99 && next <= 0.97 && 1 - next >= 10 * (1 - like);
     }
 };
-inline Match find(const Snippet& ref, const std::vector<float>& y) {
+inline Match find(const Snippet& ref, const std::vector<float>& y, unsigned others = 0) {
     constexpr std::size_t n = Snippet::frames;
     Match m;
     if (y.size() < n) return m;
@@ -116,7 +120,7 @@ inline Match find(const Snippet& ref, const std::vector<float>& y) {
     while (hi + 1 < places && (hi - best < 8 || r[hi] > 0.5f * r[best])) ++hi;
     for (std::size_t k = 0; k < places; ++k)
         if (k < lo || k > hi) m.next = std::max(m.next, double(r[k]));
-    if (m.clear()) m.at = long(best);
+    if (m.clear(others)) m.at = long(best);
     return m;
 }
 
@@ -249,8 +253,9 @@ struct Times {
     }
 };
 
-// Both directions of one side, on a thread of its own: the search takes some
-// 10 ms, which neither the owner nor the probe's answers should wait for.
+// Both directions between one side and each of its peers, on a thread of its
+// own: the search takes some 10 ms, which neither the owner nor the probe's
+// answers should wait for.
 class Meter {
 public:
     static constexpr U everyUs = 5000000, farthestUs = 600000, echoUs = 1200000, marginUs = 5000;
@@ -262,42 +267,56 @@ public:
         double peerHearsMs{-1};       // the same of our sound, told by the peer
         std::int32_t peerInput{-1};   // frames, of the peer's driver
     };
-    Meter(Tap& tap, probe::Link& link, MonotonicClock clock, bool echo) : tap_(tap), link_(link), clock_(clock), echo_(echo) {}
+    // echo: with one peer only, else nobody knows whose cable it came through.
+    Meter(Tap& tap, probe::Link& link, MonotonicClock clock, bool echo, std::size_t peers = 1) : tap_(tap), link_(link), clock_(clock), echo_(echo && peers == 1), from_(peers) {}
     ~Meter() { stop(); }
     // Before link.start().
-    void listen() { link_.other([this](const char* p, int n) { return take(p, n); }); }
+    void listen() { link_.other([this](std::size_t i, const char* p, int n) { return take(from_[i], p, n); }); }
     void start() { run_ = true; thread_ = std::thread([this] { loop(); }); }
     void stop() {
         run_ = false;
         if (thread_.joinable()) thread_.join();
     }
-    // Any thread: whether what comes in is sent now, and what comes is played.
-    void state(bool sending, bool open, std::int32_t inputFrames) noexcept { sending_ = sending; open_ = open; inputFrames_ = inputFrames; }
+    // Any thread: whether what comes in is sent now.
+    void state(bool sending, std::int32_t inputFrames) noexcept { sending_ = sending; inputFrames_ = inputFrames; }
+    // Any thread: whether what comes from this peer is played.
+    void open(std::size_t i, bool yes) noexcept { from_[i].open = yes; }
     // The latency in ms of `s`, which came in at `at` of our clock; none: not found.
-    static std::optional<double> search(const Tap& tap, const Snippet& s, double at, double before, double after) {
+    static std::optional<double> search(const Tap& tap, const Snippet& s, double at, double before, double after, unsigned others = 0) {
         Tap::Heard h;
         if (at < before || !tap.heard(U(at - before), U(at + after), h) || h.at.empty()) return {};
-        const auto m = find(s, h.x);
+        const auto m = find(s, h.x, others);
         if (m.at < 0) return {};
         return (h.timeUs(std::size_t(m.at)) - at) / 1000;
     }
-    Report report() const { std::lock_guard<std::mutex> g(m_); return r_; }
+    Report report(std::size_t i = 0) const { std::lock_guard<std::mutex> g(m_); return from_[i].r; }
 
 private:
     struct Coming { std::uint32_t id{}; unsigned have{}; Snippet s; };
-    bool take(const char* p, int n) {  // the link's thread
+    struct From {  // one peer
+        std::atomic<bool> open{false};
+        Coming coming{};
+        Snippet theirs{};
+        bool isTheirs{};
+        Report r;
+        // the meter's thread only:
+        bool isDue{};
+        Snippet due;
+        double dueAt{}, unsure{};
+    };
+    bool take(From& f, const char* p, int n) {  // the link's thread
         Piece q;
         if (!q.read(p, n)) return false;
         std::lock_guard<std::mutex> g(m_);
-        if (q.id != coming_.id || q.at != coming_.s.at) { coming_ = {}; coming_.id = q.id; coming_.s.at = q.at; }
-        for (std::size_t i = 0; i < Piece::part; ++i) coming_.s.x[q.index * Piece::part + i] = float(q.x[i]) / 32768.f;
-        coming_.have |= 1u << q.index;
-        r_.peerInput = q.inputFrames;
-        if (q.hearsUs >= 0) r_.peerHearsMs = double(q.hearsUs) / 1000;
-        if (coming_.have == (1u << Piece::pieces) - 1) {
-            theirs_ = coming_.s;
-            isTheirs_ = true;
-            coming_ = {};
+        if (q.id != f.coming.id || q.at != f.coming.s.at) { f.coming = {}; f.coming.id = q.id; f.coming.s.at = q.at; }
+        for (std::size_t i = 0; i < Piece::part; ++i) f.coming.s.x[q.index * Piece::part + i] = float(q.x[i]) / 32768.f;
+        f.coming.have |= 1u << q.index;
+        f.r.peerInput = q.inputFrames;
+        if (q.hearsUs >= 0) f.r.peerHearsMs = double(q.hearsUs) / 1000;
+        if (f.coming.have == (1u << Piece::pieces) - 1) {
+            f.theirs = f.coming.s;
+            f.isTheirs = true;
+            f.coming = {};
         }
         return true;
     }
@@ -305,26 +324,27 @@ private:
         float peak = 0;
         for (const float v : s.x) peak = std::max(peak, std::fabs(v));
         ++id_;
-        double hears;
-        { std::lock_guard<std::mutex> g(m_); hears = r_.heard.middle(); }
-        for (unsigned k = 0; k < Piece::pieces; ++k) {
-            Piece q;
-            q.id = id_ & 0xFFFFFF;
-            q.index = std::uint8_t(k);
-            q.at = s.at;
-            q.inputFrames = inputFrames_;
-            q.hearsUs = hears >= 0 ? std::int32_t(hears * 1000) : Piece::unknown;
-            for (std::size_t i = 0; i < Piece::part; ++i) q.x[i] = std::int16_t(std::lround(s.x[k * Piece::part + i] / peak * 32000));
-            std::vector<char> b(static_cast<std::size_t>(Piece::size));  // not a function to MSVC
-            q.write(b.data());
-            link_.post(std::move(b));
+        for (std::size_t to = 0; to < from_.size(); ++to) {
+            double hears;
+            { std::lock_guard<std::mutex> g(m_); hears = from_[to].r.heard.middle(); }
+            for (unsigned k = 0; k < Piece::pieces; ++k) {
+                Piece q;
+                q.id = id_ & 0xFFFFFF;
+                q.index = std::uint8_t(k);
+                q.at = s.at;
+                q.inputFrames = inputFrames_;
+                q.hearsUs = hears >= 0 ? std::int32_t(hears * 1000) : Piece::unknown;
+                for (std::size_t i = 0; i < Piece::part; ++i) q.x[i] = std::int16_t(std::lround(s.x[k * Piece::part + i] / peak * 32000));
+                std::vector<char> b(static_cast<std::size_t>(Piece::size));  // not a function to MSVC
+                q.write(b.data());
+                link_.post(to, std::move(b));
+            }
         }
     }
     void loop() {
         U next = 0;
-        bool isOwn = false, isDue = false;
-        Snippet own, due;
-        double dueAt = 0, unsure = 0;
+        bool isOwn = false;
+        Snippet own;
         while (run_) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             const U now = clock_.now(clock_.data);
@@ -334,31 +354,38 @@ private:
                 send(s);
                 if (echo_ && !isOwn) { own = s; isOwn = true; }
             }
-            if (!isDue) {
-                bool got = false;
-                { std::lock_guard<std::mutex> g(m_); if ((got = isTheirs_)) { due = theirs_; isTheirs_ = false; } }
-                double offset = 0, half = 0;
-                if (got && open_ && link_.state().clock.offset(double(now), offset, half)) {
-                    dueAt = double(due.at) - offset;
-                    // Not trusted: a time that cannot be is not waited for.
-                    isDue = std::fabs(dueAt - double(now)) < 2e6 && half < 5e5;
-                    unsure = half;
-                }
-            }
             constexpr double length = double(Snippet::frames) * 1e6 / 44100 + 50000;  // its end, and a callback more
-            if (isDue && double(now) > dueAt + double(farthestUs) + length) {
-                isDue = false;
-                const auto ms = search(tap_, due, dueAt, unsure + double(marginUs), double(farthestUs) + length);
-                std::lock_guard<std::mutex> g(m_);
-                r_.heardTried += open_;  // locked meanwhile: nothing was to be found
-                if (ms) { r_.heard.ms.push_back(*ms); r_.unsureMs = std::max(r_.unsureMs, unsure / 1000); }
+            unsigned sounding = 0;
+            for (const auto& f : from_) sounding += f.open;
+            for (std::size_t i = 0; i < from_.size(); ++i) {
+                auto& f = from_[i];
+                if (!f.isDue) {
+                    bool got = false;
+                    { std::lock_guard<std::mutex> g(m_); if ((got = f.isTheirs)) { f.due = f.theirs; f.isTheirs = false; } }
+                    double offset = 0, half = 0;
+                    if (got && f.open && link_.state(i).clock.offset(double(now), offset, half)) {
+                        f.dueAt = double(f.due.at) - offset;
+                        // Not trusted: a time that cannot be is not waited for.
+                        f.isDue = std::fabs(f.dueAt - double(now)) < 2e6 && half < 5e5;
+                        f.unsure = half;
+                    }
+                }
+                if (f.isDue && double(now) > f.dueAt + double(farthestUs) + length) {
+                    f.isDue = false;
+                    const bool open = f.open;
+                    const auto ms = search(tap_, f.due, f.dueAt, f.unsure + double(marginUs), double(farthestUs) + length, sounding > open ? sounding - open : 0);
+                    std::lock_guard<std::mutex> g(m_);
+                    f.r.heardTried += f.open;  // locked meanwhile: nothing was to be found
+                    if (ms) { f.r.heard.ms.push_back(*ms); f.r.unsureMs = std::max(f.r.unsureMs, f.unsure / 1000); }
+                }
             }
             if (isOwn && double(now) > double(own.at) + double(echoUs) + length) {
                 isOwn = false;
                 const auto ms = search(tap_, own, double(own.at), 0, double(echoUs) + length);
                 std::lock_guard<std::mutex> g(m_);
-                r_.echoTried += open_;
-                if (ms) r_.echo.ms.push_back(*ms);
+                auto& f = from_[0];
+                f.r.echoTried += f.open;
+                if (ms) f.r.echo.ms.push_back(*ms);
             }
         }
     }
@@ -367,14 +394,11 @@ private:
     MonotonicClock clock_;
     const bool echo_;
     std::thread thread_;
-    std::atomic<bool> run_{false}, sending_{false}, open_{false};
+    std::atomic<bool> run_{false}, sending_{false};
     std::atomic<std::int32_t> inputFrames_{-1};
     std::uint32_t id_{};
-    mutable std::mutex m_;
-    Coming coming_{};
-    Snippet theirs_{};
-    bool isTheirs_{};
-    Report r_;
+    mutable std::mutex m_;    // from_[]: coming, theirs, isTheirs, r
+    std::vector<From> from_;  // never resized
 };
 
 }  // namespace jamroom::audio::p2::latency

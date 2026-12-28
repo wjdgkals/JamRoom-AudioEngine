@@ -3,7 +3,8 @@
 // BL-017: round trip and clock difference between two computers, for the pair
 // tests (tools/PairSession.hpp). A small question and answer on a UDP port of
 // its own, 10 times a second, with the same clock the engine uses. The audio
-// does not depend on it, nothing in the engine reads it.
+// does not depend on it, nothing in the engine reads it. BL-056: with several
+// computers at once, each of them on its own.
 #include "P2Engine.hpp"
 
 #include <algorithm>
@@ -258,7 +259,8 @@ private:
     U run_{};
 };
 
-// The same on a socket and a thread of its own.
+// The same on a socket and a thread of its own, one Peer for each address.
+// `i`: its place in the addresses given to start().
 class Link {
 public:
     ~Link() { stop(); }
@@ -268,103 +270,114 @@ public:
     const sockaddr_in& address() const noexcept { return port_.address(); }
     // After open(): its questions as the engine's sound (BL-052), else they time another queue.
     void prioritize(NetPriority& p, const sockaddr_in& peer) const { p.add(port_.socket(), peer); }
-    // Before start(): datagrams of another kind from the peer, on the link's
+    // Before start(): datagrams of another kind from a peer, on the link's
     // thread. Returns whether it was one.
-    void other(std::function<bool(const char*, int)> f) { other_ = std::move(f); }
-    // Any thread: sent after the next questions, one each, so that they do not queue up before one.
-    void post(std::vector<char> datagram) {
+    void other(std::function<bool(std::size_t i, const char*, int)> f) { other_ = std::move(f); }
+    // Any thread, after start(): sent after the next questions, one each, so that they do not queue up before one.
+    void post(std::size_t i, std::vector<char> datagram) {
         std::lock_guard<std::mutex> g(m_);
-        if (posted_.size() < 16) posted_.push_back(std::move(datagram));
+        if (far_[i].posted.size() < 16) far_[i].posted.push_back(std::move(datagram));
     }
-    void start(const sockaddr_in& peer, std::uint16_t block) {
-        to_ = {&port_, peer};
+    void start(const std::vector<sockaddr_in>& peers, std::uint16_t block) {
         block_ = block;
-        s_ = Peer(std::random_device{}() | 1u);
+        const auto me = std::random_device{}() | 1u;
+        for (const auto& a : peers) {
+            auto& f = far_.emplace_back();
+            f.to = {&port_, a};
+            f.s = Peer(me);
+        }
         run_ = true;
         thread_ = std::thread([this] { loop(); });
     }
     void stop() {
         run_ = false;
         if (thread_.joinable()) thread_.join();
-        s_.finish(time());
+        for (auto& f : far_) f.s.finish(time());
     }
-    // Owner, before the engine is stopped: the peer learns that this end is meant.
+    // Owner, before the engine is stopped: the peers learn that this end is meant.
     void goodbye() {
         leaving_.store(true, std::memory_order_relaxed);
         std::this_thread::sleep_for(std::chrono::milliseconds(350));  // three questions
     }
     // Any thread, cheap: as of the newest message.
-    bool peerLeft() const noexcept { return left_.load(std::memory_order_relaxed); }
-    bool self() const noexcept { return self_.load(std::memory_order_relaxed); }
-    U lastAnswerUs() const noexcept { return last_.load(std::memory_order_relaxed); }  // 0: none yet
-    std::uint8_t peerFlags() const noexcept { return std::uint8_t(peerFlags_.load(std::memory_order_relaxed)); }
-    // Any thread: what the peer is told about this side.
+    bool peerLeft(std::size_t i) const noexcept { return far_[i].left.load(std::memory_order_relaxed); }
+    bool self(std::size_t i) const noexcept { return far_[i].self.load(std::memory_order_relaxed); }
+    U lastAnswerUs(std::size_t i) const noexcept { return far_[i].last.load(std::memory_order_relaxed); }  // 0: none yet
+    // Any thread: what the peers are told about this side.
     void tell(std::int64_t milliPpm, bool outputOpen, bool sending) noexcept {
         ppm_.store(milliPpm > INT32_MIN && milliPpm <= INT32_MAX ? std::int32_t(milliPpm) : INT32_MIN, std::memory_order_relaxed);
         flags_.store((outputOpen ? About::outputOpen : 0) | (sending ? About::sending : 0), std::memory_order_relaxed);
     }
-    Peer state() const { std::lock_guard<std::mutex> g(m_); return s_; }
-    void clearRecent() { std::lock_guard<std::mutex> g(m_); s_.recent.clear(); }
+    Peer state(std::size_t i) const { std::lock_guard<std::mutex> g(m_); return far_[i].s; }
+    void clearRecent(std::size_t i) { std::lock_guard<std::mutex> g(m_); far_[i].s.recent.clear(); }
     U strangers() const noexcept { return strangers_.load(std::memory_order_relaxed); }
 
 private:
-    void send(Message m) {
+    struct Far {
+        Port::Endpoint to{};
+        Peer s;
+        std::deque<std::vector<char>> posted;
+        std::atomic<bool> left{false}, self{false};
+        std::atomic<U> last{0};
+    };
+    void send(Far& f, Message m) {
         m.about = {ppm_.load(std::memory_order_relaxed), block_, std::uint8_t(flags_.load(std::memory_order_relaxed) | (leaving_.load(std::memory_order_relaxed) ? About::leaving : 0))};
         if (m.kind == 2) m.t3 = time();
         char b[Message::size];
         m.write(b);
-        (void)Port::reply(&to_, b, Message::size);
+        (void)Port::reply(&f.to, b, Message::size);
     }
     void loop() {
         U next = time();
         while (run_) {
             if (time() >= next) {
                 next = time() + 100000;
-                Message q;
-                std::vector<char> more;
-                {
-                    std::lock_guard<std::mutex> g(m_);
-                    q = s_.ask(time());
-                    if (!posted_.empty()) { more = std::move(posted_.front()); posted_.pop_front(); }
+                for (auto& f : far_) {
+                    Message q;
+                    std::vector<char> more;
+                    {
+                        std::lock_guard<std::mutex> g(m_);
+                        q = f.s.ask(time());
+                        if (!f.posted.empty()) { more = std::move(f.posted.front()); f.posted.pop_front(); }
+                    }
+                    send(f, q);
+                    if (!more.empty()) (void)Port::reply(&f.to, more.data(), int32_t(more.size()));
                 }
-                send(q);
-                if (!more.empty()) (void)Port::reply(&to_, more.data(), int32_t(more.size()));
             }
             const U now = time();
             port_.wait(next > now ? int((next - now + 999) / 1000) : 0);
             port_.drain([&](char* x, int n, const sockaddr_in& from) {
-                if (!Port::same(from, to_.to)) { strangers_.fetch_add(1, std::memory_order_relaxed); return; }
+                std::size_t i = 0;
+                while (i < far_.size() && !Port::same(from, far_[i].to.to)) ++i;
+                if (i == far_.size()) { strangers_.fetch_add(1, std::memory_order_relaxed); return; }
+                auto& f = far_[i];
                 const U at = time();
-                if (other_ && other_(x, n)) return;
+                if (other_ && other_(i, x, n)) return;
                 Message a;
                 bool answer;
                 {
                     std::lock_guard<std::mutex> g(m_);
-                    answer = s_.take(x, n, at, a);
-                    left_.store((s_.about.flags & About::leaving) != 0, std::memory_order_relaxed);
-                    peerFlags_.store(s_.about.flags, std::memory_order_relaxed);
-                    self_.store(s_.self, std::memory_order_relaxed);
-                    last_.store(s_.lastUs, std::memory_order_relaxed);
+                    answer = f.s.take(x, n, at, a);
+                    f.left.store((f.s.about.flags & About::leaving) != 0, std::memory_order_relaxed);
+                    f.self.store(f.s.self, std::memory_order_relaxed);
+                    f.last.store(f.s.lastUs, std::memory_order_relaxed);
                 }
-                if (answer) send(a);
+                if (answer) send(f, a);
             });
         }
     }
     U time() const { return clock_.now(clock_.data); }
     MonotonicClock clock_;  // the engine's
     Port port_;
-    Port::Endpoint to_{};
+    std::deque<Far> far_;   // fixed from start() on
     std::uint16_t block_{};
     std::thread thread_;
-    std::atomic<bool> run_{false}, left_{false}, leaving_{false}, self_{false};
-    std::atomic<int> flags_{0}, peerFlags_{0};
-    std::atomic<U> last_{0};
+    std::atomic<bool> run_{false}, leaving_{false};
+    std::atomic<int> flags_{0};
     std::atomic<std::int32_t> ppm_{INT32_MIN};
     std::atomic<U> strangers_{};
-    std::function<bool(const char*, int)> other_;
-    mutable std::mutex m_;
-    std::deque<std::vector<char>> posted_;
-    Peer s_;
+    std::function<bool(std::size_t, const char*, int)> other_;
+    mutable std::mutex m_;  // far_[].s and .posted
 };
 
 }  // namespace jamroom::audio::p2::probe
