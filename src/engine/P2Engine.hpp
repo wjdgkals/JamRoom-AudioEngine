@@ -2338,7 +2338,7 @@ private:
             // device stood still, or the line is longer now. Until the limit it
             // may be the first of a burst. Then a block of silence more, now
             // that there is silence anyway, instead of several later.
-            if (sl.waiting && sl.st == StreamState::playing && sl.leadBack < lead_.used && leadSpent(sl)) {
+            if (sl.waiting && sl.st == StreamState::playing && sl.leadBack < lead_.used && sl.extra < holdsExtra() && leadSpent(sl)) {
                 if (double(now) < limit) return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(limit))));
                 ++sl.leadBack;
                 sl.leadFrom = sl.k;
@@ -2441,11 +2441,12 @@ private:
     }
     // What the frame queue holds beyond `lead`, with the device's largest
     // callback and one block of its lateness.
-    unsigned maxExtra() const noexcept {
+    unsigned holdsExtra() const noexcept {
         const U B = cfg_.block, callback = (std::max<U>(biggest_.load(std::memory_order_relaxed), 1) + B - 1) / B;
         const U holds = FrameQueue::slots - 2, used = lead_.used + callback;
-        return unsigned(std::min<U>(blocksOf(budget_.mostMs), holds > used ? holds - used : 0));
+        return unsigned(holds > used ? holds - used : 0);
     }
+    unsigned maxExtra() const noexcept { return std::min(blocksOf(budget_.mostMs), holdsExtra()); }
     unsigned blocksOf(double ms) const noexcept { return (unsigned(ms * (rate_ > 0 ? rate_ : 48000.0) / 1000) + cfg_.block - 1) / cfg_.block; }
     unsigned floorExtra() const noexcept { return budget_.floorMs > 0 ? std::min(blocksOf(budget_.floorMs), maxExtra()) : 0; }
     unsigned keepExtra() const noexcept { return blocksOf(budget_.keepMs); }
