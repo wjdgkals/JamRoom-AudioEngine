@@ -1,5 +1,5 @@
-state=held
-holder=run-20261228-1457
-started=2026-12-28T14:57:37Z
-heartbeat=2026-12-28T15:25:57Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261228-1457 2026-12-28T15:53:17Z BL-023 six-participant candidate tests done, CI pending; next BL-055
