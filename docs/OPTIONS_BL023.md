@@ -54,6 +54,7 @@
 | `sincResampler` | 꺼짐 | **켬** | 고정 | 청취, 승인(BL-104). 지연 0.15 ms |
 | `limiter` | 꺼짐 | **켬** 후보. 천장을 넘지 않으면 아무것도 바꾸지 않고 지연도 없다(`docs/LOUDNESS_BL049.md`) | 고정 | 악기 청취, 승인(BL-104) |
 | `repeatAfter` | 0 | 유지. 손실이 있는 회선의 후보(1). 보내는 양이 두 배라 회선에 따라 다르다(`docs/REPEAT_BL050.md`) | 설정 또는 정책 | BL-203에서 실제 손실과 대역폭 확인, 승인 |
+| `repeatAuto` | 꺼짐 | 유지. 실측에서 손실이 확인되면 `repeatAfter` 대신 이것이 후보(`docs/REPEAT_BL050.md` 8절) | 정책 | BL-203에서 실제 손실과 대역폭 확인, 승인 |
 | `sendChannels` | 1 | 유지(모노) | 설정(보내는 사람이 고름) | BL-104 |
 | `resetOnResume`, `resetOnArrival`, `resyncBlocks`, `starveBlocks`, `staleArrivals` | 기본값 | 유지 | 고정 | — |
 | `occupancy`의 세부 값, `clockHorizonSec`, `trim*Sec`, `leadSlackMarginUs`, `rxPhase` | 기본값 | 유지 | 진단 | — |
