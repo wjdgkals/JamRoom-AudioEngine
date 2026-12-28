@@ -20,7 +20,7 @@ Stage 4.5.5j. 이 안내의 단계는 **아직 실제 DAW에서 실행된 적이
   - 원격 소리는 플러그인 안에서 ±0.5(−6 dBFS)로 제한된다.
 - **입력:** 처음 단계(D1–D6)는 마이크와 악기를 연결하지 않는다. 트랙 입력은 비워 두거나 DAW에 이미 있는 오디오 클립을 쓴다. 실제 악기 시험(D7)은 앞 단계가 모두 정상일 때 별도로 판단한다.
 - **네트워크:** 본체의 상대(B)는 같은 PC 안의 가상 참가자이며 127.0.0.1 루프백만 쓴다. 외부로 아무것도 보내지 않는다.
-- **샘플레이트:** 48 kHz만 지원한다. 44.1 kHz 프로젝트에서는 연결되지 않고 소리가 그대로 통과한다(의도된 동작).
+- **샘플레이트:** 48 kHz와 44.1 kHz 프로젝트를 지원한다(44.1 kHz는 BL-055부터, 실제 DAW 확인 전). 그 밖의 레이트에서는 연결되지 않고 소리가 그대로 통과한다(의도된 동작). 순서대로 하는 시험은 48 kHz에서 한다.
 - **배포:** 직접 빌드한 플러그인과 실행 파일은 개인 시험용이다. 다른 사람에게 배포하지 않는다(`docs/LICENSING.md`).
 
 ## 1. 준비
@@ -102,7 +102,8 @@ D6 수명주기 항목:
 | 본체 창 닫기(Ctrl+C) | 원격 소리 꺼짐, 플러그인 상태 "Waiting for JamRoom". DAW는 계속 동작해야 함 |
 | 본체 다시 실행 | `bridge_open`(잠김) → Recover로 복구 |
 | 같은 프로젝트에 JamRoom Bridge 두 번째 삽입 | 두 번째 창: "Busy" 상태로 소리 통과만. 첫 번째 제거 후 두 번째를 다시 활성화하면(트랙 FX 끔/켬) 인계 |
-| 프로젝트 샘플레이트 44.1 kHz로 변경 | 상태 "JamRoom needs 48 kHz", 본체 `bridge_refused reason=rate_not_supported`. 소리 통과만 |
+| 프로젝트 샘플레이트 44.1 kHz로 변경 | 본체 `bridge_fault`(restarted 또는 disconnected) 뒤 `bridge_open rate=44100`(잠김). Recover로 복구. 음높이가 바뀌지 않아야 함 |
+| 프로젝트 샘플레이트 96 kHz로 변경(장치가 되면) | 상태 "JamRoom needs 48 or 44.1 kHz", 본체 `bridge_refused reason=rate_not_supported`. 소리 통과만 |
 | 오디오 내보내기(Export, 오프라인 렌더) | 상태 "Offline render", 본체 `bridge_fault reason=stopped`. 결과 파일에 원격 소리 없음. 끝나면 Recover |
 | 프로젝트 저장 후 다시 열기 | 플러그인 스위치(Send/Receive/Monitor)가 복원됨. 다시 열 때 출력은 잠김(Recover 필요) |
 | DAW 종료 | 본체 `bridge_fault reason=disconnected`. 본체는 다음 플러그인을 기다림 |
@@ -132,7 +133,7 @@ D6 수명주기 항목:
 | `quality ... peer->daw` | `original_pct`, `interruptions`, `ticks_cut` | 상대의 소리가 DAW로 넘어가기까지의 품질(`docs/QUALITY_BL025.md`). **플러그인에서 생긴 언더런은 여기 없다.** 위의 `underruns`를 본다 |
 | `quality ... daw->peer` | 같음 | 내 소리가 상대에게 들린 품질 |
 
-연결 하나가 끝날 때마다 나오는 `BODY session=` 줄에는 버퍼(`daw_max_block`), 호출 크기의 범위(`size_min`, `size_max`), 가장 긴 호출 간격(`longest_ms`), 본체가 깨어나는 데 걸린 시간(`body_wake_us`)이 있다. 그 아래 `underrun` 줄은 언더런 하나하나의 원인이다(`docs/VST3_BRIDGE_IO.md` 9.6절). 이벤트 줄(`bridge_open`, `bridge_fault`, `bridge_refused`, `plugin_stop`, `plugin_recover`, `recover_applied`)은 일어난 순서대로 있다.
+연결 하나가 끝날 때마다 나오는 `BODY session=` 줄에는 프로젝트의 레이트(`rate`), 버퍼(`daw_max_block`), 호출 크기의 범위(`size_min`, `size_max`), 가장 긴 호출 간격(`longest_ms`), 본체가 깨어나는 데 걸린 시간(`body_wake_us`)이 있다. 그 아래 `underrun` 줄은 언더런 하나하나의 원인이다(`docs/VST3_BRIDGE_IO.md` 9.6절). 이벤트 줄(`bridge_open`, `bridge_fault`, `bridge_refused`, `plugin_stop`, `plugin_recover`, `recover_applied`)은 일어난 순서대로 있다.
 
 판정(기록용):
 

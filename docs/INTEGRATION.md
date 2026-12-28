@@ -58,6 +58,7 @@ engine.setThreadInit(EngineHost::threadInit); // start() 전에
 | 창이 가려졌을 때 속도와 타이머를 낮추지 말라는 요청 | 함. 받아들였는지는 `unthrottled()` | 해당 없음 |
 
 - 확인: `start()`를 부를 때마다 `threadInitOk()`가 2씩 늘어야 한다(Windows). 늘지 않으면 등록에 실패한 것이고, 소리는 나지만 다른 프로그램에 밀리기 쉽다.
+- DAW 브릿지로 열 때는 `DeviceRequest::rate`를 **0**으로 둔다(BL-055). 레이트는 DAW 프로젝트가 정하고(48 또는 44.1 kHz) 엔진의 `rate()`로 읽는다. 48000을 지정하면 44.1 kHz 프로젝트에서 거부된다.
 - DAW 브릿지의 `HostBackend`도 자기 스레드가 있다. 그쪽 옵션의 `threadInit`에서도 `EngineHost::threadInit()`을 부른다.
 - 마지막 줄은 연주 중에 DAW가 앞에 있고 이 앱의 창이 가려지는 경우를 위한 것이다. Windows가 요청을 받는지만 알 수 있고, 실제로 효과가 있는지는 확인하지 않았다(BL-202).
 
