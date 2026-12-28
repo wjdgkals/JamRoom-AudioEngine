@@ -1,5 +1,5 @@
-state=held
-holder=run-20261228-2057
-started=2026-12-28T20:57:39Z
-heartbeat=2026-12-28T22:22:22Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261228-2057 2026-12-28T22:22:25Z BL-015 split blocks fixed (316e18b); Windows CI of the final code is next
