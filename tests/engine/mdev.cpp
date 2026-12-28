@@ -9260,7 +9260,7 @@ int main(int argc, char** argv) {
     // BL-047: the listener's device stands still once; while that is drained the line holds everything
     // up for a moment that what is queued just bridges. `pauses`: when and how long (s, ms).
     struct SpareRun { double before{}; std::vector<double> delay; U times{}, frames{}, locks{}; bool clean{true}; std::size_t hash{}; };
-    const auto spareRun = [](unsigned block, double ppm, double ownMs, std::vector<std::pair<double, double>> pauses, double seconds, std::vector<double> look, unsigned holdMs, bool adapt = false, double jitterMs = 0, U seed = 1, std::vector<double> ownAt = {30}, double theirMs = 0, double hostPpm = 0) {  // theirMs: the sender's device stands still at 60 s; hostPpm: the listener's clock
+    const auto spareRun = [](unsigned block, double ppm, double ownMs, std::vector<std::pair<double, double>> pauses, double seconds, std::vector<double> look, unsigned holdMs, bool adapt = false, double jitterMs = 0, U seed = 1, std::vector<double> ownAt = {30}, double theirMs = 0, double hostPpm = 0, double jitterTo = 1e9) {  // theirMs: the sender's device stands still at 60 s; hostPpm: the listener's clock
         auto sp = build(2);
         auto& s = *sp;
         s.block = block; s.lead = block == 256 ? 2 : block == 128 ? 3 : 4; s.aooMs = block == 256 ? 10 : 5;
@@ -9268,15 +9268,16 @@ int main(int argc, char** argv) {
         s.wakeTimes = true;
         s.adapt = adapt;
         s.sizes.assign(2, {block});
+        const double until = std::exchange(Path::until, seconds);  // before the paths are made: the jitter goes on to the end
         for (auto& q : s.p) {
             q.rec.supplyHoldMs = holdMs;
             q.paths = std::make_unique<Paths>();
             q.paths->at.resize(1);
         }
-        const double until = std::exchange(Path::until, seconds);
         auto& l = s.p[0].paths->at[0];
         l.seed = seed;
         l.jitterMs = jitterMs;
+        l.to = std::min(l.to, jitterTo);
         for (const auto& w : pauses) l.paused.push_back({w.first, w.first + w.second / 1000});
         s.p[0].hostPpm = hostPpm;
         make(s, 1);
@@ -9313,12 +9314,16 @@ int main(int argc, char** argv) {
     // Lent, not given: 160 s in which the goal before would have done as well, and the delay is what it was.
     tests["goal-lent"] = [spareRun] {
         for (const double jitter : {0.0, 10.0}) {
-            const std::string n = "goal-lent, " + std::to_string(int(jitter)) + " ms of jitter: ";
-            const auto r = spareRun(256, 60, 40, {{33, 40}}, 420, {60, 180, 419}, 500, true, jitter);
+            const std::string n = "goal-lent, " + std::to_string(int(jitter)) + " ms of jitter until 21 s: ";
+            const auto r = spareRun(256, 60, 40, {{33, 40}}, 420, {60, 180, 419}, 500, true, jitter, 1, {30}, 0, 0, 21);
             std::printf("INFO %s%.1f -> %.1f, %.1f, %.1f ms; interrupted %llu times\n", n.c_str(), r.before, r.delay[0], r.delay[1], r.delay[2], (unsigned long long)r.times);
             expect(r.clean && !r.locks && !r.times && r.delay[1] > r.before + 15, n + "the moment is bridged, and what bridged it is kept at first");
             expect(r.delay[2] <= r.before + 256 / 48.0, n + "unused, it does not stay as delay");
         }
+        // Jitter to the end uses some of it now and then: given back later, if at all (docs/BAND_BL046.md 6).
+        const auto rough = spareRun(256, 60, 40, {{33, 40}}, 700, {180, 699}, 500, true, 10);
+        std::printf("INFO goal-lent, 10 ms of jitter to the end: %.1f -> %.1f, %.1f ms; interrupted %llu times\n", rough.before, rough.delay[0], rough.delay[1], (unsigned long long)rough.times);
+        expect(rough.clean && !rough.locks && !rough.times && rough.delay[1] < rough.delay[0] - 10, "goal-lent, jitter to the end: given back, nothing interrupted");
         const auto held = spareRun(256, 60, 40, {{33, 40}}, 420, {419}, 500);
         std::printf("INFO goal-lent, without the reserve: %.1f -> %.1f ms\n", held.before, held.delay[0]);
         expect(held.delay[0] > held.before + 15, "goal-lent: without `adapt`, which would make up for it, it stays (known, D-098)");
@@ -9351,7 +9356,9 @@ int main(int argc, char** argv) {
             for (std::size_t i = 2; i < r.delay.size(); ++i) std::printf(" %.1f", r.delay[i]);
             std::printf(" ms; interrupted %llu times\n", (unsigned long long)r.times);
             expect(r.clean && !r.locks && !r.times && r.delay[0] > r.before + 15 && r.delay[1] < r.before + 8, n + "the goal is lent, and the stall is bridged by what is queued");
-            expect(*std::max_element(r.delay.begin() + 2, r.delay.end()) <= r.before + 8, n + "the delay does not grow again: within the band above the goal before (1.5 blocks)");
+            // Jitter puts the goal back later, and the band half a block higher.
+            expect(*std::max_element(r.delay.begin() + 2, r.delay.end()) <= r.before + (jitter > 0 ? 2 : 1.5) * 256 / 48, n + "the delay does not grow back up to the goal lent");
+            expect(r.delay.back() < r.delay[r.delay.size() - 2] || *std::min_element(r.delay.begin() + 4, r.delay.end()) < r.delay[3] - 3, n + "it is drained again");
         }
     };
     // Research, not in CTest: B block, HOLD ms, PPM, OWN ms, AT s, MS, then every EVERY s one of AGAIN ms; J jitter (ms); OWN2 s: its own device once more; THEIRS ms, HOST ppm: see spareRun.

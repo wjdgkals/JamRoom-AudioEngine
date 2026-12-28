@@ -2365,7 +2365,7 @@ private:
     };
     static constexpr std::size_t heldCapacity = 1024;
     static constexpr U slackPollUs = 200;
-    static constexpr double lendLookSec = 5;  // BL-054, occHigh
+    static constexpr double lendLookSec = 30;  // BL-054, occHigh
     static constexpr double followSec = 20;  // AOO's time filter after a change of the tag rate (Occupancy)
 
     // Tag rate: the fitted device rate, or the nominal one (comparison mode).
@@ -3767,6 +3767,8 @@ private:
         for (auto& h : sl.head) h -= frames;
         sl.headFirst -= frames;
         sl.occF -= frames;
+        sl.occHigh -= frames;
+        sl.occHighWas -= frames;
         if (!sl.headKnown) sl.headN = 0;
     }
     // The best of the last seconds: late blocks do not count, so jitter does not either.
@@ -3976,16 +3978,18 @@ private:
             // the hold (D-076): else nobody makes up for it, or the next such moment locks.
             if (sl.occLower >= 0) {
                 // From what is queued on the whole, not from the goal: what is still being
-                // drained would hide that it was needed. The most of the last seconds, or a late
-                // moment would hide itself. BL-054: and not from the goal when less is queued
-                // for good, because the sender's device stood still and what was queued bridged
-                // that. It would look needed for ever, and the delay grow up to it again.
+                // drained would hide that it was needed. BL-054: nor from the goal when less was
+                // queued for half a minute and more, because the sender's device stood still and
+                // what was queued bridged that: it would look needed for ever, and the delay grow
+                // up to it again. Until then from the goal, or a late moment would hide itself
+                // (lateness that takes minutes to come does), and never from above it: jitter
+                // lifts the most that was queued.
                 if (double(++sl.occHighN) >= lendLookSec * tps) {
                     sl.occHighWas = std::exchange(sl.occHigh, sl.occF);
                     sl.occHighN = 0;
                 }
                 sl.occHigh = std::max(sl.occHigh, sl.occF);
-                const double whole = std::max(sl.occHigh, sl.occHighWas);
+                const double whole = std::max(sl.occF, std::min(sl.occGoal, std::max(sl.occHigh, sl.occHighWas)));
                 if (occ - std::max(0.0, whole - sl.occLower) < B / 2) sl.occLent = sl.occLend;
                 else if (!--sl.occLent) {
                     sl.occGoal = std::exchange(sl.occLower, -1);
