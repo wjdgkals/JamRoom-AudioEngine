@@ -3118,7 +3118,7 @@ private:
             sl.stats.resendCame.fetch_add(seq <= sl.newest, std::memory_order_relaxed);
             behind = seq <= sl.newest;
             if (!behind) sl.askCredit = std::min(double(askBurst), sl.askCredit + 1.0 / 16);
-            if (!back) measure(sl, seq);  // that one may be a copy, late by design
+            measure(sl, seq);
             if (sl.newest >= 0 && seq > sl.newest + 1) sl.missTo = seq - 1;
             if (seq > sl.newest) {
                 sl.newest = seq;

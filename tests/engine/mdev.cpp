@@ -3954,7 +3954,8 @@ int main(int argc, char** argv) {
                     c.rttMs = 0;
                     c.with = [rough, adapt](Sim& s) {
                         s.adapt = adapt;
-                        if (rough) for (const auto& [at, ms] : {std::pair<double, double>{12, 8}, {14, 25}, {16, 60}, {16.3, 25}}) s.p[0].fault->rules.push_back({0, at, at + ms / 1000, 2, 0});
+                        const std::vector<std::pair<double, double>> stops{{12, 8}, {14, 25}, {16, 60}, {16.3, 25}};  // s, ms
+                        if (rough) for (const auto& x : stops) s.p[0].fault->rules.push_back({0, x.first, x.first + x.second / 1000, 2, 0});
                     };
                     const std::string n = "repeat-same " + std::to_string(block) + (rough ? ", the line stops" : "") + (adapt ? ", adaptive: " : ": ");
                     const auto off = twiceRun(c);
