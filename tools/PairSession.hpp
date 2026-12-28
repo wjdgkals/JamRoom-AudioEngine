@@ -148,8 +148,11 @@ struct Options {
         cfg.sincResampler = v == 1;  // BL-016
         if (!num("limit", 0, 1, v)) return false;
         cfg.limiter = v == 1;  // BL-049
-        if (!num("repeat", 0, 4, v)) return false;
-        cfg.repeatAfter = unsigned(v);  // BL-050
+        cfg.repeatAuto = get("repeat") == "auto";  // BL-051
+        if (!cfg.repeatAuto) {
+            if (!num("repeat", 0, 4, v)) return false;
+            cfg.repeatAfter = unsigned(v);  // BL-050
+        }
         if (!num("echo", 0, 1, v)) return false;
         echo = v == 1;
         if (!get("conceal").empty()) { if (!num("conceal", 0, 1, v)) return false; cfg.recovery.conceal = v == 1; }
@@ -534,6 +537,8 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     log.line("PAIR summary time seconds=%.0f output_open_s=%.1f counted_s=%.1f recovers=%llu (counted: output open, peer not at its end)\n", t, openS, countS, ull(recovers));
     log.line("PAIR summary locks no_ready_sources=%llu deadline=%llu fault=%llu stopped=%llu other=%llu on_purpose=%llu (on_purpose: after s or t, or the peer's end)\n", ull(ends[1]), ull(ends[2]),
              ull(ends[4]), ull(ends[3]), ull(ends[5]), ull(std::accumulate(std::begin(meant), std::end(meant), U(0))));
+    log.line("PAIR summary copies repeat=%s sent=%llu begun=%llu given_up=%llu now=%d (what this side sends a second time; begun, given_up: repeat=auto)\n",
+             o.cfg.repeatAuto ? "auto" : std::to_string(o.cfg.repeatAfter).c_str(), ull(st.txRepeats.load()), ull(st.txRepeatTrials.load()), ull(st.txRepeatFails.load()), int(e.sendsCopies(0)));
     log.line("PAIR summary sending stopped_times=%llu silent_while_open_s=%.1f program_held_up=%llu longest_ms=%.0f\n", ull(sendOffs), silentS, ull(pauses), longestPause * 1000);
     if (s.all.n)
         log.line("PAIR summary network rtt_ms_min=%.2f p50=%.1f p99=%.1f max=%.1f questions=%llu lost=%llu peer_away_s=%.1f refused=%llu unknown_senders=%llu udp_errors=%u\n", s.all.minUs / 1000,

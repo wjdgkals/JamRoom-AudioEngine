@@ -205,6 +205,13 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     foreach(s quality drums callbacks limits stereo seams work)
         add_test(NAME engine_conceal_${s} COMMAND conceal_test ${s})
     endforeach()
+    # BL-051: when to send copies, the rule alone (docs/REPEAT_BL050.md, section 8).
+    add_executable(repeat_rule_test tests/engine/repeat_rule_test.cpp)
+    target_link_libraries(repeat_rule_test PRIVATE jae_engine)
+    target_compile_options(repeat_rule_test PRIVATE ${jae_warnings})
+    foreach(s helps useless full rough changes hostile)
+        add_test(NAME engine_repeat_rule_${s} COMMAND repeat_rule_test ${s})
+    endforeach()
     # BL-016: the sink's resampler alone (docs/RESAMPLER_BL016.md).
     add_executable(resampler_test tests/engine/resampler_test.cpp)
     target_link_libraries(resampler_test PRIVATE jae_engine)
@@ -274,6 +281,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               resend-options-256 resend-options-128 resend-options-64 resend-buffer  # APR-005
               repeat-loss-256-10 repeat-loss-128-5 repeat-loss-128-10 repeat-loss-64-5 repeat-loss-64-10
               repeat-same-256 repeat-same-128 repeat-same-64 repeat-stop repeat-back-256 repeat-back-128 repeat-back-64 repeat-answers repeat-stall repeat-options-256 repeat-options-128 repeat-options-64 repeat-parts  # BL-050
+              repeat-auto-loss-256 repeat-auto-loss-128 repeat-auto-loss-64 repeat-auto-narrow-256 repeat-auto-narrow-128 repeat-auto-narrow-64
+              repeat-auto-narrow-256-queue repeat-auto-narrow-128-queue repeat-auto-narrow-64-queue repeat-auto-options repeat-auto-stop repeat-auto-four  # BL-051
               mixed-wireless-256 mixed-wireless-128 mixed-wireless-64 mixed-lossy-256 mixed-lossy-128 mixed-lossy-64  # BL-024
               mixed-busy-256 mixed-busy-128 mixed-busy-64 mixed-everything-256 mixed-everything-128 mixed-everything-64
               mixed-other-256 mixed-other-128 mixed-other-64 mixed-repeat

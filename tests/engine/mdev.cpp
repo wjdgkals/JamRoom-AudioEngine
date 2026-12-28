@@ -486,7 +486,8 @@ struct Part {
     int inputs{1};         // BL-015: of its device
     bool sinc{};           // BL-016: P2Config::sincResampler
     bool limiter{};        // BL-049: P2Config::limiter
-    int repeat{-1};        // BL-050: P2Config::repeatAfter (-1: default)
+    int repeat{-1};        // BL-050: P2Config::repeatAfter (-1: default, autoRepeat: BL-051 repeatAuto)
+    static constexpr int autoRepeat = 100;
     unsigned block{};  // BL-014: its own network block (0: Sim::block)
     double hostPpm{};  // 4.5.5f: this participant's engine clock runs ppm fast against virtual time
     std::vector<float> ref;  // identification signal by its own input frame index
@@ -612,7 +613,8 @@ static void make(Sim& s, unsigned slots) {
         c.sincResampler = q.sinc || std::getenv("MDEV_SINC");
         c.limiter = q.limiter || std::getenv("MDEV_LIMIT");
         if (const char* e = std::getenv("MDEV_REPEAT")) c.repeatAfter = unsigned(std::atoi(e));
-        if (q.repeat >= 0) c.repeatAfter = unsigned(q.repeat);
+        if (q.repeat == Part::autoRepeat) c.repeatAuto = true;
+        else if (q.repeat >= 0) c.repeatAfter = unsigned(q.repeat);
         c.lead = s.lead;
         if (s.autoLead >= 0) c.autoLead = s.autoLead != 0;
         if (const char* e = std::getenv("MDEV_AUTOLEAD")) c.autoLead = std::atoi(e) != 0;
@@ -4089,6 +4091,220 @@ int main(int argc, char** argv) {
         const auto on = twiceRun(c);
         twiceLine("repeat-parts: ", c, on);
         expect(off.lost > 10 && on.twice > 1000 && on.lost * 4 <= off.lost && on.gaps <= off.gaps && on.ends == 0 && on.clean && on.lag1 == off.lag1, "repeat-parts: a block of two datagrams is mended part by part");
+    };
+    // BL-051 (section 8 of the same document): copies only while they are of use. The line to
+    // participant 0: random loss, bursts, and a bottleneck that queues (or, with
+    // no room to queue, drops) what is above `rate` times one stream.
+    struct Uplink {
+        double loss{}, from{11}, to{1e9}, rate{}, queueMs{}, burstMs{};  // burstMs: lost twice a second
+        U delayUs{10000}, n{}, dropped{};
+        double perUs{}, freeAt{};          // datagrams a us; when the bottleneck is idle again
+        std::array<std::deque<U>, 8> due;
+        int only{-1};          // the slot it is for (-1: every one)
+        static int verdict(void* d, unsigned slot, U now) {
+            auto& p = *static_cast<Uplink*>(d);
+            return p.only >= 0 && slot != unsigned(p.only) ? 0 : pass(p, p.due[slot], now);
+        }
+        static int pass(Uplink& p, std::deque<U>& q, U now) {
+            const double t = double(now - g_t0) / 1e6;
+            U at = now;
+            if (t >= p.from && t < p.to) {
+                U z = ++p.n * 0x9E3779B97F4A7C15ull;  // splitmix64
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+                if (double((z ^ (z >> 31)) % 1000000) < p.loss * 1e6) return 1;
+                if (p.burstMs > 0 && std::fmod(t, 0.5) * 1000 < p.burstMs) return 1;
+            }
+            if (p.perUs > 0 && t >= 5) {
+                p.freeAt = std::max(p.freeAt, double(now));
+                if (p.freeAt - double(now) > p.queueMs * 1000) { ++p.dropped; return 1; }
+                p.freeAt += 1 / p.perUs;
+                at = U(p.freeAt);
+            }
+            q.push_back(std::max(at + p.delayUs, q.empty() ? 0 : q.back()));
+            return 2;
+        }
+        static bool release(void* d, unsigned slot, U now) {
+            auto& q = static_cast<Uplink*>(d)->due[slot];
+            if (q.empty()) return true;
+            if (now < q.front()) return false;
+            q.pop_front();
+            return true;
+        }
+    };
+    // One line for all that one participant sends: at each listener, only that slot.
+    struct Shared { Uplink* line{}; unsigned slot{}; std::deque<U> due; };
+    static const auto sharedVerdict = [](void* d, unsigned slot, U now) { auto& v = *static_cast<Shared*>(d); return slot == v.slot ? Uplink::pass(*v.line, v.due, now) : 0; };
+    static const auto sharedRelease = [](void* d, unsigned, U now) {
+        auto& q = static_cast<Shared*>(d)->due;
+        if (q.empty()) return true;
+        if (now < q.front()) return false;
+        q.pop_front();
+        return true;
+    };
+    struct RuleRun { std::unique_ptr<Sim> s; std::unique_ptr<Uplink> line; U lost{}, gaps{}, ends{}, sent{}, trials{}, fails{}, zeroed{}; double onS{}, firstOn{-1}; std::vector<std::pair<double, bool>> turns; };
+    // `copies`: as Part::repeat. Counted from 11 s on, at participant 0 of what the others send.
+    const auto ruleRun = [](unsigned block, unsigned lead, int aoo, int copies, double seconds, Uplink up, unsigned n = 2, std::function<void(Sim&)> with = {}) {
+        RuleRun r;
+        r.s = build(n);
+        r.line = std::make_unique<Uplink>(std::move(up));
+        auto& s = *r.s;
+        s.block = block; s.lead = lead; s.aooMs = aoo; s.noRef = true;
+        s.sizes.assign(n, {block});
+        s.seconds = seconds;
+        for (auto& q : s.p) { q.repeat = copies; q.rec.supplyHoldMs = 500; }
+        if (r.line->rate > 0) r.line->perUs = r.line->rate * (n - 1) * 48000.0 / block / 1e6;
+        if (with) with(s);
+        make(s, n - 1);
+        mesh(s, n);
+        s.p[0].eng->setRxFault({r.line.get(), &Uplink::verdict, nullptr, &Uplink::release});
+        U l0 = 0, g0 = 0, z0 = 0;
+        const auto total = [&](U& l, U& g, U& z) {
+            l = g = z = 0;
+            for (unsigned i = 0; i + 1 < n; ++i) { const auto& p = s.p[0].eng->peerStats(i); l += p.aooLost; g += p.gaps; z += p.framesZeroed; }
+        };
+        bool started = false;
+        double last = 0;
+        s.event = [&](double t, Sim& m) {
+            if (!started && t >= 11) { started = true; total(l0, g0, z0); }
+            const bool on = m.p[1].eng->sendsCopies(0);
+            if (r.turns.empty() ? on : on != r.turns.back().second) r.turns.push_back({t, on});
+            if (on && r.firstOn < 0) r.firstOn = t;
+            if (on) r.onS += t - last;
+            last = t;
+        };
+        std::vector<std::size_t> all(n);
+        for (std::size_t i = 0; i < n; ++i) all[i] = i;
+        run(s, all);
+        U l = 0, g = 0, z = 0;
+        total(l, g, z);
+        r.lost = l - l0; r.gaps = g - g0; r.zeroed = z - z0;
+        r.ends = s.p[0].eng->session().outputEndCount(OutputEnd::noReadySources);
+        for (unsigned i = 1; i < n; ++i) { const auto& e = s.p[i].eng->stats(); r.sent += e.txRepeats; r.trials += e.txRepeatTrials; r.fails += e.txRepeatFails; }
+        return r;
+    };
+    const auto ruleLine = [](const std::string& n, int copies, const RuleRun& r) {
+        std::string turns;
+        for (const auto& [t, on] : r.turns) { char b[32]; std::snprintf(b, sizeof b, " %s%.1f", on ? "+" : "-", t); turns += b; }
+        std::printf("INFO %scopies %s: lost %llu, interruptions %llu, ends %llu, sent again %llu, trials %llu, failed %llu, on %.1f s:%s\n", n.c_str(), copies == Part::autoRepeat ? "auto" : std::to_string(copies).c_str(),
+                    (unsigned long long)r.lost, (unsigned long long)r.gaps, (unsigned long long)r.ends, (unsigned long long)r.sent, (unsigned long long)r.trials, (unsigned long long)r.fails, r.onS, turns.c_str());
+    };
+    for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}}) {
+        // Loss: nearly what copies all the time do. None: not one copy, and the same samples.
+        tests["repeat-auto-loss-" + std::to_string(block)] = [ruleRun, ruleLine, block = block, lead = lead, aoo = aoo] {
+            for (const auto& [loss, burst] : {std::pair<double, double>{0, 0}, {0.003, 0}, {0.01, 0}, {0.05, 0}, {0.2, 0}, {0, 2}}) {
+                Uplink up;
+                up.loss = loss; up.burstMs = burst;
+                const std::string n = "repeat-auto-loss " + std::to_string(block) + (burst > 0 ? ", 2 ms twice a second: " : ", " + std::to_string(loss * 100).substr(0, 4) + " %: ");
+                const auto off = ruleRun(block, lead, aoo, 0, 40, up), always = ruleRun(block, lead, aoo, 1, 40, up), self = ruleRun(block, lead, aoo, Part::autoRepeat, 40, up);
+                ruleLine(n, 0, off); ruleLine(n, 1, always); ruleLine(n, Part::autoRepeat, self);
+                if (loss <= 0 && burst <= 0) {
+                    expect(self.trials == 0 && self.sent == 0 && hashOut(*self.s) == hashOut(*off.s), n + "nothing lost: no copies, bit-identical output");
+                    continue;
+                }
+                const double sure = loss == 0.003 || burst > 0 ? 10 : 5;  // sparse losses take longer to be sure of
+                expect(self.trials >= 1 && self.fails == 0 && self.firstOn < 11 + sure, n + "copies begin");
+                expect(self.lost <= always.lost + off.lost * U(sure) / 29 + 1, n + "from there on as with copies all the time");
+                expect(self.gaps <= off.gaps + 1 && self.ends == 0, n + "no more interruptions");
+            }
+        };
+        // A line with no room for copies, with loss of its own: a short trial, then none for a minute,
+        // five, twenty-five. Room for copies as well: they stay.
+        for (const double queueMs : {10.0, 300.0}) tests["repeat-auto-narrow-" + std::to_string(block) + (queueMs > 100 ? "-queue" : "")] = [ruleRun, ruleLine, queueMs, block = block, lead = lead, aoo = aoo] {
+            for (const double queue : {queueMs})
+                for (const double rate : {1.2, 1.6, 2.4}) {
+                    Uplink up;
+                    up.loss = 0.01; up.rate = rate; up.queueMs = queue;
+                    const std::string n = "repeat-auto-narrow " + std::to_string(block) + ", room for " + std::to_string(int(rate * 100)) + " %, a queue of " + std::to_string(int(queue)) + " ms: ";
+                    const auto off = ruleRun(block, lead, aoo, 0, 50, up), always = ruleRun(block, lead, aoo, 1, 50, up), self = ruleRun(block, lead, aoo, Part::autoRepeat, 50, up);
+                    ruleLine(n, 0, off); ruleLine(n, 1, always); ruleLine(n, Part::autoRepeat, self);
+                    if (rate > 2) { expect(self.trials == 1 && self.fails == 0 && self.lost * 4 < off.lost, n + "copies stay"); continue; }
+                    // 160 % with a short queue: what does not fit is lost evenly, and one of the two comes. They are of use.
+                    expect(self.ends == 0 && self.gaps <= 10 && (self.fails == 1 ? self.trials == 1 && self.onS <= 4.2 : rate > 1.5 && queue < 11 && self.lost * 4 < off.lost),
+                           n + "one trial, short, and none for a minute; or the copies are of use");
+                    if (self.fails && queue > 100) expect(self.onS < 1, n + "over within a second");
+                }
+        };
+    }
+    // With everything else on, and Stop: no copy until the losses after Recover ask for them.
+    tests["repeat-auto-options"] = [ruleRun, ruleLine] {
+        for (const auto& [block, lead, aoo] : {std::tuple<unsigned, unsigned, int>{256, 2, 10}, {128, 3, 5}, {64, 4, 5}}) {
+            const auto everything = [block = block](Sim& s) {
+                s.adapt = true;
+                for (auto& q : s.p) { q.rec.supplyHoldMs = 500; q.rec.conceal = q.rec.skipStall = q.limiter = true; }
+                s.sizes[1] = {block, block / 2, 3 * block / 2};
+                s.p[1].txStalls = {{16, 16.012}, {20, 20.3}};
+            };
+            Uplink up;
+            up.loss = 0.03;
+            const std::string n = "repeat-auto-options " + std::to_string(block) + ": ";
+            const auto off = ruleRun(block, lead, aoo, 0, 35, up, 2, everything), self = ruleRun(block, lead, aoo, Part::autoRepeat, 35, up, 2, everything);
+            ruleLine(n, 0, off); ruleLine(n, Part::autoRepeat, self);
+            expect(self.trials == 1 && self.fails == 0 && self.lost * 2 < off.lost && self.gaps <= off.gaps + 1 && self.ends == 0, n + "copies begin and mend");
+        }
+    };
+    tests["repeat-auto-stop"] = [ruleRun, ruleLine] {
+        U atStop = 0, atRecover = 0;
+        bool did = false, again = false;
+        Uplink up;
+        up.loss = 0.05;
+        auto r = ruleRun(128, 3, 5, Part::autoRepeat, 30, up, 2, [&](Sim& s) {
+            s.fine = [&](double t, Sim& m) {
+                auto& e = *m.p[1].eng;
+                if (!did && t >= 15) { did = true; atStop = e.stats().txRepeats; (void)e.emergencyStop(); }
+                if (!again && t >= 18) { again = true; atRecover = e.stats().txRepeats; m.p[1].press(); }
+            };
+        });
+        ruleLine("repeat-auto-stop: ", Part::autoRepeat, r);
+        expect(atStop > 1000 && atRecover == atStop, "repeat-auto-stop: after Stop nothing is sent again");
+        expect(r.turns.size() == 3 && !r.turns[1].second && r.turns[1].first < 15.5 && r.turns[2].first > 18 && r.turns[2].first < 20 && r.fails == 0, "repeat-auto-stop: forgotten with it, begun anew after Recover");
+    };
+    // Four: only who loses gets copies. Then one line for all that participant 0
+    // sends, with room for copies to one of three: one keeps them, and the
+    // trials of the others neither last nor take them away.
+    tests["repeat-auto-four"] = [ruleRun, ruleLine] {
+        for (const bool narrow : {false, true}) {
+            const std::string n = std::string("repeat-auto-four, ") + (narrow ? "room for one: " : "one of them loses: ");
+            Uplink line;
+            std::array<Shared, 4> views;
+            struct Turn { double t; unsigned to; bool on; };
+            std::vector<Turn> turns;
+            std::array<bool, 3> was{};
+            std::array<double, 3> onS{};
+            unsigned most = 0;
+            bool set = false;
+            line.loss = 0.01;
+            if (narrow) { line.rate = 1; line.perUs = 1.45 * 3 * 48000.0 / 128 / 1e6; line.queueMs = 300; }
+            const auto r = ruleRun(128, 3, 5, Part::autoRepeat, 40, {}, 4, [&](Sim& s) {
+                s.fine = [&](double t, Sim& m) {
+                    if (!set) {
+                        set = true;
+                        for (unsigned j = 1; j < (narrow ? 4u : 2u); ++j) {
+                            views[j] = {&line, unsigned(m.slotOf[j][0]), {}};
+                            m.p[j].eng->setRxFault({&views[j], sharedVerdict, nullptr, sharedRelease});
+                        }
+                    }
+                    unsigned now = 0;
+                    for (unsigned j = 1; j < 4; ++j) {
+                        const bool on = m.p[0].eng->sendsCopies(unsigned(m.slotOf[0][j]));
+                        if (on != was[j - 1]) turns.push_back({t, j, on});
+                        was[j - 1] = on;
+                        now += on;
+                        onS[j - 1] += on ? 50e-6 : 0;
+                    }
+                    most = std::max(most, now);
+                };
+            });
+            const auto& e = *r.s->p[0].eng;
+            std::string text;
+            for (const auto& x : turns) { char b[32]; std::snprintf(b, sizeof b, " %s%u at %.1f", x.on ? "+" : "-", x.to, x.t); text += b; }
+            std::printf("INFO %strials %llu, failed %llu, on %.1f %.1f %.1f s:%s\n", n.c_str(), (unsigned long long)e.stats().txRepeatTrials, (unsigned long long)e.stats().txRepeatFails, onS[0], onS[1], onS[2], text.c_str());
+            if (!narrow) expect(turns.size() == 1 && turns[0].to == 1 && turns[0].t < 21, n + "copies to that one alone");
+            else {
+                std::sort(onS.begin(), onS.end());
+                expect(onS[2] > 20 && onS[1] < 3 && most == 2, n + "one keeps them, one trial at a time");
+            }
+        }
     };
     // The line becomes faster, then slow again: requests follow within seconds.
     tests["resend-follows"] = [] {

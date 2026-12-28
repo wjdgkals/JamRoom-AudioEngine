@@ -317,6 +317,7 @@ int main(int argc, char** argv) {
         else if (k == "stereo") cfg.sendChannels = v == "1" ? 2 : 1;  // BL-015: everyone sends two channels (the same signal on both)
         else if (k == "sinc") cfg.sincResampler = v == "1";  // BL-016 research
         else if (k == "limit") cfg.limiter = v == "1";  // BL-049 research
+        else if (k == "repeat" && v == "auto") cfg.repeatAuto = true;  // BL-051
         else if (k == "repeat") cfg.repeatAfter = unsigned(std::clamp(std::atoi(v.c_str()), 0, 4));  // BL-050 research: a second copy so many blocks later
         else if (k == "conceal") cfg.recovery.conceal = v == "1";  // BL-014 research
         else if (k == "autolead") cfg.autoLead = v == "1";  // APR-010 (default 1): enough lead for the device's callbacks

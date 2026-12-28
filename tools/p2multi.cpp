@@ -292,6 +292,7 @@ int main(int argc, char** argv) {
         else if (k == "churn") churn = v == "1";
         else if (k == "sinc") cfg.sincResampler = v == "1";  // BL-016 research
         else if (k == "limit") cfg.limiter = v == "1";  // BL-049 research
+        else if (k == "repeat" && v == "auto") cfg.repeatAuto = true;  // BL-051
         else if (k == "repeat") cfg.repeatAfter = unsigned(std::clamp(std::atoi(v.c_str()), 0, 4));  // BL-050 research: a second copy so many blocks later
         else if (k == "conceal") cfg.recovery.conceal = v == "1";
         else if (k == "resync") cfg.recovery.resyncBlocks = unsigned(std::atoi(v.c_str()));

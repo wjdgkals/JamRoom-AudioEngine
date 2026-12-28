@@ -33,6 +33,7 @@
 #include <aoo/aoo_pcm.h>
 #include "Concealer.hpp"
 #include "JamroomAoo.hpp"
+#include "RepeatRule.hpp"
 #include "SincTable.hpp"
 #include "device/DeviceSession.hpp"
 #include "device/InputPath.hpp"
@@ -90,6 +91,11 @@ using U = std::uint64_t;
 // to AOO's time DLL). Same mapping as stage455b direct.cpp oscAt().
 inline U oscAt(U ns) noexcept {
     return ((ns / 1000000000 + 1000) << 32) | (((ns % 1000000000) << 32) / 1000000000);
+}
+
+// And back, in us. Any value is answered: it may come from another computer.
+inline std::int64_t usOf(U osc) noexcept {
+    return (std::int64_t(osc >> 32) - 1000) * 1000000 + std::int64_t(((osc & 0xffffffffu) * 1000000) >> 32);
 }
 
 // ------------------------------------------------------------------ port
@@ -861,6 +867,10 @@ struct P2Config {
     // Zeros sent for want of approval are not repeated, nor is anything
     // whose approval has ended meanwhile (Stop, lease).
     unsigned repeatAfter{0};
+    // BL-051 (the same document, section 8; default off): not always but, for each
+    // participant, only while it reports losses and the copies make them fewer.
+    // A line without room for them is found out by a short trial. repeatAfter 0 is 1 then.
+    bool repeatAuto{false};
     // BL-001 (default on, APR-003): let the lead absorb late data too.
     // RX tick k produces the block the device needs `lead` blocks later, but
     // the tick runs early in that time, so a sender or network stall longer
@@ -1087,7 +1097,7 @@ inline std::string optionsText(const P2Config& c) {
            " slack_peer=" + std::to_string(int(c.slackPerPeer)) + " resend=" + std::to_string(c.aooResendLimit) +
            " conceal=" + std::to_string(int(c.recovery.conceal)) + " adapt=" + c.adaptive.text() + " skip=" + std::to_string(int(c.recovery.skipStall)) +
            " autolead=" + std::to_string(int(c.autoLead)) + " stereo=" + std::to_string(int(c.sendChannels == 2)) + " sinc=" + std::to_string(int(c.sincResampler)) +
-           " limit=" + std::to_string(int(c.limiter)) + " repeat=" + std::to_string(c.repeatAfter);
+           " limit=" + std::to_string(int(c.limiter)) + " repeat=" + (c.repeatAuto ? "auto" : std::to_string(c.repeatAfter));
 }
 
 // Lock-free counters: one writer each, read by the owner.
@@ -1102,6 +1112,7 @@ struct P2Stats {
     // zeroed ones), the longest time past the deadline (either kind)
     std::atomic<U> txLateSent{}, txLateMaxUs{};
     std::atomic<U> txRepeats{}, txRepeatsLate{};  // BL-050: datagrams sent a second time, and not because it was too late
+    std::atomic<U> txRepeatTrials{}, txRepeatFails{};  // BL-051 repeatAuto: times copies were begun, and given up as of no use
     // RX worker
     std::atomic<U> rxTicks{}, rxPlaying{}, rxLate{}, rxBusy{}, rxOverflow{}, rxWakeLateMaxUs{}, rxNoClock{};
     std::atomic<U> clockSteps{}, clockSkipped{};
@@ -1117,7 +1128,7 @@ struct P2Stats {
                         &txBlocks, &txZero, &txLate, &txEnqueueFail, &txNoClock, &txUnknown, &rxTicks, &rxPlaying, &rxLate,
                         &rxBusy, &rxOverflow, &rxWakeLateMaxUs, &rxNoClock, &clockSteps, &clockSkipped, &rxUnknown,
                         &rxTickMaxUs, &rxTickSumUs, &rxWakeLateTicks, &rxSlackTicks, &rxSlackExpired, &rxSlackMaxUs,
-                        &txLateSent, &txLateMaxUs, &txRepeats, &txRepeatsLate, &stallSkips, &stallFrames})
+                        &txLateSent, &txLateMaxUs, &txRepeats, &txRepeatsLate, &txRepeatTrials, &txRepeatFails, &stallSkips, &stallFrames})
             a->store(0);
         clockMilliPpm.store(INT64_MIN);
         minCallback.store(~U(0));
@@ -1486,7 +1497,7 @@ public:
         cfg_.lead = std::max(1u, cfg_.lead);
         lead_.set = lead_.used = cfg_.lead;
         cfg_.sendChannels = std::clamp(cfg_.sendChannels, 1u, 2u);
-        cfg_.repeatAfter = std::min(cfg_.repeatAfter, 4u);
+        cfg_.repeatAfter = std::clamp(cfg_.repeatAfter, cfg_.repeatAuto ? 1u : 0u, 4u);
         cfg_.peers = std::clamp<unsigned>(cfg_.peers, 1, unsigned(maxPeers));
         cfg_.recovery.rampFrames = std::min(cfg_.recovery.rampFrames, cfg_.block);
         cfg_.recovery.concealFrames = std::clamp(cfg_.recovery.concealFrames, 1u, Concealer::longest);
@@ -1872,6 +1883,8 @@ public:
 
     // BL-001 research log of stream events (before start; null: off).
     void setStreamLog(StreamLog* l) noexcept { streamLog_ = l; }
+    // BL-050, BL-051, any thread: whether this participant is sent copies now.
+    bool sendsCopies(unsigned slot) const noexcept { return slot < cfg_.peers && (*slots_)[slot].copying.load(std::memory_order_relaxed); }
     // BL-013 C1, any thread: the AOO buffer (blocks, at least one) this
     // participant's measured margin asks for with everything else unchanged,
     // and the one in use. Advice only: nothing applies it.
@@ -1951,6 +1964,7 @@ public:
                 if (!aoo_source_process(src_, send, int32_t(cfg_.block), oscAt(tagNs)))
                     stats_.txEnqueueFail.fetch_add(1, std::memory_order_relaxed);
                 else if (trace_ && on) trace_->log[trace::enqueue].add(trace::nowNs(), input_.lastPullFrame(), 0);
+                if (cfg_.repeatAuto) decideCopies(now, on);
                 copyBlock_ = s;
                 copyToken_ = token;
                 copyAt_ = now;
@@ -1966,7 +1980,7 @@ public:
         } else if (captured_.load(std::memory_order_relaxed)) {
             stats_.txNoClock.fetch_add(1, std::memory_order_relaxed);
         }
-        aoo_source_handle_events(src_, [](void*, const aoo_event**, int32_t) -> int32_t { return 1; }, nullptr);
+        aoo_source_handle_events(src_, &P2Engine::sourceEvents, this);
         return sentNow;
     }
     // RX: run tick k if due. Returns 0 if a tick ran, else the engine-clock
@@ -2091,6 +2105,7 @@ private:
         const P2Engine* engine{};
         int32_t newest{-1}, salt{};
         U newestBlock{};
+        bool on{true};         // BL-051: repeatAuto decides
         void pop() noexcept { first = (first + 1) % most; --n; }
         void clear() noexcept { first = n = 0; newest = -1; }
         void keep(const char* x, int32_t l) noexcept {
@@ -2103,6 +2118,7 @@ private:
             salt = h.salt;
             newest = h.seq;
             newestBlock = engine->copyBlock_;
+            if (!on) return;
             if (n == most) pop();
             auto& c = at[(first + n++) % most];
             c.block = engine->copyBlock_;
@@ -2132,6 +2148,8 @@ private:
         bool txAdded{};
         int answers{answersMax};  // BL-032
         Copies copies;            // BL-050
+        RepeatRule rule;          // BL-051
+        std::atomic<bool> copying{false};  // for anyone to read
         // RX worker
         struct Seen { U sum{}, n{~U(0)}; };       // n: requests made by then
         struct Wanted { int32_t seq{-1}; U n{}; };
@@ -2919,6 +2937,9 @@ private:
             if (PeerState(c & 3) == PeerState::active) {
                 sl.txEp = {&tx_, sl.peerRx};
                 sl.copies.clear();
+                sl.rule.reset();
+                sl.copies.on = !cfg_.repeatAuto;
+                sl.copying.store(cfg_.repeatAfter && sl.copies.on, std::memory_order_relaxed);
                 if (cfg_.repeatAfter) {
                     sl.copies.engine = this;
                     sl.txEp.sent = [](void* d, const char* x, int32_t n) noexcept { static_cast<Copies*>(d)->keep(x, n); };
@@ -2930,6 +2951,55 @@ private:
             sl.txSeen = e;
             sl.txAck.store(e, std::memory_order_release);
         }
+    }
+    // BL-051, TX worker, before a block goes out: who gets copies from here on.
+    // `approved`: this block may be heard.
+    void decideCopies(U now, bool approved) noexcept {
+        // Not the time since the last approved one: this worker may have been held up.
+        if (approved) refusedAt_ = 0;
+        else if (!refusedAt_) refusedAt_ = std::max<U>(1, now);
+        const bool quiet = refusedAt_ && now > refusedAt_ + 250000;
+        const auto tries = [&] {
+            bool any = false;
+            for (unsigned i = 0; i < cfg_.peers; ++i) any |= (*slots_)[i].txAdded && (*slots_)[i].rule.phase() == RepeatRule::Phase::trial;
+            return any;
+        };
+        const bool before = tries();
+        bool trying = before;
+        for (unsigned i = 0; i < cfg_.peers; ++i) {
+            auto& sl = (*slots_)[i];
+            if (!sl.txAdded) continue;
+            const auto was = sl.rule.phase();
+            if (quiet) sl.rule.idle();
+            else if (sl.rule.step(now, !trying)) {
+                stats_.txRepeatFails.fetch_add(1, std::memory_order_relaxed);
+                for (unsigned j = 0; j < cfg_.peers; ++j) if (j != i) (*slots_)[j].rule.disturbed(now);
+            }
+            sl.copies.on = sl.rule.takes(txSent_, now);
+            if (sl.rule.phase() == was) continue;
+            if (sl.rule.phase() == RepeatRule::Phase::trial) {
+                trying = true;
+                stats_.txRepeatTrials.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (!sl.rule.on()) sl.copies.n = 0;
+            sl.copying.store(sl.rule.on(), std::memory_order_relaxed);
+        }
+        if (const bool after = tries(); after != before) (void)askEvery(after ? RepeatRule::trialPingMs : RepeatRule::pingMs);
+    }
+    // AOO's own rule is once a second, to everyone.
+    bool askEvery(int32_t ms) noexcept { return aoo_source_set_option(src_, aoo_opt_ping_interval, &ms, sizeof(ms)) != 0; }
+    // A participant's answer to a ping: what it could not play since the last one,
+    // and the time of the block the ping went out with.
+    static int32_t sourceEvents(void* user, const aoo_event** ev, int32_t n) {
+        auto& e = *static_cast<P2Engine*>(user);
+        for (int32_t k = 0; e.cfg_.repeatAuto && k < n; ++k) {
+            if (ev[k]->type != AOO_PING_EVENT) continue;
+            const auto& p = *reinterpret_cast<const aoo_ping_event*>(ev[k]);
+            const U now = e.clock_.now(e.clock_.data);
+            for (unsigned i = 0; i < e.cfg_.peers; ++i)
+                if (auto& sl = (*e.slots_)[i]; sl.txAdded && p.endpoint == &sl.txEp) sl.rule.report(now, p.lost_blocks, std::int64_t(now) - usOf(p.tt1));
+        }
+        return 1;
     }
     // BL-050, TX worker, after block `s` went out: the blocks sent repeatAfter
     // blocks ago once more, unless their approval has ended (as at the first time)
@@ -3992,6 +4062,7 @@ private:
         if (!(aoo_source_setup(src_, int32_t(rate_), int32_t(cfg_.block), channels) && aoo_source_set_format(src_, &f.header) &&
               aoo_source_set_option(src_, aoo_opt_dynamic_resampling, &dyn, sizeof(dyn)) && aoo_source_set_packetsize(src_, datagram)))
             return false;
+        if (cfg_.repeatAuto && !askEvery(RepeatRule::pingMs)) return false;
         for (unsigned i = 0; i < cfg_.peers; ++i) {
             auto& sl = (*slots_)[i];
             sl.txSeen = sl.rxSeen = 0;
@@ -4505,6 +4576,7 @@ private:
     int32_t resendLimit_{};
     U copyBlock_{}, copyToken_{}, copyAt_{};  // BL-050, TX worker: what is being sent
     bool copying_{};
+    U refusedAt_{};                           // BL-051: since when nothing sent may be heard (0: it may)
     bool toDeadline_{};  // BL-029: aooResendLimit -2
     bool adaptive_{};    // BL-013 C2
     int askAfter_{};     // C4: JamroomResend::after
