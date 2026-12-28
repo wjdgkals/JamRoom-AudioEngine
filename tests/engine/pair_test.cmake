@@ -6,7 +6,7 @@ string(RANDOM LENGTH 3 ALPHABET 1234567 n)  # ports: two of these tests may run 
 set(pa "13${n}")
 math(EXPR pb "${pa} + 5")
 file(REMOVE ${DIR}/pair-a.log ${DIR}/pair-b.log)
-set(common --allow-network-and-recover peer=127.0.0.1 quiet=1 auto=5 check=1 status_s=5)
+set(common --allow-network-and-recover peer=127.0.0.1 quiet=1 auto=5 check=1 status_s=5 prio=1)
 execute_process(
     COMMAND ${P2PAIR} ${common} port=${pa} peer_port=${pb} seconds=45 log=${DIR}/pair-a.log
     COMMAND ${P2PAIR} ${common} port=${pb} peer_port=${pa} seconds=38 start_s=3 log=${DIR}/pair-b.log
@@ -23,6 +23,10 @@ foreach(s a b)
     endif()
     if(NOT text MATCHES "summary quality listened_s=[0-9.]+ original_pct=[0-9.]+ " OR NOT text MATCHES "summary quality_output ticks_cut=[0-9]+ ")
         message("${s}: no quality of what was heard (BL-025)")
+        set(bad 1)
+    endif()
+    if(NOT text MATCHES "summary priority asked=3 accepted=[0-9]+ refused=[0-9]+ ")
+        message("${s}: not asked for each of the three ports (BL-052)")
         set(bad 1)
     endif()
     if(NOT text MATCHES "summary interruptions resumed=0 locked=0 other=0 ")

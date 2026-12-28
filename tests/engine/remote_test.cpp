@@ -4,10 +4,15 @@
 // audio device. The second one starts later, goes away and comes back as a new
 // engine on the same ports, while the first goes on.
 //
-//   remote_test late|restart|strangers|ports|clock|messages|hostile|cut|garbled|greedy|jump|formats|overrun|stale|bursts
+//   remote_test late|restart|strangers|ports|clock|messages|hostile|cut|garbled|greedy|jump|formats|overrun|stale|bursts|priority
 #include "PairSession.hpp"
 
+#ifndef _WIN32
+#include <sys/time.h>
+#include <sys/uio.h>
+#endif
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +21,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 
@@ -91,6 +97,7 @@ struct Side {
     std::unique_ptr<P2Engine> eng;
     bool asked{}, applied{};
     int resend{-2};
+    bool priority{};
     U nextId{};
     void make(U seed, unsigned block, std::uint16_t tx, std::uint16_t rx, std::uint16_t peerTx, std::uint16_t peerRx, bool any) {
         dev.seed = seed;
@@ -98,7 +105,7 @@ struct Side {
         P2Config c{};
         c.block = block;
         c.aooBufferMs = block == 256 ? 10 : 5;
-        c.net = {any, tx, rx};
+        c.net = {any, tx, rx, priority};
         c.aooResendLimit = resend;
         eng = std::make_unique<P2Engine>(dev, c, MonotonicClock{nullptr, vclock}, Sleeper{nullptr, vsleep});
         expect(eng->portsOpen(), "ports open");
@@ -988,6 +995,146 @@ static void bursts() {
     }
 }
 
+// BL-052: what is sent is marked if asked for, and nothing else changes.
+#ifndef _WIN32
+static int tosOf(const Port& p) {
+    int v = -1;
+    socklen_t n = sizeof v;
+    return ::getsockopt(p.socket(), IPPROTO_IP, IP_TOS, &v, &n) == 0 ? v : -1;
+}
+#endif
+// A system whose calls take as long as the test lets them.
+struct SlowSystem {
+    std::mutex m;
+    std::condition_variable changed;
+    bool held{true}, opens{true};
+    int opened{}, closed{}, entered{};
+    std::vector<std::pair<NetPriority::Sock, std::uint16_t>> asked;
+    std::thread::id thread{};
+    bool sameThread{true};
+    NetPriority::Api api() {
+        return {this,
+                [](void* x) { auto& s = *static_cast<SlowSystem*>(x); std::lock_guard<std::mutex> g(s.m); ++s.opened; s.thread = std::this_thread::get_id(); return s.opens; },
+                [](void* x, NetPriority::Sock sock, const sockaddr_in& to) {
+                    auto& s = *static_cast<SlowSystem*>(x);
+                    std::unique_lock<std::mutex> g(s.m);
+                    ++s.entered;
+                    s.changed.notify_all();
+                    s.changed.wait(g, [&] { return !s.held; });
+                    s.sameThread &= s.thread == std::this_thread::get_id();
+                    s.asked.push_back({sock, ntohs(to.sin_port)});
+                    return ntohs(to.sin_port) != 3;  // this one is refused
+                },
+                [](void* x) { auto& s = *static_cast<SlowSystem*>(x); std::lock_guard<std::mutex> g(s.m); ++s.closed; s.sameThread &= s.thread == std::this_thread::get_id(); }, true};
+    }
+};
+static void priority() {
+    std::vector<float> heard[2];
+    for (const bool on : {false, true}) {
+        const auto n = freePorts();
+        Side a, b;
+        a.priority = b.priority = on;
+        vnow = 1000000000;  // both runs alike
+        a.make(11, 128, n[0], n[1], n[2], n[3], false);
+        b.make(22, 128, n[2], n[3], n[0], n[1], false);
+        for (int i = 0; i < 30000; ++i, vnow += 100) {
+            a.step();
+            b.step();
+            if (i % 100 == 0) { a.owner(true); b.owner(true); }
+        }
+        expect(a.applied && b.applied && identified(a, b) > 0.99, on ? "on: the peer is heard" : "off: the peer is heard");
+        heard[on] = a.dev.out;
+        const auto s = a.eng->priority();
+#ifdef _WIN32
+        expect(s.asked == (on ? 2u : 0u) && s.accepted + s.refused <= s.asked, on ? "on: asked for both ports" : "off: nothing is asked");
+#else
+        expect(s.asked == (on ? 2u : 0u) && s.accepted == s.asked && !s.refused, on ? "on: asked for both ports" : "off: nothing is asked");
+        const int want = on ? 46 << 2 : 0;
+        expect(tosOf(a.eng->txPort()) == want && tosOf(a.eng->rxPort()) == want, on ? "on: both sockets mark" : "off: neither marks");
+#endif
+        std::printf("INFO priority=%d asked %u accepted %u refused %u\n", int(on), s.asked, s.accepted, s.refused);
+    }
+    // Virtual time runs far ahead of the real one: where the system delivers a
+    // datagram a little later, the two runs may differ whatever the option does.
+    const bool same = heard[0] == heard[1] && heard[0].size() > 48000;
+#ifdef __linux__
+    expect(same, "every sample the same with and without");
+#else
+    std::printf("INFO every sample the same with and without: %d\n", int(same));
+#endif
+#ifdef __linux__
+    {   // What arrives, not only what the socket was told.
+        const int in = ::socket(AF_INET, SOCK_DGRAM, 0);
+        auto at = loopback(0);
+        socklen_t len = sizeof at;
+        const int yes = 1;
+        const timeval most{5, 0};
+        bool ok = ::bind(in, reinterpret_cast<sockaddr*>(&at), len) == 0 && ::getsockname(in, reinterpret_cast<sockaddr*>(&at), &len) == 0
+                  && ::setsockopt(in, IPPROTO_IP, IP_RECVTOS, &yes, sizeof yes) == 0 && ::setsockopt(in, SOL_SOCKET, SO_RCVTIMEO, &most, sizeof most) == 0;
+        Port out;
+        NetPriority p;
+        ok &= out.open();
+        int got[2]{-1, -1};
+        for (int k = 0; ok && k < 2; ++k) {
+            if (k) p.add(out.socket(), at);
+            Port::Endpoint e{&out, at};
+            (void)Port::reply(&e, "x", 1);
+            char byte, control[64];
+            iovec v{&byte, 1};
+            msghdr m{};
+            m.msg_iov = &v; m.msg_iovlen = 1; m.msg_control = control; m.msg_controllen = sizeof control;
+            if (::recvmsg(in, &m, 0) != 1) break;
+            for (auto* c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
+                if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TOS) got[k] = *reinterpret_cast<unsigned char*>(CMSG_DATA(c));
+        }
+        ::close(in);
+        expect(got[0] == 0 && got[1] == 46 << 2, "a datagram arrives marked after add(), not before");
+    }
+#endif
+    SlowSystem slow;
+    {
+        NetPriority p(slow.api());
+        const auto s1 = NetPriority::Sock(1), s2 = NetPriority::Sock(2);
+        p.add(s1, loopback(1));
+        {
+            std::unique_lock<std::mutex> g(slow.m);
+            expect(slow.changed.wait_for(g, std::chrono::seconds(20), [&] { return slow.entered == 1; }), "the system is asked");
+        }
+        // It does not answer. add() returning at all is the test: it would wait for ever.
+        p.add(s1, loopback(2));
+        p.add(s2, loopback(1));
+        p.add(s1, loopback(3));
+        p.add(s1, loopback(1));  // again
+        expect(p.state().asked == 4 && !p.state().accepted && !p.state().refused, "asking does not wait for the answer, twice the same is once");
+        { std::lock_guard<std::mutex> g(slow.m); slow.held = false; }
+        slow.changed.notify_all();
+        for (int i = 0; i < 2000 && p.state().accepted + p.state().refused < 4; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        expect(p.state().accepted == 3 && p.state().refused == 1, "one refusal does not stop the others");
+        p.add(s1, loopback(1));  // accepted: not asked again
+        p.add(s1, loopback(3));  // refused: asked again
+        const auto done = [&] { for (int i = 0; i < 2000 && p.state().accepted + p.state().refused < p.state().asked; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10)); };
+        done();
+        { std::lock_guard<std::mutex> g(slow.m); expect(slow.entered == 5 && p.state().asked == 4 && p.state().refused == 1, "only the refused one is asked again, still one address"); }
+        for (int i = 0; i < 100; ++i) p.add(s1, loopback(std::uint16_t(100 + i)));
+        done();
+        expect(p.state().asked == 104 && p.state().accepted == NetPriority::most - 1 && p.state().refused == 41, "a limit to the number, those beyond it are counted");
+    }
+    using Asked = decltype(slow.asked);
+    expect(slow.opened == 1 && slow.closed == 1 && slow.sameThread && slow.asked.size() >= 4
+               && Asked(slow.asked.begin(), slow.asked.begin() + 4) == Asked{{NetPriority::Sock(1), 1}, {NetPriority::Sock(1), 2}, {NetPriority::Sock(2), 1}, {NetPriority::Sock(1), 3}},
+           "opened and closed once, in order, on one thread");
+    SlowSystem none;
+    none.opens = none.held = false;
+    {
+        NetPriority p(none.api());
+        for (std::uint16_t i = 1; i < 4; ++i) p.add(NetPriority::Sock(1), loopback(i));
+        for (int i = 0; i < 2000 && p.state().refused < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        expect(p.state().refused == 3 && !p.state().accepted, "a system without it refuses all");
+    }
+    expect(none.opened == 1 && !none.closed && none.asked.empty(), "asked once whether it is there, nothing to close");
+    { NetPriority unused; }
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     WSADATA wsa{};
@@ -1011,6 +1158,7 @@ int main(int argc, char** argv) {
     else if (s == "overrun") overrun();
     else if (s == "stale") stale();
     else if (s == "bursts") bursts();
+    else if (s == "priority") priority();
     else return 2;
     std::printf("SUMMARY failures=%d\n", failures);
     return failures ? 1 : 0;

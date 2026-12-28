@@ -96,7 +96,7 @@ struct Options {
     static const Map& keys() {
         static const Map k{{"peer", ""}, {"port", "47800"}, {"peer_port", ""}, {"seconds", "600"}, {"status_s", "10"}, {"level_db", "-30"},
                            {"input", "ident"}, {"log", ""}, {"block", "256"}, {"lead", "2"}, {"autolead", ""}, {"aoo_ms", ""}, {"occ", ""}, {"adapt", ""},
-                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"skip", ""}, {"stereo", "0"}, {"sinc", "0"}, {"limit", "0"}, {"repeat", "0"}, {"echo", "0"}, {"legacy", "0"}};
+                           {"hold_ms", ""}, {"conceal", ""}, {"resend", ""}, {"stall_ms", ""}, {"skip", ""}, {"stereo", "0"}, {"sinc", "0"}, {"limit", "0"}, {"repeat", "0"}, {"prio", "0"}, {"echo", "0"}, {"legacy", "0"}};
         return k;
     }
     static bool number(const std::string& s, double lo, double hi, double& v) {
@@ -153,6 +153,8 @@ struct Options {
             if (!num("repeat", 0, 4, v)) return false;
             cfg.repeatAfter = unsigned(v);  // BL-050
         }
+        if (!num("prio", 0, 1, v)) return false;
+        const bool priority = v == 1;  // BL-052
         if (!num("echo", 0, 1, v)) return false;
         echo = v == 1;
         if (!get("conceal").empty()) { if (!num("conceal", 0, 1, v)) return false; cfg.recovery.conceal = v == 1; }
@@ -162,7 +164,7 @@ struct Options {
         cfg.input = input == "device" ? InputSource::device : input == "tone" ? InputSource::tone : input == "silence" ? InputSource::silence : InputSource::ident;
         cfg.seed = std::random_device{}() | 1u;  // not the peer's noise: a sound must be found in one place only
         cfg.amp = float(std::pow(10.0, levelDb / 20.0));
-        cfg.net = {!loopback, std::uint16_t(port), std::uint16_t(port + 1)};
+        cfg.net = {!loopback, std::uint16_t(port), std::uint16_t(port + 1), priority};
         log = get("log");
         return true;
     }
@@ -247,6 +249,8 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
     const auto clock = [&] { return host.clock.now(host.clock.data); };
     probe::Link link(host.clock);
     if (!link.open(!o.loopback, std::uint16_t(o.port + 2))) return fail("port in use (port= gives the first of three)");
+    NetPriority linkPriority;  // after the link: gone before its port
+    if (o.cfg.net.priority) link.prioritize(linkPriority, o.at(2));
     playing::MeteredDevice metered(device);  // BL-025: destroyed after the engine that uses it
     metered.meter().watch(false);
     latency::Tap tap(metered, host.clock);  // BL-017
@@ -539,6 +543,10 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
              ull(ends[4]), ull(ends[3]), ull(ends[5]), ull(std::accumulate(std::begin(meant), std::end(meant), U(0))));
     log.line("PAIR summary copies repeat=%s sent=%llu begun=%llu given_up=%llu now=%d (what this side sends a second time; begun, given_up: repeat=auto)\n",
              o.cfg.repeatAuto ? "auto" : std::to_string(o.cfg.repeatAfter).c_str(), ull(st.txRepeats.load()), ull(st.txRepeatTrials.load()), ull(st.txRepeatFails.load()), int(e.sendsCopies(0)));
+    if (o.cfg.net.priority) {
+        const auto a = e.priority(), b = linkPriority.state();
+        log.line("PAIR summary priority asked=%u accepted=%u refused=%u (what this computer's system answered; whether the router looks at it is not known)\n", a.asked + b.asked, a.accepted + b.accepted, a.refused + b.refused);
+    }
     log.line("PAIR summary sending stopped_times=%llu silent_while_open_s=%.1f program_held_up=%llu longest_ms=%.0f\n", ull(sendOffs), silentS, ull(pauses), longestPause * 1000);
     if (s.all.n)
         log.line("PAIR summary network rtt_ms_min=%.2f p50=%.1f p99=%.1f max=%.1f questions=%llu lost=%llu peer_away_s=%.1f refused=%llu unknown_senders=%llu udp_errors=%u\n", s.all.minUs / 1000,

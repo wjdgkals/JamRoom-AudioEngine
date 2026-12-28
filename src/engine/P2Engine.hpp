@@ -33,6 +33,7 @@
 #include <aoo/aoo_pcm.h>
 #include "Concealer.hpp"
 #include "JamroomAoo.hpp"
+#include "NetPriority.hpp"
 #include "RepeatRule.hpp"
 #include "SincTable.hpp"
 #include "device/DeviceSession.hpp"
@@ -152,6 +153,7 @@ public:
                ::getsockname(fd_, reinterpret_cast<sockaddr*>(&addr_), &len) == 0;
     }
     const sockaddr_in& address() const noexcept { return addr_; }
+    Sock socket() const noexcept { return fd_; }  // for NetPriority
     static bool same(const sockaddr_in& a, const sockaddr_in& b) noexcept {
         return a.sin_port == b.sin_port && a.sin_addr.s_addr == b.sin_addr.s_addr;
     }
@@ -786,6 +788,9 @@ struct P2Config {
     struct Net {
         bool anyInterface{false};
         std::uint16_t txPort{0}, rxPort{0};
+        // BL-052 (docs/PRIORITY_BL052.md): ask the system to mark what goes to the
+        // peers as live sound. Changes neither the sound nor when it is sent.
+        bool priority{false};
     } net{};
     // Stage 4.5.5e: per-participant stream recovery (docs/RECOVERY_455E.md).
     // It changes only what one participant's slot contributes inside an
@@ -1097,7 +1102,7 @@ inline std::string optionsText(const P2Config& c) {
            " slack_peer=" + std::to_string(int(c.slackPerPeer)) + " resend=" + std::to_string(c.aooResendLimit) +
            " conceal=" + std::to_string(int(c.recovery.conceal)) + " adapt=" + c.adaptive.text() + " skip=" + std::to_string(int(c.recovery.skipStall)) +
            " autolead=" + std::to_string(int(c.autoLead)) + " stereo=" + std::to_string(int(c.sendChannels == 2)) + " sinc=" + std::to_string(int(c.sincResampler)) +
-           " limit=" + std::to_string(int(c.limiter)) + " repeat=" + (c.repeatAuto ? "auto" : std::to_string(c.repeatAfter));
+           " limit=" + std::to_string(int(c.limiter)) + " repeat=" + (c.repeatAuto ? "auto" : std::to_string(c.repeatAfter)) + " prio=" + std::to_string(int(c.net.priority));
 }
 
 // Lock-free counters: one writer each, read by the owner.
@@ -1552,10 +1557,17 @@ public:
             sl.stats.reset();
             if (open_ && !sl.sink && !makeSink(sl)) return -1;
             sl.ctl.store((((c >> 2) + 1) << 2) | U(PeerState::active), std::memory_order_release);
+            if (cfg_.net.priority) {
+                priority_.add(tx_.socket(), peerRx);  // the sound
+                priority_.add(rx_.socket(), peerTx);  // answers and requests for lost blocks
+            }
             return int(i);
         }
         return -1;
     }
+    // BL-052, net.priority: what the system answered, two for each peer's addresses
+    // (the same again: not counted again). Any thread.
+    NetPriority::State priority() const noexcept { return priority_.state(); }
     // Stage 4.5.5c compatibility: one peer.
     bool connect(P2Engine& peer) noexcept { return addPeer(peer, 1) >= 0; }
     // The slot stops playing from the next device callback; the workers let
@@ -4534,6 +4546,7 @@ private:
     std::unique_ptr<std::array<Slot, maxPeers>> slots_;
     DeviceRequest request_{};
     Port tx_, rx_;
+    NetPriority priority_;  // after the ports: gone before they are closed
     bool ports_{}, open_{};
     aoo_source* src_{};
     U nextWho_{};

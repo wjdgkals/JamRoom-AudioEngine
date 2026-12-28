@@ -67,6 +67,7 @@ p2win pair --allow-network-and-recover peer=<상대 IPv4> type=asio device="<정
 | P4 | 인터넷 | `block=128` | 600 s | 실제 회선의 지각과 손실 |
 | P4a | P4와 같은 회선, `loss` 줄의 `lost`가 0이 아닐 때만 | `block=128 repeat=1`(양쪽 모두) | 600 s | 사본을 한 번 더 보내면 잃은 블록이 줄어드는가(`docs/REPEAT_BL050.md`). 올림 대역폭이 2배라 회선이 모자라면 오히려 나빠질 수 있다 |
 | P4b | P4a와 같은 회선 | `block=128 repeat=auto`(양쪽 모두) | 600 s | 손실이 있을 때만 스스로 켜는가. `PAIR summary copies` 줄의 `begun`(시작한 횟수), `given_up`(소용없어 그만둔 횟수)과 `lost`를 P4·P4a와 비교한다 |
+| P4c | P4와 같은 회선. 무선이거나 같은 공유기를 여럿이 쓸 때 | `block=128 prio=1`(양쪽 모두) | 600 s | 소리 패킷에 우선순위 표시를 붙이면 끊김과 `network`의 `p99`가 줄어드는가(`docs/PRIORITY_BL052.md`). P4와 번갈아 두 번씩, 같은 공유기에서 큰 파일을 올리는 동안에도 비교한다. `summary priority`의 `accepted`가 0이면 표시가 붙지 않은 것이다 |
 | P5 | 인터넷 | `block=128 adapt=1 hold_ms=500 conceal=1` | 600 s | 예방·보완·복구를 함께 켠 구성 |
 | P6 | 통과한 구성 | `inputs=1 input=device` | 자유 | 실제 악기 합주 |
 | P7 | 통과한 구성 | `inputs=2 input=device stereo=1` | 자유 | 스테레오 악기(신스, 스테레오 이펙트). 보내는 사람만 적는다. 올림 대역폭이 약 2배다 |

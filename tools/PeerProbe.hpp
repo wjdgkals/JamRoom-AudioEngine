@@ -266,6 +266,8 @@ public:
     // Before start(): the port, bound as the engine's.
     bool open(bool anyInterface, std::uint16_t port) { return port_.open(anyInterface, port); }
     const sockaddr_in& address() const noexcept { return port_.address(); }
+    // After open(): its questions as the engine's sound (BL-052), else they time another queue.
+    void prioritize(NetPriority& p, const sockaddr_in& peer) const { p.add(port_.socket(), peer); }
     // Before start(): datagrams of another kind from the peer, on the link's
     // thread. Returns whether it was one.
     void other(std::function<bool(const char*, int)> f) { other_ = std::move(f); }
