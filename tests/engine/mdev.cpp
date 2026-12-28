@@ -405,6 +405,7 @@ struct Path {
     static inline double until{21};  // research only: a longer time of trouble
     double from{11}, to{until};
     double jitterMs{};              // each datagram up to this late, order kept
+    double spaceMs{};               // what waited comes no closer together than this
     double loss{};                  // fraction lost, one by one
     double aside{}, asideMs{};      // fraction set aside for so long: later ones overtake it
     std::vector<std::pair<double, double>> lost, paused;  // windows (s): nothing arrives; all of it arrives at the end
@@ -442,6 +443,7 @@ struct Path {
             }
             at = now + U(jitterMs * 1000 * b);
         }
+        if (spaceMs > 0 && !due.empty()) at = std::max(at, due.back() + U(spaceMs * 1000));
         if (due.empty() && at == now) return 0;
         ownDue = 0;
         due.push_back(due.empty() ? at : std::max(at, due.back()));
@@ -8855,6 +8857,42 @@ int main(int argc, char** argv) {
                     expect(r.clean && !r.locked && r.times <= 1, n + "the stall itself at most, not this worker's delays after it");
                 }
         };
+    // Found by review: after a pause the backlog comes in block by block, faster than it plays, not at
+    // once. At first that looks like a line that is longer for good; the lead given back for that
+    // stayed as delay (128: 14.6 -> 17 to 25 ms).
+    tests["never-paced"] = [] {
+        for (const auto& [block, space, most] : {std::tuple<unsigned, double, double>{128, 1.6, 28}, {64, 0.9, 24}}) {
+            for (U seed = 6; seed <= 8; ++seed) {
+                auto sp = build(2);
+                auto& s = *sp;
+                s.block = block; s.lead = block == 128 ? 3 : 4; s.aooMs = 5; s.seconds = 260; s.wakeTimes = true; s.adapt = true; s.stallMs = 5000;
+                s.sizes.assign(2, {block});
+                const double until = std::exchange(Path::until, 60.0);
+                for (auto& q : s.p) {
+                    q.rec.supplyHoldMs = 500; q.rec.conceal = q.rec.skipStall = true;
+                    q.paths = std::make_unique<Paths>();
+                    q.paths->at.resize(1);
+                }
+                auto& l = s.p[0].paths->at[0];
+                l.seed = seed; l.jitterMs = 3; l.spaceMs = space;
+                l.paused = l.windows(4, most);
+                make(s, 1);
+                for (auto& q : s.p) q.dev->stallMode = 2;
+                mesh(s, 2);
+                run(s, {0, 1});
+                Path::until = until;
+                std::vector<double> expUs(1, -1);
+                const auto was = windowDelay(s, 0, {1}, sec(9), sec(10.9), expUs)[0], now = windowDelay(s, 0, {1}, sec(257), sec(259), expUs)[0];
+                s.p[0].eng->close();
+                s.p[0].own.tick();
+                U times = 0;
+                for (const auto& o : s.p[0].own.outages) times += o.heard && o.from >= sec(10.5);
+                const std::string n = "never-paced " + std::to_string(block) + ", " + std::to_string(seed) + ": ";
+                std::printf("INFO %sout %llu times; delay %.1f -> %.1f ms\n", n.c_str(), (unsigned long long)times, was.delayMs, now.delayMs);
+                expect(was.found && now.found && !now.failed && times >= 1 && now.delayMs <= was.delayMs + 1, n + "nothing of it stays as delay");
+            }
+        }
+    };
     // Found by review: blocks of 256 to a listener of 64 with the small budget. Silence spent to give
     // the lead back brought the next large block, and what it had won was dropped again: interrupted
     // 6 times instead of once.

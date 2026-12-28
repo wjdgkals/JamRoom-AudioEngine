@@ -304,7 +304,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               margin-drain-256 margin-drain-128 margin-drain-64  # BL-044
               goal-gap-256 goal-gap-128 goal-gap-128-slow goal-gap-64 band-256 band-128 band-64  # BL-046
               goal-lent goal-lent-used goal-lent-again goal-lent-backlog  # BL-047
-              never-256 never-128 never-64 never-larger)  # BL-048
+              never-256 never-128 never-64 never-larger never-paced)  # BL-048
         add_test(NAME engine_recovery_${s} COMMAND mdev ${s})
         set_tests_properties(engine_recovery_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()

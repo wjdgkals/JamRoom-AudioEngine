@@ -2066,7 +2066,11 @@ private:
         U lookAt{};      // slackPerPeer: when the waiting tick asked to be looked at again
         // BL-013 C2 (adaptive)
         unsigned extra{};     // blocks of lead beyond lead_.used
-        unsigned leadBack{};  // BL-048: blocks of silence in the wait going on that gave the lead back
+        // BL-048: blocks of silence in the last wait that gave the lead back, until settleLead();
+        // the tick that waited; the least that a block came after its tick was due since (us, < 0: before)
+        unsigned leadBack{};
+        U leadFrom{};
+        double leadLate{};
         unsigned kept{};      // the extra when the wait going on (or the outage it became) began
         unsigned owed{};      // blocks waited for that may turn out to be lost ones
         unsigned back{};      // blocks being handed back to AOO's queue: ticks to leave out
@@ -2308,6 +2312,7 @@ private:
             ++sl.k;
             return 0;
         }
+        if (sl.leadBack && !sl.waiting) settleLead(sl);
         // C4: the floor, while the participant is silent anyway.
         while (adaptive_ && sl.rxOn && sl.st != StreamState::playing && !sl.waiting && sl.extra < floorExtra()) blank(sl);
         for (;;) {
@@ -2336,7 +2341,10 @@ private:
             if (sl.waiting && sl.st == StreamState::playing && sl.leadBack < lead_.used && leadSpent(sl)) {
                 if (double(now) < limit) return std::max<U>(2, std::min(now + slackPollUs, U(std::ceil(limit))));
                 ++sl.leadBack;
-                giveLead(sl);
+                sl.leadFrom = sl.k;
+                sl.leadLate = 1e18;
+                blank(sl);
+                sl.stats.waitBlocks.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             if (const U look = waitUntil(none, limit, now, sl.slackSince)) return look;
@@ -2379,16 +2387,22 @@ private:
         const double due = sl.newest >= 0 ? playAt(sl, sl.newest) : -1;
         return due >= 0 && double(sl.newestUs) > due;
     }
-    // That block of silence is no reserve: nothing may take it back later. The tick
-    // has its place, and every block still to come plays a tick later than its
-    // number said.
-    void giveLead(Slot& sl) noexcept {
-        blank(sl);
-        setExtra(sl, sl.extra - 1);
-        ++sl.k;
-        for (double* at : {&sl.plays, &sl.playsBefore, &sl.shift, &sl.shiftBefore, &sl.marginHome}) *at += 1;
-        sl.stats.ticks.fetch_add(1, std::memory_order_relaxed);
-        sl.stats.waitBlocks.fetch_add(1, std::memory_order_relaxed);
+    // The blocks of silence that gave the lead back are reserve at first: the rest may
+    // have been late only, and is catching up. 0.1 s after the wait the block that came
+    // earliest tells how much of it every block needs, for good. That much is no
+    // reserve, which would be taken back later: the ticks have their place, and
+    // every block plays so many ticks later than its number said. What remains is
+    // returned by calmSecond(), as ever.
+    void settleLead(Slot& sl) noexcept {
+        if (sl.st == StreamState::playing && double((sl.k - sl.leadFrom) * cfg_.block) < 0.1 * (rate_ > 0 ? rate_ : 48000.0)) return;
+        const unsigned most = std::min(std::exchange(sl.leadBack, 0u), sl.extra - std::min(sl.extra, sl.kept));
+        if (sl.st != StreamState::playing || sl.leadLate > 1e17) return;
+        const unsigned n = unsigned(std::clamp(std::ceil(sl.leadLate / double(periodUs())) + double(most), 0.0, double(most)));
+        if (!n) return;
+        setExtra(sl, sl.extra - n);
+        sl.k += n;
+        for (double* at : {&sl.plays, &sl.playsBefore, &sl.shift, &sl.shiftBefore, &sl.marginHome}) *at += double(n);
+        sl.stats.ticks.fetch_add(n, std::memory_order_relaxed);
     }
     // The device gets a block without an original; the reserve is one larger.
     void blank(Slot& sl) noexcept {
@@ -2967,7 +2981,10 @@ private:
             if (sl.newest >= 0 && seq > sl.newest + 1) sl.missTo = seq - 1;
             if (seq > sl.newest) {
                 sl.newest = seq;
-                if (adaptive_) sl.newestUs = clock_.now(clock_.data);
+                if (adaptive_) {
+                    sl.newestUs = clock_.now(clock_.data);
+                    if (const double due = sl.leadBack && !sl.waiting ? playAt(sl, seq) : -1; due >= 0) sl.leadLate = std::min(sl.leadLate, double(sl.newestUs) - due);
+                }
                 sl.headNew = true;
             }
         }
