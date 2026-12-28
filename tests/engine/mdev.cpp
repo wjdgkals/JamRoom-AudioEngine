@@ -4399,9 +4399,11 @@ int main(int argc, char** argv) {
     // copies to one of the five, or to all. Whatever is tried, the five hear 0 again as without
     // copies, and what they hear of each other does not change by a sample's worth of delay.
     for (const unsigned block : {256u, 128u})
-        tests["repeat-auto-six-" + std::to_string(block)] = [ruleRun, block] {
+    for (const bool candidate : {false, true})
+        tests[(candidate ? "six-full-line-" : "repeat-auto-six-") + std::to_string(block)] = [ruleRun, block, candidate] {
+            const std::string name = candidate ? "six-full-line " : "repeat-auto-six ";
             struct Heard { U lost{}, gaps{}, ends{}, late{}, elsewhere{}, sent{}, trials{}, fails{}, dropped{}; double wait{}, most{}, delay{}; };
-            const auto go = [&](int copies, double room) {
+            const auto go = [&](int copies, double room, double seconds = 40) {
                 Uplink line;
                 std::array<Shared, 6> views;
                 line.loss = 0.01;
@@ -4410,6 +4412,7 @@ int main(int argc, char** argv) {
                 bool set = false;
                 Heard h, was;
                 U waits = 0;
+                double next = 10;
                 const auto total = [block](Sim& m) {
                     Heard x;
                     for (std::size_t j = 1; j < 6; ++j) {
@@ -4426,7 +4429,11 @@ int main(int argc, char** argv) {
                     x.sent = e.txRepeats; x.trials = e.txRepeatTrials; x.fails = e.txRepeatFails;
                     return x;
                 };
-                const auto r = ruleRun(block, block == 256 ? 2 : 3, block == 256 ? 10 : 5, copies, 40, {}, 6, [&](Sim& s) {
+                const auto r = ruleRun(block, block == 256 ? 2 : 3, block == 256 ? 10 : 5, copies, seconds, {}, 6, [&](Sim& s) {
+                    if (candidate) {  // BL-023: with the rest of the set proposed for the product
+                        s.adapt = true; s.stallMs = 5000;
+                        for (auto& q : s.p) { q.rec.conceal = q.rec.skipStall = q.sinc = q.limiter = true; q.channels = 2; q.inputs = 2; }
+                    }
                     s.fine = [&](double t, Sim& m) {
                         if (!set) {
                             set = true;
@@ -4434,7 +4441,14 @@ int main(int argc, char** argv) {
                         }
                         if (t < 10.9) was = total(m);
                         h.most = std::max(h.most, (line.freeAt - double(vnow)) / 1000);
-                        if (t < 38) return;
+                        if (seconds > 40 && t >= next) {
+                            next += 15;
+                            const auto x = total(m);
+                            double ms = 0;
+                            for (std::size_t j = 1; j < 6; ++j) ms = std::max(ms, m.p[j].eng->summary().peers[std::size_t(m.slotOf[j][0])].waitingMs);
+                            std::printf("INFO %s%u, room for %.0f %%: %3.0f s: 0 waits %.1f ms at most, interrupted %llu, trials %llu\n", name.c_str(), block, room * 100, t, ms, (unsigned long long)(x.gaps - was.gaps), (unsigned long long)x.trials);
+                        }
+                        if (t < seconds - 2) return;
                         ++waits;
                         h.wait += std::max(0.0, line.freeAt - double(vnow)) / 1000;
                         if (waits % 200 == 0) for (std::size_t j = 1; j < 6; ++j) h.delay += m.p[j].eng->summary().peers[std::size_t(m.slotOf[j][0])].waitingMs / 5 * 200;
@@ -4444,12 +4458,17 @@ int main(int argc, char** argv) {
                 h.lost = now.lost - was.lost; h.gaps = now.gaps - was.gaps; h.ends = now.ends - was.ends; h.elsewhere = now.elsewhere - was.elsewhere;
                 h.sent = now.sent; h.trials = now.trials; h.fails = now.fails; h.dropped = line.dropped;
                 h.wait /= double(std::max<U>(waits, 1)); h.delay /= double(std::max<U>(waits, 1));
-                std::printf("INFO repeat-auto-six %u, room for %.0f %%, copies %s: 0 is lost %llu times, interrupted %llu, ends %llu; among the others %llu; sent again %llu, trials %llu, failed %llu; the line is behind by %.1f ms at most, %.1f at the end, refused %llu; 0 waits %.1f ms with them\n", block, room * 100, copies ? "auto" : "none",
+                std::printf("INFO %s%u, room for %.0f %%, copies %s: 0 is lost %llu times, interrupted %llu, ends %llu; among the others %llu; sent again %llu, trials %llu, failed %llu; the line is behind by %.1f ms at most, %.1f at the end, refused %llu; 0 waits %.1f ms with them\n", name.c_str(), block, room * 100, copies ? "auto" : "none",
                             (unsigned long long)h.lost, (unsigned long long)h.gaps, (unsigned long long)h.ends, (unsigned long long)h.elsewhere, (unsigned long long)h.sent, (unsigned long long)h.trials, (unsigned long long)h.fails, h.most, h.wait, (unsigned long long)h.dropped, h.delay);
                 return h;
             };
-            for (const double room : {1.1, 1.3, 2.2}) {
-                const std::string n = "repeat-auto-six " + std::to_string(block) + ", room for " + std::to_string(int(room * 100 + 0.5)) + " %: ";
+            if (const char* e = std::getenv("SEC")) {  // research: how long what a trial left stays; ROOM
+                const char* room = std::getenv("ROOM");
+                go(Part::autoRepeat, room ? std::atof(room) : 1.1, std::atof(e));
+                return;
+            }
+            for (const double room : candidate ? std::vector<double>{1.3, 2.2} : std::vector<double>{1.1, 1.3, 2.2}) {
+                const std::string n = name + std::to_string(block) + ", room for " + std::to_string(int(room * 100 + 0.5)) + " %: ";
                 const auto off = go(0, room), on = go(Part::autoRepeat, room);
                 expect(off.elsewhere == 0 && on.elsewhere == 0 && on.ends == 0, n + "nothing among the others, nobody's output ends");
                 expect(on.wait < 5 && on.trials > 0, n + "tried, and the line is not left full");
@@ -9157,7 +9176,7 @@ int main(int argc, char** argv) {
         {},
         {"wireless", 6, 0.02, 0.03, 4, 0, 0, 1.5, 25, 0, 0, 0, 0, 4, 60, 60, 0},
         {"everything", 5, 0.02, 0.03, 5, 2, 40, 2, 30, 1.5, 15, 1.5, 15, 3, 60, 100, -60}};
-    enum Part23 : unsigned { holds = 1, conceals = 2, adapts = 4, skips = 8, sincs = 16, stereos = 32, whole = 63 };
+    enum Part23 : unsigned { holds = 1, conceals = 2, adapts = 4, skips = 8, sincs = 16, stereos = 32, whole = 63, limits = 64, repeats = 128, full = 255, louds = 256 };
     const auto candidateRun = [troubleRun](unsigned block, const Trouble& f, U seed, unsigned parts, unsigned n = 2, bool oneLine = false, double seconds = 25) {
         return troubleRun(block, n, f, seed, false, oneLine, [parts, seconds](Sim& s, bool made) {
             s.seconds = seconds;
@@ -9175,6 +9194,9 @@ int main(int argc, char** argv) {
                 q.sinc = parts & sincs;
                 q.channels = parts & stereos ? 2 : 1;
                 q.inputs = int(q.channels);
+                q.limiter = parts & limits;
+                if (parts & repeats) q.repeat = Part::autoRepeat;
+                if (parts & louds) q.amp = 0.25f;  // five of them are above the ceiling
             }
         });
     };
@@ -9406,13 +9428,13 @@ int main(int argc, char** argv) {
         const unsigned block = env("B", 128), n = env("N", 4), parts = env("P", whole), k = env("K", 1), one = env("ONE", 0), seconds = env("SEC", 25);
         Path::until = env("UNTIL", 21);
         const Trouble f = k < std::size(strikes) ? strikes[k] : mixes[k - std::size(strikes)];  // 3 to 6: wireless, lossy, busy, everything
-        U ends = 0, times = 0, out = 0, bad = 0, falseGaps = 0; double grew = 0, most = -1e9; std::size_t sides = 0;
+        U ends = 0, times = 0, out = 0, bad = 0, falseGaps = 0, lost = 0; double grew = 0, most = -1e9; std::size_t sides = 0;
         for (U seed = env("S0", 1); seed <= env("S1", 3); ++seed) {
             const auto r = candidateRun(block, f, seed, parts, n, one, seconds);
             for (std::size_t i = 0; i < r.side.size(); ++i) {
                 const auto& x = r.side[i];
                 if (env("V", 0)) troubleLine("band-look seed " + std::to_string(seed) + " p" + std::to_string(i / (n - 1)) + " slot " + std::to_string(i % (n - 1)) + ": ", x);
-                ends += x.ends > 0; times += x.times; out += x.out; falseGaps += x.falseGaps; bad += !x.clean || !x.counted || x.lasting || x.over;
+                ends += x.ends > 0; times += x.times; out += x.out; lost += x.lost; falseGaps += x.falseGaps; bad += !x.clean || !x.counted || x.lasting || x.over;
                 if (seconds > 25 && !x.ends) {
                     std::printf("INFO band-look seed %llu p%zu slot %zu: delay %.1f before;", (unsigned long long)seed, i / (n - 1), i % (n - 1), double(x.lag0) / 48);
                     const auto who = others(n, i / (n - 1));
@@ -9427,8 +9449,8 @@ int main(int argc, char** argv) {
                 const double g = double(x.lag1 - x.lag0) / 48; grew += g; most = std::max(most, g); ++sides;
             }
         }
-        std::printf("INFO band-look %u, n %u, parts %u, %s%s: sides %zu locked %llu, times %llu, out %.0f ms, per side %.1f, false %llu, bad %llu, delay +%.1f mean %.1f most\n", block, n, parts, f.name ? f.name : "calm", one ? " one line" : "", sides,
-                    (unsigned long long)ends, (unsigned long long)times, double(out) / 48, double(out) / 48 / double(sides), (unsigned long long)falseGaps, (unsigned long long)bad, grew / double(sides), most);
+        std::printf("INFO band-look %u, n %u, parts %u, %s%s: sides %zu locked %llu, times %llu, out %.0f ms, per side %.1f, false %llu, bad %llu, delay +%.1f mean %.1f most, lost %llu\n", block, n, parts, f.name ? f.name : "calm", one ? " one line" : "", sides,
+                    (unsigned long long)ends, (unsigned long long)times, double(out) / 48, double(out) / 48 / double(sides), (unsigned long long)falseGaps, (unsigned long long)bad, grew / double(sides), most, (unsigned long long)lost);
     };
     // BL-054 (docs/SIX_PLAYERS.md): six, the official most. The product candidate, everything at
     // once on all 30 ways. Then only participant 1 is in trouble (its device, its sending worker,
@@ -9464,6 +9486,42 @@ int main(int argc, char** argv) {
                 expect(x.times == 0 && x.played == x.all && x.lost == 0 && x.clean && x.ends == 0 && x.lag1 == y.lag1, n + "heard whole, at the delay without any trouble");
             }
             expect(apart == 20 && struck >= 10, b + "one in trouble: its own ten ways are interrupted, twenty are not");
+        };
+    // BL-023: the limiter and the copies on demand on top of that candidate, six participants.
+    // Nothing wrong: not one sample differs. Everything at once: nobody locks. Most of that is not
+    // for copies to mend (workers and devices that stand still, 40 ms without a line): not worse.
+    // Too loud a sum on top of it: within the ceiling, turned down, and not one frame more or
+    // less from anyone (what is lost and filled does not depend on how loud it is).
+    for (const unsigned block : {256u, 128u})
+        tests["six-full-" + std::to_string(block)] = [candidateRun, troubleLine, troubleJudge, block] {
+            const std::string b = "six-full " + std::to_string(block) + ", ";
+            const auto copies = [](const TroubleRun& r) { U n = 0; for (const auto& q : r.s->p) n += q.eng->stats().txRepeats; return n; };
+            const auto total = [](const TroubleRun& r) { std::array<U, 3> v{}; for (const auto& x : r.side) { v[0] += x.lost; v[1] += x.times; v[2] += x.out; } return v; };
+            {
+                const auto was = candidateRun(block, strikes[0], 1, whole, 6), is = candidateRun(block, strikes[0], 1, full, 6);
+                expect(was.hash == is.hash && copies(is) == 0, b + "nothing wrong: the same samples, and no copy");
+            }
+            const auto was = candidateRun(block, strikes[2], 1, whole, 6), is = candidateRun(block, strikes[2], 1, full, 6);
+            for (std::size_t i = 0; i < is.side.size(); ++i) {
+                const std::string n = b + "everything, p" + std::to_string(i / 5) + " hears p" + std::to_string(others(6, i / 5)[i % 5]) + ": ";
+                troubleLine(n, is.side[i]);
+                troubleJudge(n, strikes[2], block, is.side[i]);
+            }
+            const auto x = total(was), y = total(is);
+            std::printf("INFO %severything: lost %llu, with both %llu; interrupted %llu, %llu; out %.0f ms, %.0f; sent again %llu\n", b.c_str(), (unsigned long long)x[0], (unsigned long long)y[0], (unsigned long long)x[1], (unsigned long long)y[1],
+                        double(x[2]) / 48, double(y[2]) / 48, (unsigned long long)copies(is));
+            expect(copies(is) > 1000 && y[0] * 4 <= x[0] * 5 && y[1] * 10 <= x[1] * 11, b + "everything: copies are sent, and it is not worse for them");
+            const auto loud = candidateRun(block, strikes[2], 1, full | louds, 6);
+            bool same = true, whole6 = true, turned = true;
+            for (std::size_t i = 0; i < loud.side.size(); ++i) {
+                const auto &u = loud.side[i], &v = is.side[i];
+                same = same && u.played == v.played && u.silent == v.silent && u.concealed == v.concealed && u.zeroed == v.zeroed && u.lost == v.lost && u.times == v.times && u.out == v.out;
+                whole6 = whole6 && u.ends == 0 && u.lasting == 0 && u.falseGaps == 0 && u.counted && u.over == 0;
+            }
+            for (const auto& q : loud.s->p) turned = turned && q.eng->session().reducedFrames() > 0;
+            for (const auto& q : is.s->p) turned = turned && q.eng->session().reducedFrames() == 0;
+            expect(turned && whole6, b + "too loud as well: turned down within the ceiling, nobody locks");
+            expect(same, b + "too loud as well: the same frames are heard, filled and silent as when it is not");
         };
     // Research, not in CTest: what sending to N - 1 costs the worker, in real time: B block, C channels.
     tests["send-cost"] = [] {

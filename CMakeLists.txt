@@ -291,6 +291,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               repeat-auto-narrow-256-queue repeat-auto-narrow-128-queue repeat-auto-narrow-64-queue repeat-auto-options repeat-auto-stop repeat-auto-four repeat-auto-spike repeat-auto-device repeat-auto-both repeat-auto-leave  # BL-051
               six-256 six-128 six-64 six-mixed-256 six-mixed-128 six-mixed-64 six-mixed-256-options six-mixed-128-options six-mixed-64-options
               six-leave-256 six-leave-128 six-leave-64 repeat-auto-six-256 repeat-auto-six-128 loud-six-256 loud-six-128  # BL-054
+              six-full-256 six-full-128 six-full-line-256 six-full-line-128  # BL-023
               mixed-wireless-256 mixed-wireless-128 mixed-wireless-64 mixed-lossy-256 mixed-lossy-128 mixed-lossy-64  # BL-024
               mixed-busy-256 mixed-busy-128 mixed-busy-64 mixed-everything-256 mixed-everything-128 mixed-everything-64
               mixed-other-256 mixed-other-128 mixed-other-64 mixed-repeat
