@@ -22,6 +22,7 @@
 | 끊김 빈도·지속·최장 | `interruptions`, `interruptions_per_min`, `back_ms_max` | 스트림이 끊긴 횟수와 가장 긴 것. 잃은 블록은 여기에 세지 않는다 |
 | 보완 비율 | `filled_ms`, `filled_pct`, `silent_ms` | 열린 출력에서 원본이 없던 시간 가운데 보완한 몫과 무음 |
 | 클릭·잡음 | `ticks_cut`, `ticks_start` | 소리가 갑자기 무음이 되거나 무음에서 갑자기 시작한 횟수(3절) |
+| | `over_ceiling_ms`, `turned_down_ms` | 합이 출력 천장을 넘은 시간(그대로면 찌그러짐)과 `limit=1`이 크기를 줄인 시간. 장치를 연 뒤 전체(`docs/LOUDNESS_BL049.md`) |
 | 지속 무음 | `lasting_silences` | Recover를 다시 눌러야 했던 횟수. 1 이상이면 엄격 검증(A)은 실패다 |
 | 자동 복구 시간 | `back_ms_p50`, `back_ms_max` | 끊긴 뒤 저절로 돌아오기까지 |
 | 지연과 성장 | `latency_ms_*`, `growth_ms` | 벤치는 가상 장치에서 잰다. 두 컴퓨터에서는 상대의 입력 콜백에서 내 출력 콜백까지의 중앙값 `latency_ms`(`docs/PAIR_TEST_GUIDE_KO.md` 7a절), 재지 못했으면 `not_measured` |

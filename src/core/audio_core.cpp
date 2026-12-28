@@ -261,6 +261,10 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
             if (!leftOk && !rightOk) continue;
             if (!leftOk) inputLeft = 0.0f;
             if (!rightOk) inputRight = 0.0f;
+            if (limit_) {
+                inputLeft = std::clamp(inputLeft, -OutputLimiter::most, OutputLimiter::most);
+                inputRight = std::clamp(inputRight, -OutputLimiter::most, OutputLimiter::most);
+            }
             energy += double(inputLeft) * inputLeft;
             if (stereo) energy += double(inputRight) * inputRight;
             meter.peak = std::max({meter.peak, std::abs(inputLeft), std::abs(inputRight)});
@@ -388,7 +392,7 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
             const auto fade = static_cast<float>(sample + 1) / static_cast<float>(stamp.frames);
             writeFrame(sample, applyRecovery(left[sample], fade), applyRecovery(right[sample], fade), false);
         } else {
-            writeFrame(sample, left[sample], right[sample], false);
+            writeFrame(sample, left[sample], right[sample], filled > 0);  // nor beside others
         }
     }
 

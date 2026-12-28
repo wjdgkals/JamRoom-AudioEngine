@@ -89,8 +89,8 @@ struct Rig {
     Context context{firstContext};
     std::uint64_t block{}, frame{};
 
-    explicit Rig(Limits limits = {}) {
-        CHECK(core.prepare({48000}, limits, workspace, context));
+    explicit Rig(Limits limits = {}, unsigned rate = 48000) {
+        CHECK(core.prepare({rate}, limits, workspace, context));
     }
     BlockReport push(SourceBlockView sources, std::size_t n, OutputControl control = {true, 0}) {
         const BlockStamp stamp{context, ++block, frame, n};
@@ -615,8 +615,54 @@ void loud() {
         l[2000] = std::numeric_limits<float>::max();
         r[2001] = -std::numeric_limits<float>::max();
         const auto on = hear(true, l, r, 128);
-        CHECK(on.clamped > 0 && std::isfinite(on.left[4095]) && on.peak == std::numeric_limits<float>::max());
-        CHECK(std::abs(on.left[2100] - l[2100] / 16) < 1e-6f);
+        CHECK(on.clamped == 0 && std::isfinite(on.left[4095]) && on.peak == OutputLimiter::most);  // one participant: no more than that
+        CHECK(std::abs(on.left[2100] - l[2100] / 4) < 1e-6f);
+    }
+    // 16 participants at twice full scale: more than the limiter takes, so the cut is the last word.
+    {
+        Rig rig;
+        rig.core.setLimiter(true);
+        std::array<float, 256> x;
+        x.fill(3.0f);
+        std::array<SourceBlock, 16> all{};
+        for (auto& s : all) s = {rig.core.registerMono(1.0f), x.data(), 256, true};
+        const auto r = rig.push({all.data(), all.size()}, 256, rig.recover());
+        CHECK(r.clampedSamples > 0 && r.mixPeak == 32.0f && rig.left[255] == outputCeiling);
+    }
+    // A loud moment, then a mix just below the ceiling: that is left alone again, not kept a little down.
+    // Held 30 ms, then two thirds of the way back within 100, at any rate.
+    for (const unsigned rate : {44100u, 48000u, 96000u, 192000u}) {
+        Rig rig({}, rate);
+        rig.core.setLimiter(true);
+        const auto id = rig.core.registerMono(1.0f);
+        std::array<float, 256> high, low;
+        high.fill(1.0f);
+        low.fill(0.48f);
+        const SourceBlock over{id, high.data(), 256, true}, under{id, low.data(), 256, true};
+        CHECK(rig.push({&over, 1}, 256, rig.recover()).reducedFrames > 0);
+        std::vector<float> y;
+        while (y.size() < 2 * rate) {
+            CHECK(rig.push({&under, 1}, 256).status == BlockStatus::rendered);
+            y.insert(y.end(), rig.left.begin(), rig.left.begin() + 256);
+        }
+        const auto gain = [&](double ms) { return y[std::size_t(ms * rate / 1000)] / 0.48f; };
+        CHECK(std::abs(gain(29) - 0.5f) < 1e-5f && gain(31) > 0.5f && std::abs(gain(130) - 0.816f) < 0.01f && y.back() == 0.48f);
+    }
+    // Concealment beside another who plays: not louder either.
+    {
+        Rig rig;
+        rig.core.setLimiter(true);
+        std::array<float, 1024> high, low;
+        high.fill(1.0f);
+        low.fill(0.125f);
+        const auto a = rig.core.registerMono(1.0f), b = rig.core.registerMono(1.0f);
+        const SourceBlock start[]{{a, high.data(), 1024, true}, {b, low.data(), 1024, true}}, on[]{{a, low.data(), 1024, true}, {b, low.data(), 1024, true}},
+            lost[]{{a, low.data(), 1024, true}, {b, low.data(), 1024, false, 1024}};
+        CHECK(rig.push({start, 2}, 1024, rig.recover()).status == BlockStatus::rendered);
+        for (int i = 0; i < 3; ++i) CHECK(rig.push({on, 2}, 1024).status == BlockStatus::rendered);
+        const float last = rig.left[1023];
+        CHECK(last < 0.25f && rig.push({lost, 2}, 1024).status == BlockStatus::rendered && rig.left[0] == last && rig.left[1023] == last);
+        CHECK(rig.push({on, 2}, 1024).status == BlockStatus::rendered && rig.left[1023] > last);
     }
     // Every Recover starts anew; concealment in a held output is not louder than what was heard.
     {

@@ -198,8 +198,7 @@ public:
         number_ = position_ = 0;
         delivering_ = false;
         held_.store(false, std::memory_order_relaxed);
-        peakNow_ = peakBefore_ = 0.f;
-        peakFrames_ = 0;
+        clearLevel();
         mixPeak_.store(0.f, std::memory_order_relaxed);
         starts_ = 0;
         if (feed_.reset) feed_.reset(feed_.data);
@@ -563,6 +562,7 @@ private:
         deliveredAt_.store(entry);
         delivered_.store(device_.checkedRevision());
         handedOff_.fetch_add(1);
+        if (!delivering_) clearLevel();  // what was heard before a Stop or a lock is no advice any more
         delivering_ = true;
         const bool held = receipt.render == BlockStatus::held;
         if (held) {
@@ -575,6 +575,10 @@ private:
     }
 
     // BL-049 (measurement only, driver thread).
+    void clearLevel() noexcept {
+        peakNow_ = peakBefore_ = 0.f;
+        peakFrames_ = 0;
+    }
     void noteLevel(const BlockReport& r, std::size_t n) noexcept {
         if (r.overFrames) overFrames_.fetch_add(r.overFrames, std::memory_order_relaxed);
         if (r.reducedFrames) reducedFrames_.fetch_add(r.reducedFrames, std::memory_order_relaxed);

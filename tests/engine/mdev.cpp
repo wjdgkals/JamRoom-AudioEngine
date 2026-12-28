@@ -9258,8 +9258,9 @@ int main(int argc, char** argv) {
             const auto [turned, turnedDb] = go(1, true, false);
             // What is left of the output after the best gain, a straight line over each 10 ms.
             double peak = 0;
+            const auto& x = ref->p[0].dev->left;
             const auto wrong = [&](const Sim& s) {
-                const auto &x = ref->p[0].dev->left, &y = s.p[0].dev->left;
+                const auto &y = s.p[0].dev->left;
                 double e = 0, all = 0;
                 for (U b = sec(10); b + 480 <= sec(17); b += 480) {
                     double a00 = 0, a01 = 0, a11 = 0, b0 = 0, b1 = 0, g = 0, h = 0;
@@ -9286,14 +9287,14 @@ int main(int argc, char** argv) {
             expect(std::fabs(cutDb - over) < 0.2 && std::fabs(turnedDb - over) < 0.2, n + "the summary says by how much");
             for (const auto* s : {cut.get(), turned.get()}) expect(s->p[0].dev->overCeiling == 0 && s->p[0].dev->nonFinite == 0, n + "within the ceiling");
             // Beside a hold, concealment and lost packets: the same interruptions, no other silence, no louder.
-            const auto [x, xDb] = go(1, false, true);
-            const auto [y, yDb] = go(1, true, true);
-            const auto &l = x->p[0].dev->left, &r = y->p[0].dev->left;
+            const auto [plain, xDb] = go(1, false, true);
+            const auto [soft, yDb] = go(1, true, true);
+            const auto &l = plain->p[0].dev->left, &r = soft->p[0].dev->left;
             U apart = 0, louder = 0;
             for (U i = sec(10); i < sec(17); ++i) { apart += (l[i] == 0) != (r[i] == 0); louder += std::fabs(r[i]) > std::fabs(l[i]) + 1e-7f; }
-            const auto &p0 = x->p[0].eng->peerStats(0), &p1 = y->p[0].eng->peerStats(0);
-            expect(p0.gaps > 0 && p0.gaps == p1.gaps && p0.framesZeroed > 0 && p0.framesZeroed == p1.framesZeroed && p0.framesConcealed == p1.framesConcealed && x->p[0].own.outages.size() == y->p[0].own.outages.size(), n + "a bad line: the same interruptions");
-            expect(apart == 0 && louder == 0 && y->p[0].dev->overCeiling == 0 && xDb > 5 && yDb > 5, n + "a bad line: silent when it was, never louder than cut");
+            const auto &p0 = plain->p[0].eng->peerStats(0), &p1 = soft->p[0].eng->peerStats(0);
+            expect(p0.gaps > 0 && p0.gaps == p1.gaps && p0.framesZeroed > 0 && p0.framesZeroed == p1.framesZeroed && p0.framesConcealed == p1.framesConcealed && plain->p[0].own.outages.size() == soft->p[0].own.outages.size(), n + "a bad line: the same interruptions");
+            expect(apart == 0 && louder == 0 && soft->p[0].dev->overCeiling == 0 && xDb > 5 && yDb > 5, n + "a bad line: silent when it was, never louder than cut");
         };
     // Research, not in CTest: B block. What each part of it does.
     tests["candidate-parts"] = [candidateRun] {

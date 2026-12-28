@@ -182,6 +182,8 @@ void locked() {
     f.a = f.b = 1.f;
     f.pump(128);
     REQUIRE(f.left[0] == outputCeiling && f.right[0] == outputCeiling);
+    // BL-049: 0.5 + 1 is 1.5; counted, and told until it stops being so.
+    REQUIRE(f.session.mixPeak() == 1.5f && f.session.overFrames() >= 128 && f.session.reducedFrames() == 0);
     REQUIRE(f.session.stop(f.session.authority()));
     f.pump(128);
     REQUIRE(f.silent(128));
@@ -196,7 +198,9 @@ void locked() {
     }
     f.pump(128);
     REQUIRE(f.silent(128));
+    f.a = f.b = .125f;
     f.recover();
+    REQUIRE(f.session.mixPeak() < outputCeiling);  // not of before the Stop
     std::printf("handed_off=%llu silenced=%llu\n",
                 static_cast<unsigned long long>(f.session.handedOff()),
                 static_cast<unsigned long long>(f.session.silenced()));

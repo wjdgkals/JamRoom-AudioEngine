@@ -89,6 +89,9 @@ class OutputLimiter {
 public:
     static constexpr double holdSec = 0.030;    // a period of 33 Hz: no wavering within a bass note
     static constexpr double releaseSec = 0.100;
+    // What one participant may put in (full scale is 1; a resampler goes a little over).
+    // Its samples are the peer's: without this, one that is no sound could keep everybody at `least`.
+    static constexpr float most = 2.0f;
     static constexpr double least = 1.0 / 16;   // -24 dB: 8 participants at full scale
     void prepare(unsigned rate) noexcept;
     void reset() noexcept { gain_ = 1.0; left_ = 0; }
@@ -98,8 +101,8 @@ public:
         if (level > outputCeiling) {
             gain_ = std::max(least, double(outputCeiling) / peak * (1.0 - 1e-9));
             left_ = hold_;
-        } else if (level >= 0.9 * outputCeiling) {
-            left_ = hold_;  // as loud as before: coming up now would only have to be undone
+        } else if (peak > outputCeiling && level >= 0.9 * outputCeiling) {
+            left_ = hold_;  // still too loud: coming up now would only have to be undone
         } else if (still || gain_ == 1.0) {
         } else if (left_) {
             --left_;
