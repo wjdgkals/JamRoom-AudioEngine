@@ -133,17 +133,19 @@ if (Invoke-Logged $cmake (@('--build', $build, '--config', 'Release', '--paralle
 $out = Join-Path $root 'out\JamRoomTest'
 New-Item -ItemType Directory -Force $out | Out-Null
 $from = @{
-    'p2win.exe'    = Join-Path $build 'p2win_artefacts\Release\JamRoom AudioEngine P2.exe'  # the name of the JUCE console app
+    'p2win.exe'    = Join-Path $build 'p2win_artefacts\Release\p2win.exe'
     'p2pair.exe'   = Join-Path $build 'Release\p2pair.exe'
     'p2bridge.exe' = Join-Path $build 'Release\p2bridge.exe'
     'p2rec.exe'    = Join-Path $build 'Release\p2rec.exe'
 }
+$built = Join-Path $build 'jamroom_bridge_artefacts\Release\VST3\JamRoom Bridge.vst3'
+foreach ($p in @($from.Values) + $built) { if (-not (Test-Path -LiteralPath $p)) { Stop-Build "$p was not made" "see $log" } }
 try {
     foreach ($f in $from.Keys) { Copy-Item -LiteralPath $from[$f] -Destination (Join-Path $out $f) -Force }
     # Inside the folder of the plugin: Copy-Item would otherwise nest a second one in it.
     $plugin = Join-Path $out 'JamRoom Bridge.vst3'
     New-Item -ItemType Directory -Force $plugin | Out-Null
-    Copy-Item -Path (Join-Path $build 'jamroom_bridge_artefacts\Release\VST3\JamRoom Bridge.vst3\*') -Destination $plugin -Recurse -Force
+    Copy-Item -Path (Join-Path $built '*') -Destination $plugin -Recurse -Force
 } catch {
     Stop-Build "copying to out\JamRoomTest: $($_.Exception.Message)" 'close p2win, p2pair, p2bridge and the DAW, then run this again'
 }

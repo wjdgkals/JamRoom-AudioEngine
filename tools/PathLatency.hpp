@@ -376,7 +376,7 @@ private:
                 if (f.isDue && double(now) > f.dueAt + double(farthestUs) + length) {
                     f.isDue = false;
                     const bool open = f.open;
-                    const auto ms = search(tap_, f.due, f.dueAt, f.unsure + double(marginUs), double(farthestUs) + length, sounding > open ? sounding - open : 0);
+                    const auto ms = search(tap_, f.due, f.dueAt, f.unsure + double(marginUs), double(farthestUs) + length, sounding - std::min(sounding, open ? 1u : 0u));
                     std::lock_guard<std::mutex> g(m_);
                     f.r.heardTried += f.open;  // locked meanwhile: nothing was to be found
                     if (ms) { f.r.heard.ms.push_back(*ms); f.r.unsureMs = std::max(f.r.unsureMs, f.unsure / 1000); }

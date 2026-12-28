@@ -43,7 +43,7 @@ ctest --test-dir build-asio -C Release -R "^(control_|core_|session_|timeline_|b
 ```
 
 - `asio_compat.py`는 "retyped 7 declarations (9 IASIO calls) and 3 callbacks"를 출력해야 한다.
-- 실행 파일: `build-asio\p2win_artefacts\Release\JamRoom AudioEngine P2.exe`. 아래에서는 `p2win`이라고 부른다(따옴표로 감싸 실행).
+- 실행 파일: `build-asio\p2win_artefacts\Release\p2win.exe`. 아래에서는 `p2win`이라고 부른다.
 - 빌드나 시험이 실패하면 오류 전문을 저장하고 멈춘다(기록: F0).
 
 ## 3. 장치 확인 (소리 나지 않음)

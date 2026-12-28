@@ -86,10 +86,10 @@ p2win pair --allow-network-and-recover peer=127.0.0.1 port=47800 peer_port=47810
 
 **주소.** 같은 공유기면 `ipconfig`의 IPv4 주소를 쓴다. 인터넷이면 두 사람이 같은 VPN에 들어가 VPN이 준 IPv4 주소를 쓴다(권장). 다른 방법은 `docs/PAIR_TEST_GUIDE_KO.md` 2절이다. 유선으로 연결한다. **첫 시험은 같은 공유기에서 하는 것이 가장 좋다.** 회선 문제와 엔진 문제를 가를 수 있다.
 
-두 사람이 같은 명령을 쓰고, `peer=`에는 **상대의** 주소를 적는다.
+두 사람이 같은 명령을 쓰고, `peer=`에는 **상대의** 주소를 적는다. 로그 이름은 한 사람이 `A`, 다른 사람이 `B`로 한다.
 
 ```bat
-p2win pair --allow-network-and-recover peer=<상대 IPv4> type=asio device="<장치 이름>" block=256 seconds=600 log=P1-me.log
+p2win pair --allow-network-and-recover peer=<상대 IPv4> type=asio device="<장치 이름>" block=256 seconds=600 log=P1-A.log
 ```
 
 1. Windows 방화벽이 물으면 "개인 네트워크"만 허용한다.
@@ -103,7 +103,7 @@ p2win pair --allow-network-and-recover peer=<상대 IPv4> type=asio device="<장
 3절을 통과하지 못했어도 로그를 보관하고 한 번은 해 본다. 버퍼를 128로 바꾸는 것 말고는 아무것도 바꾸지 않는다.
 
 ```bat
-p2win pair --allow-network-and-recover peer=<상대 IPv4> type=asio device="<장치 이름>" block=128 seconds=1200 log=P3-me.log
+p2win pair --allow-network-and-recover peer=<상대 IPv4> type=asio device="<장치 이름>" block=128 seconds=1200 log=P3-A.log
 ```
 
 `device_open` 줄의 `buffer=`가 128인지 본다. 다르면 제조사 제어판에서 바꾼다. 20분을 하는 이유는 두 컴퓨터의 시계 차이 때문에 몇 분 뒤에야 나타나는 문제를 보기 위해서다.
