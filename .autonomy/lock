@@ -1,5 +1,5 @@
-state=held
-holder=run-20261228-2257
-started=2026-12-28T22:58:07Z
-heartbeat=2026-12-29T00:09:46Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261228-2257 2026-12-29T00:09:49Z bridge test in virtual time; baseline comparison, APR-013 requested; Linux multi 52409779047 running
