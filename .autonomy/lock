@@ -1,5 +1,5 @@
-state=held
-holder=run-20261230-1858
-started=2026-12-30T18:57:58Z
-heartbeat=2026-12-30T19:30:10Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261230-1858 2026-12-30T19:30:13Z subproject build fixed (D-113), local 734/734; CI 52809359281 and 52819076208 still queued
