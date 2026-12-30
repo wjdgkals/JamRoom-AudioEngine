@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261230-1958 2026-12-30T20:43:58Z p2win takes driver messages (D-114), local 733/734 + realtime 26/26; CI 52809359281 and 52819076208 still queued
+state=held
+holder=run-20261230-2057
+started=2026-12-30T20:57:55Z
+heartbeat=2026-12-30T20:57:55Z
+note=-
