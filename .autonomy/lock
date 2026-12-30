@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261230-1757 2026-12-30T18:35:34Z candidate multi: Linux pass, Windows F; same-runner comparison 52809359281 running
+state=held
+holder=run-20261230-1858
+started=2026-12-30T18:57:58Z
+heartbeat=2026-12-30T18:57:58Z
+note=-
