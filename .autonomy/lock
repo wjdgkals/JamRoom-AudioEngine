@@ -1,5 +1,5 @@
-state=held
-holder=run-20261230-2157
-started=2026-12-30T21:57:51Z
-heartbeat=2026-12-30T22:41:44Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261230-2157 2026-12-30T22:42:18Z analysis after a test (D-116), local 742/742 + realtime 26/26; CI 52809359281 and 52819076208 in progress since 22:26
