@@ -46,7 +46,7 @@ build/p2multi --allow-loopback-and-recover 4 24 fault=gap fault_ms=100   # 4.5.5
 | 합주 품질 평가 출력(BL-025) | `engine_playing_quality_*`, `engine_recovery_heard-*` | 3 + 3 | 없음 | `quality` 줄의 값을 정답을 아는 신호·집계, 그리고 엔진 출력 파형과 대조(`docs/QUALITY_BL025.md`) |
 | P2 다중 참가자 실시간 | `engine_multi_realtime` | 1 | 없음 | `p2multi` 4명 전체 메시, 20 s(4.5.5d) |
 | AOO 비교 벤치(4.5.5h) | `aoobench_legacy_2p`, `aoobench_official_2p`(`JAE_AOO_OFFICIAL=ON`일 때) | 1–2 | 없음 | 결정적 가상 시간, 2명 128/128, 클릭 전부 식별·공백 0·0 구간 0. 비교 계열은 `tools/aoobench/compare.py`, `docs/AOO_COMPARE_455H.md` |
-| JUCE 어댑터(Windows) | `juce_glue`, `juce_wasapi_list`, `juce_asio` | 3 | 없음(이름 열거만) | 스크립트 백엔드로 JuceBackend 연결 확인, WASAPI 이름 열거, ASIO 미포함 확인 |
+| JUCE 어댑터(Windows) | `juce_glue`, `juce_messages`, `juce_wasapi_list`, `juce_asio` | 4 | 없음(이름 열거만) | 스크립트 백엔드로 JuceBackend 연결 확인, WASAPI 이름 열거, ASIO 미포함 확인 |
 
 실제 장치가 필요한 시험(WASAPI·ASIO 열기, 물리 출력, 실제 장치 시계, 음향 지연)은 CI 대상이 아니다. 절차는 `docs/PC_TEST_GUIDE.md`에 있다.
 
@@ -345,6 +345,7 @@ CI의 상세 지연 표본을 볼 수 없어 이 작업 환경(Linux, CPU 할당
 - 플러그인 바이너리: pluginval 엄격도 10 SUCCESS(본체 없음 / 본체 동작 중), 시험 호스트 2 프로세스 단계 통과(Linux 로컬, Linux CI, Windows CI).
 - Windows CI: 첫 실행에서 본체가 15.6 ms 틱으로 깨어나는 결함을 찾아 고쳤다(고해상도 타이머, 실시간 시험 판정 강화). 수정 후 깨어남 p50 약 0.5 ms, 언더런 0, `p2bridge` 벤치 6회 모두 통과(64 브릿지 포함, 각 1회).
 - mingw-w64 교차 빌드: `bridge_test`, `p2bridge` 링크 성공(Windows 공유 메모리 경로 컴파일 확인). 이 컨테이너의 Wine이 동작하지 않아 실행은 Windows CI에서 확인한다.
+  - **정정(2026-12-31):** Wine 9.0(`apt-get install wine64`)은 이 컨테이너에서도 동작한다. 실패 원인은 환경 변수였다. `env -i PATH=/usr/bin:/bin HOME=<빈 폴더> WINEPREFIX=<새 폴더> /usr/lib/wine/wine64 <exe>`로 실행한다. JUCE를 쓰는 프로그램은 `Xvfb`와 `DISPLAY`도 필요하다(없으면 JUCE의 숨은 창이 만들어지지 않는다). Windows 코드의 동작을 미리 보는 용도이며, MSVC 빌드와 실제 Windows의 확인을 대신하지 않는다.
 - BL-002: `bridge_test`에 `underrun_cause`(언더런 원인 분류, `docs/VST3_BRIDGE_IO.md` 9.6절)를 추가했다. 일반·ASan/UBSan·TSan 통과.
 - 4.5.5j.1: `bridge_test`에 `time_axis`(DAW 시각 축, 미래·과거 시각 거부, 실제 마감 초과 집계)와 `realtime_128_event`, `realtime_128_hybrid`를 추가했다. 폴링과 하이브리드는 DAW 신호 0을 판정한다. `session_handoff`, `session_final_gate`는 마감 잠금 집계를 판정한다. 일반·ASan/UBSan·TSan에서 통과했고 pluginval(엄격도 10)도 SUCCESS였다. 엔진 경유 30 s/120 s 비교는 `docs/VST3_BRIDGE_IO.md` 9.5절에 있다.
 

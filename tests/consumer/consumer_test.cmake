@@ -12,7 +12,8 @@ function(step name)
     endif()
 endfunction()
 step(configure "${CMAKE_COMMAND}" -S "${ROOT}/tests/consumer" -B "${DIR}" -G "${GENERATOR}" ${platform}
-    -DCMAKE_BUILD_TYPE=Release "-DJAE_ROOT=${ROOT}" "-DJAE_SONOBUS_SOURCE=${SONOBUS}")
+    -DCMAKE_BUILD_TYPE=Release "-DJAE_ROOT=${ROOT}" "-DJAE_SONOBUS_SOURCE=${SONOBUS}"
+    "-DJAE_ASIO=${ASIO}" "-DJAE_ASIO_SDK=${SDK}")
 step(build "${CMAKE_COMMAND}" --build "${DIR}" --config Release --target consumer)
 find_program(exe consumer PATHS "${DIR}" "${DIR}/Release" NO_DEFAULT_PATH)
 if(NOT exe)

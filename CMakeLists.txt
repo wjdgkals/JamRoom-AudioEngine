@@ -259,8 +259,9 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     if(NOT JAE_SANITIZE)
         add_test(NAME consumer_build COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR} -DSONOBUS=${JAE_SONOBUS_DIR}
             -DDIR=${CMAKE_CURRENT_BINARY_DIR}/consumer -DGENERATOR=${CMAKE_GENERATOR} -DPLATFORM=${CMAKE_GENERATOR_PLATFORM}
+            -DASIO=${JAE_ASIO} -DSDK=${JAE_ASIO_SDK}
             -P ${PROJECT_SOURCE_DIR}/tests/consumer/consumer_test.cmake)
-        set_tests_properties(consumer_build PROPERTIES TIMEOUT 600 LABELS engine)
+        set_tests_properties(consumer_build PROPERTIES TIMEOUT 1200 LABELS engine)  # Windows: builds JUCE too
     endif()
     # Stage 4.5.5e: per-participant faults, resync and concealment (docs/RECOVERY_455E.md).
     foreach(s gap1 gap2 gap5 gap10 gap50ms gap100ms gap500ms gap3s conceal1 conceal10 conceal500ms conceal-shape loss5
@@ -571,34 +572,37 @@ if(JAE_WINDOWS_DEVICE)
     if(JAE_ASIO AND (NOT EXISTS "${JAE_ASIO_SDK}/common/iasiodrv.h" OR NOT EXISTS "${JAE_ASIO_SDK}/common/asiosys.h"))
         message(FATAL_ERROR "JAE_ASIO_SDK must be the official SDK root with common/ headers")
     endif()
-    add_subdirectory("${JAE_JUCE_DIR}" juce EXCLUDE_FROM_ALL)
+    if(NOT TARGET juce::juce_audio_devices)  # an app that has its own JUCE keeps it
+        add_subdirectory("${JAE_JUCE_DIR}" juce EXCLUDE_FROM_ALL)
+    endif()
     set(jae_juce_added ON)
-    set(jae_juce_defs JUCE_WASAPI=1 JUCE_DIRECTSOUND=0 JUCE_ASIO=$<BOOL:${JAE_ASIO}> JUCE_ALSA=0 JUCE_JACK=0
-        JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
 
-    juce_add_console_app(device_juce PRODUCT_NAME "JamRoom AudioEngine JUCE adapter test")
-    target_sources(device_juce PRIVATE tests/device/juce_test.cpp)
-    target_compile_definitions(device_juce PRIVATE ${jae_juce_defs})
-    target_link_libraries(device_juce PRIVATE jae_device juce::juce_audio_devices)
+    # The real device (platform/windows/device/JuceWasapi.hpp) for any program:
+    # these tools and an app (docs/INTEGRATION.md). JUCE's modules compile in
+    # the target that links this.
+    add_library(jae_juce_device INTERFACE)
+    target_link_libraries(jae_juce_device INTERFACE jae_device juce::juce_audio_devices)
+    target_compile_definitions(jae_juce_device INTERFACE JUCE_WASAPI=1 JUCE_DIRECTSOUND=0
+        JUCE_ASIO=$<BOOL:${JAE_ASIO}> JUCE_ALSA=0 JUCE_JACK=0 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+    if(JAE_ASIO)
+        target_include_directories(jae_juce_device INTERFACE "${JAE_ASIO_SDK}/common")
+    endif()
+
     if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
+        juce_add_console_app(device_juce PRODUCT_NAME "JamRoom AudioEngine JUCE adapter test")
+        target_sources(device_juce PRIVATE tests/device/juce_test.cpp)
+        target_link_libraries(device_juce PRIVATE jae_juce_device)
         add_test(NAME juce_glue COMMAND device_juce glue)
+        add_test(NAME juce_messages COMMAND device_juce messages)
         add_test(NAME juce_wasapi_list COMMAND device_juce wasapi_list)
         add_test(NAME juce_asio COMMAND device_juce asio)
-        set_tests_properties(juce_glue juce_wasapi_list juce_asio PROPERTIES LABELS windows-juce)
+        set_tests_properties(juce_glue juce_messages juce_wasapi_list juce_asio PROPERTIES LABELS windows-juce TIMEOUT 120)
     endif()
 
     if(JAE_BUILD_TOOLS)
         juce_add_console_app(p2win PRODUCT_NAME "JamRoom AudioEngine P2")
         target_sources(p2win PRIVATE tools/p2win/p2win.cpp)
-        target_compile_definitions(p2win PRIVATE ${jae_juce_defs})
-        target_link_libraries(p2win PRIVATE jae_engine jae_bridge juce::juce_audio_devices winmm avrt)
-    endif()
-    if(JAE_ASIO)
-        foreach(t device_juce p2win)
-            if(TARGET ${t})
-                target_include_directories(${t} PRIVATE "${JAE_ASIO_SDK}/common")
-            endif()
-        endforeach()
+        target_link_libraries(p2win PRIVATE jae_engine jae_bridge jae_juce_device winmm avrt)
     endif()
 endif()
 

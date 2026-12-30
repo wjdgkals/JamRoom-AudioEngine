@@ -18,8 +18,8 @@ target_link_libraries(my_target PRIVATE jae_engine)   # 또는 jamroom_audio_cor
 
 - **빌드 설정(2026-12-31).** 엔진 헤더에 필요한 C++17과 `NOMINMAX`(Windows)는 타깃을 연결하면 따라온다. MSVC 런타임(`CMAKE_MSVC_RUNTIME_LIBRARY`, `/MT`·`/MD`)은 앱이 정한 것을 엔진도 쓴다. `add_subdirectory` **앞에서** 정한다. 이 저장소를 단독으로 빌드할 때만 정적 런타임(`/MT`)이다.
 - **Release로 빌드한다.** `CMAKE_BUILD_TYPE`을 정하지 않으면(Linux 등) 엔진도 최적화 없이 만들어진다.
-- Windows에서 `JAE_WINDOWS_DEVICE`는 기본으로 켜져 있고 고정된 JUCE를 함께 추가한다. 앱이 JUCE를 이미 추가했다면 타깃 이름이 겹치므로 `OFF`로 둔다. 그러면 장치 어댑터(`JuceWasapi.hpp`)는 앱의 JUCE로 컴파일해야 하며, 이 조합은 시험하지 않았다.
-- 위 방법 그대로 만든 외부 프로젝트가 `tests/consumer`에 있고 시험 `consumer_build`가 매번 빌드하고 실행한다(가상 장치, 소리 없음).
+- Windows에서 `JAE_WINDOWS_DEVICE`는 기본으로 켜져 있다. 실제 장치를 쓰려면 `jae_juce_device` 타깃도 연결한다(아래 "실제 장치"). 앱이 JUCE를 이미 추가했다면(`juce::juce_audio_devices` 타깃이 있으면) 그것을 쓰고, 없으면 고정된 JUCE 7.0.8을 추가한다. 앱의 JUCE는 `add_subdirectory` **앞에서** 추가한다. 7.0.8이 아닌 버전은 시험하지 않았다.
+- 위 방법 그대로 만든 외부 프로젝트가 `tests/consumer`에 있고 시험 `consumer_build`가 매번 빌드하고 실행한다(가상 장치, 소리 없음. Windows에서는 `jae_juce_device`도 연결하고 장치 이름만 읽는다).
 - 엔진 변경은 이 저장소에서만 한다. 사용하는 쪽은 submodule 커밋만 올리고, 올린 커밋의 CI 결과를 함께 기록한다.
 - 사용하는 쪽에서 엔진 파일을 고치지 않는다. 필요한 변경은 이 저장소에 먼저 반영한다.
 - 공개 범위: 공개 저장소의 커밋을 비공개 저장소가 참조할 수 있다. 반대 방향(공개 저장소가 비공개 코드를 참조)은 하지 않는다.
@@ -38,6 +38,36 @@ target_link_libraries(my_target PRIVATE jae_engine)   # 또는 jamroom_audio_cor
 7. **끝.** `close()`를 부른다. 장치 설정을 바꿀 때도 `close()` 뒤 새 요청으로 `open()`, `start()`를 부른다. 같은 설정으로 다시 열 때는 `restart()`를 부른다.
 
 **앱이 스스로 Recover하지 않는다.** 출력을 여는 것은 사용자의 명시적인 동작뿐이다(`ACCEPTANCE.md` S1·S2). 아래의 `action`은 화면에 보일 안내이며 자동으로 실행할 명령이 아니다.
+
+### 실제 장치: `JuceBackend` (Windows, 2026-12-31)
+
+`P2Engine`의 첫 인자인 "장치"는 ASIO·WASAPI에서 `JuceBackend`이고, DAW에서는 `HostBackend`다. 엔진보다 먼저 만들고 나중에 없앤다.
+
+```cmake
+target_link_libraries(my_target PRIVATE jae_engine jae_juce_device)
+```
+
+```cpp
+#include "JuceWasapi.hpp"
+using namespace jamroom::audio::windows_lab;
+
+// 모두 소유자 스레드에서
+juce::ScopedJuceInitialiser_GUI juceInit;      // 이 스레드가 JUCE의 메시지 스레드가 된다
+JuceBackend device(makeAsio());                // 보조: makeWasapi(WasapiMode::exclusive)
+if (!device.available()) return;               // ASIO 없이 만든 프로그램
+// ... EngineHost, P2Engine(device, ...), open(), start()
+for (;;) {                                     // 100 ms보다 자주
+    engine.heartbeat();
+    pumpMessages();                            // 빠뜨리면 장치가 바뀐 것을 모른다
+    engine.service();
+    // reap(), poll(), summary() ...
+}
+```
+
+- **`pumpMessages()`를 빠뜨리지 않는다.** 드라이버가 버퍼나 샘플레이트를 바꿨다는 알림(ASIO), 장치가 없어졌다는 알림(WASAPI)은 이 스레드의 Windows 메시지로 온다. 처리하지 않으면 엔진은 결함을 모르고 출력을 열어 둔다. 앱이 이 스레드에서 JUCE나 Windows의 메시지 루프를 이미 돌리면 부를 필요가 없다. 우리 시험 도구 `p2win`에 이 결함이 있었다(D-114).
+- 알림을 받으면 출력이 잠기고 `summary()`가 `fault`와 `reopen`을 말한다. 자동으로 다시 열리지 않는다.
+- **소유자 스레드는 JUCE 메시지 스레드와 같아야 한다.** 화면을 그리는 스레드와 나누려면(아래 "화면이 느려져도") 소유자 스레드에서 JUCE를 초기화한다. **앱의 화면도 JUCE이면 메시지 스레드가 하나라 나눌 수 없다.** 그때는 화면이 0.25초 멈추면 송신이 꺼지고 1초 멈추면 출력이 잠긴다. 화면 작업을 짧게 하거나 엔진을 별도 프로세스에 둔다.
+- ASIO를 넣으려면 `JAE_ASIO=ON`, `JAE_ASIO_SDK`, 그리고 `tools/asio/asio_compat.py`로 고친 SonoBus 사본(`JAE_SONOBUS_SOURCE`)이 필요하다. 순서는 `tools/windows/build.ps1`에 있다. 앱의 JUCE로 ASIO를 만드는 조합은 시험하지 않았다.
 
 ### 작업 스레드 준비: `EngineHost` (Windows에서 필수)
 
@@ -123,6 +153,7 @@ engine.setThreadInit(EngineHost::threadInit); // start() 전에
 |---|---|---|
 | 초기화와 종료 | `EngineHost`, `P2Engine`, `open`·`start`·`close` | — |
 | 장치 목록과 선택 | 출력은 `session().list()`, 입력은 `session().listInputs()`(ASIO는 둘이 같은 드라이버 목록). 요청은 `DeviceRequest` | — |
+| 실제 장치 객체와 장치 변경 알림 | `jae_juce_device`, `JuceBackend`, `pumpMessages()` | — |
 | 장치 재연결 | `summary().action == reopen` → `open()`이나 `restart()` → 사용자의 Recover | — |
 | 참가자 추가·제거, 연결 상태 | `addRemote`, `removePeer`, `reap`, `peers[].sound`·`stream` | 주소 교환과 인증은 앱의 연결 방식과 함께(엔진 밖) |
 | 참가자별 음량, 팬, 음소거 | `submitMix`(`gain`, `pan`, `mute`) | — |
@@ -133,7 +164,7 @@ engine.setThreadInit(EngineHost::threadInit); // start() 전에
 | 복구와 오류 처리 | `output`, `why`, `fault`, `action`, `takeOutage()` | — |
 | 화면과 소리의 독립 | 장치 콜백과 송수신 작업자는 앱의 스레드를 기다리지 않음 | 아래 규칙을 앱이 지켜야 함 |
 
-**화면이 느려져도 소리가 끊기지 않으려면** `heartbeat()`를 부르는 소유자 스레드를 화면을 그리는 스레드와 **따로** 둔다. 화면 스레드에서 부르면, 화면이 0.25초 멈출 때 송신이 꺼지고 1초 멈출 때 출력이 잠긴다. 이것은 앱이 죽었을 때를 위한 안전장치이므로 시간을 늘려 피하지 않는다. 화면 스레드는 요약의 사본을 읽고 명령을 넘기기만 한다.
+**화면이 느려져도 소리가 끊기지 않으려면** `heartbeat()`를 부르는 소유자 스레드를 화면을 그리는 스레드와 **따로** 둔다(앱의 화면이 JUCE이면 나눌 수 없다. 위 "실제 장치"). 화면 스레드에서 부르면, 화면이 0.25초 멈출 때 송신이 꺼지고 1초 멈출 때 출력이 잠긴다. 이것은 앱이 죽었을 때를 위한 안전장치이므로 시간을 늘려 피하지 않는다. 화면 스레드는 요약의 사본을 읽고 명령을 넘기기만 한다.
 
 입력 목록, 출력 레벨, 참가자별 레벨은 BL-023에서 채웠다(2026-12-28). 값은 콜백이 원자 변수로 남기고 앱이 읽는다. 남은 빈칸은 전체 지연(시험 도구에만 있음)과 엔진 밖의 연결 방식이다. 전체 지연을 재려면 상대와 시험 소리를 주고받아야 하므로 요약에 넣지 않는다.
 

@@ -204,6 +204,7 @@ int runPair(int argc, char** argv) {
     pair::Host host;
     host.sleeper = EngineHost::sleeper();
     host.threadInit = EngineHost::threadInit;
+    host.messages = wl::pumpMessages;
     host.command = [] { return key.exchange(0); };
     host.deviceIsFree = [] { return !jamroom::bridge::bridgePluginActive(); };
     host.latency = [&] { return std::pair{dev.inputLatency(), dev.outputLatency()}; };
@@ -357,6 +358,7 @@ int main(int argc, char** argv) {
         if (t >= seconds) break;
         A.heartbeat();
         B.heartbeat();
+        wl::pumpMessages();  // a changed buffer or rate, a device that went away
         const auto st = A.service();
         B.service();
         if (const auto w = silence::callbackText(A, A.summary()); !w.empty() && w != tooLong) log.line("P2WIN t=%.1f %s\n", t, (tooLong = w).c_str());

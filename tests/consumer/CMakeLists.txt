@@ -7,8 +7,11 @@ project(JaeConsumer LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 14)  # MSVC's default, and older than the engine's
 
 set(JAE_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
-set(JAE_WINDOWS_DEVICE OFF CACHE BOOL "" FORCE)  # no JUCE here
 add_subdirectory("${JAE_ROOT}" jae EXCLUDE_FROM_ALL)
 
 add_executable(consumer main.cpp)
 target_link_libraries(consumer PRIVATE jae_engine)
+if(TARGET jae_juce_device)  # Windows: the real device, too
+    target_link_libraries(consumer PRIVATE jae_juce_device)
+    target_compile_definitions(consumer PRIVATE CONSUMER_REAL_DEVICE)
+endif()

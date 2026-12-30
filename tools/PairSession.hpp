@@ -233,6 +233,7 @@ struct Host {
     MonotonicClock clock{nullptr, steadyUs};
     Sleeper sleeper{nullptr, steadySleep};
     int (*threadInit)(){};
+    std::function<void()> messages;       // every turn: what the driver tells its owner (p2win: pumpMessages())
     std::function<char()> command;        // the operator's next key, 0: none
     std::function<char(const P2Engine&)> script;  // p2pair's virtual device only: keys without an operator
     std::function<bool()> deviceIsFree;   // false: another program owns the device (checked before every open)
@@ -510,6 +511,7 @@ inline Verdict run(DeviceBackend& device, const DeviceRequest& request, const Op
             }
         }
         if (broken) break;
+        if (host.messages) host.messages();
         const auto state = e.service();
         // Said when it happens: the next status line may come after a restart.
         if (const bool f = state == DeviceState::faulted; f != faulted) {

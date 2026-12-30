@@ -118,7 +118,10 @@ struct Side {
                 next = now + 500000;
                 return 'r';
             };
+            unsigned told = 0;
+            h.messages = [&told] { ++told; };
             v = pair::run(dev, {"virtual", 48000, 0, 0, 1, 0, ""}, o, h, log);
+            expect(!v.ran || told > 10, "the driver's messages are taken in every turn");
         }
         std::ifstream f(path);
         text.assign(std::istreambuf_iterator<char>(f), {});

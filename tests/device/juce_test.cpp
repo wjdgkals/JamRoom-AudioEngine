@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Stage 4.4.1 JUCE glue without hardware. "glue" drives JuceBackend through a
 // fake juce::AudioIODeviceType. "wasapi_list" only scans WASAPI endpoint names;
-// it never creates, opens or starts a device.
+// it never creates, opens or starts a device. "messages": what a driver tells
+// JUCE reaches the session only through the owner's pumpMessages().
 #include "JuceWasapi.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
+#include <thread>
 
 using namespace jamroom::audio;
 using namespace jamroom::audio::windows_lab;
@@ -224,6 +226,59 @@ void glue() {
     std::printf("juce_glue=ok wasapi_shared_order=aboutToStart,callback,stopped\n");
 }
 
+// As juce_ASIO_windows.cpp: the driver asks for a reset on a thread of its own
+// (a changed buffer or rate), a timer of JUCE then reopens the device.
+struct AsioReset final : juce::Timer {
+    explicit AsioReset(Fake& f) : device(f) {}
+    ~AsioReset() override { stopTimer(); }
+    void timerCallback() override {
+        stopTimer();
+        auto* cb = device.callback;
+        const auto outs = device.activeOuts;
+        device.close();
+        device.open({}, outs, 48000, 256);
+        if (cb) device.start(cb);
+    }
+    Fake& device;
+};
+// As juce_WASAPI_windows.cpp: the device's thread ends and says so.
+struct WasapiEnd final : juce::AsyncUpdater {
+    explicit WasapiEnd(Fake& f) : device(f) {}
+    ~WasapiEnd() override { cancelPendingUpdate(); }
+    void handleAsyncUpdate() override { device.stop(); }
+    Fake& device;
+};
+
+template <class Event, class Raise>
+void message(const char* name, Raise&& raise) {
+    Rig rig;
+    REQUIRE(rig.session.open({"Interface II", 48000, 128}) == OpenError::none);
+    rig.recover();
+    {
+        Event event(rig.device());
+        std::thread([&] { raise(event); }).join();
+        // An owner that only sleeps between its calls is never told.
+        for (int i = 0; i < 100; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        REQUIRE(rig.session.fault() == DeviceFault::none && rig.session.service() == DeviceState::open);
+        for (int i = 0; i < 5000 && rig.session.fault() == DeviceFault::none; ++i) {
+            pumpMessages();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        REQUIRE(rig.session.fault() == DeviceFault::stopped);
+    }
+    REQUIRE(rig.session.service() == DeviceState::faulted && !rig.script.device);  // locked until a new open and Recover
+    REQUIRE(rig.session.restart() == OpenError::none);
+    REQUIRE(rig.device().pump(128) && rig.device().silent(128));
+    rig.recover();
+    std::printf("juce_messages %s=ok\n", name);
+}
+
+int messages() {
+    message<AsioReset>("asio_reset", [](AsioReset& e) { e.startTimer(20); });
+    message<WasapiEnd>("wasapi_end", [](WasapiEnd& e) { e.triggerAsyncUpdate(); });
+    return 0;
+}
+
 // Optional ASIO: with an SDK build, scan registry names only and never create
 // a device (that would load a vendor driver). Without it, the type is absent
 // and an ASIO request fails without falling back to WASAPI or anything else.
@@ -269,6 +324,7 @@ int main(int argc, char** argv) {
     const std::string_view name(argv[1]);
     if (name == "glue") glue();
     else if (name == "wasapi_list") return wasapiList();
+    else if (name == "messages") return messages();
     else if (name == "asio") return asio();
     else return 2;
     return 0;

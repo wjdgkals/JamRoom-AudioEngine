@@ -154,7 +154,7 @@ p2win pair --allow-network-and-recover peer=<상대 IPv4> type=asio device="<장
 | `hint packets come from another address or port` | 공유기가 주소를 바꾼다. VPN을 쓴다 |
 | `recover refused` | 상대가 아직 답하지 않았다. `peer answers`를 기다린다 |
 | **장치** `error=device open` | 다른 프로그램이 장치를 쓰고 있다. 닫는다. 이름의 철자와 48 kHz 설정도 확인한다 |
-| `device_fault`, `device open but silent` | 드라이버가 멈췄다. `t`, 그다음 `r` |
+| `device_fault`, `device open but silent` | 드라이버가 멈췄거나, 시험 중에 버퍼·샘플레이트가 바뀌었거나, 장치가 빠졌다. `t`, 그다음 `r`. 시험 중에는 제조사 제어판을 바꾸지 않는다. 바꾸지 않았는데 연 직후마다 나오면 그것도 적는다 |
 | `error=daw_bridge_active` | DAW에서 JamRoom Bridge를 끈다 |
 | **파일** `log file exists already` | 앞 결과를 지우지 않으려고 멈춘 것이다. `log=`의 이름을 바꾼다 |
 
