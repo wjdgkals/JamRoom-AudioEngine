@@ -33,6 +33,7 @@ build/p2multi --allow-loopback-and-recover 4 24 fault=gap fault_ms=100   # 4.5.5
 | P2 가상 장시간 | `engine_clock_hour` | 1 | 없음 | 별도 `long` 라벨, 기본·새니타이저 CI 제외 |
 | P2 실시간 | `engine_loopback_realtime` | 1 | 없음 | 스레드 가상 장치 2개, 실제 AOO 루프백, 합성 PCM, 명시 Recover, 18 s |
 | 앱의 작업 스레드 준비(BL-045) | `engine_host_waits`, `engine_host_engine` | 2 | 없음 | `docs/INTEGRATION.md`대로 준비했을 때 깨는 시각의 늦음(기본 대기와 함께 잼, 중앙값 1 ms 미만), 두 작업 스레드의 MMCSS 등록(Windows), 출력은 잠긴 채 |
+| 앱이 엔진을 가져다 쓰는 빌드(BL-023) | `consumer_build` | 1 | 없음(새니타이저 빌드에서는 등록하지 않음) | `docs/INTEGRATION.md`대로 만든 외부 프로젝트(`tests/consumer`)의 구성, 빌드, 실행. 가상 장치, 출력은 잠긴 채 |
 | 3–4명, 끊긴 뒤 남는 지연(BL-046) | `engine_recovery_band-*`, `engine_recovery_goal-gap-*` | 7 | 없음 | 4명에게 여러 장애를 동시에, 한 명의 장애가 번지지 않는지, 빼는 중에 상대가 끊긴 뒤 지연이 돌아오는지(가상) |
 | 우선순위 표시(BL-052) | `engine_remote_priority` | 1 | 없음 | 끄면 표시 없음, 켜면 받은 패킷에 표시(Linux), 출력은 표본까지 같음, 대답이 없거나 거부하는 운영체제(`docs/PRIORITY_BL052.md`) |
 | 두 컴퓨터용 연결 결정적(BL-017) | `engine_remote_*` | 15 | 없음 | 주소로만 연결한 두 엔진: 한쪽이 늦게 시작, 껐다 다시 켬(잠금 유지, 명시적 Recover), 모르는 주소의 패킷, 포트·기본 루프백, 시계 차이 측정, 측정용 메시지 검사 |
