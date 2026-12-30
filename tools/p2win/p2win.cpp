@@ -421,7 +421,11 @@ int main(int argc, char** argv) {
     // virtual output, both on this machine's steady clock. From 1 s after the
     // first `r` to the end: a later s, t or b of the operator counts against it.
     measure::Summary m{};
-    if (judgeFrom && judgeFrom < judgeTo) {
+    // Only input=ident can be recognised at B: in anything else it would be
+    // searched for in vain, minutes for each minute played.
+    if (cfg.input != InputSource::ident) {
+        log.line("P2WIN e2e a->b not measured: input=%s has nothing to recognise (only input=ident has)\n", in.c_str());
+    } else if (judgeFrom && judgeFrom < judgeTo) {
         m = measure::analyse(trB.output, trB.log[trace::handoff], trA.log[trace::ring], 1001, amp, judgeFrom, judgeTo);
         log.line("%s", measure::text("P2WIN e2e a->b", m).c_str());
     } else log.line("P2WIN e2e a->b not measured: the output was never opened with r\n");

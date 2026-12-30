@@ -36,6 +36,7 @@ struct Summary {
     U latencyN{};
     U reacquired{};           // lag searched again after 8 unidentified blocks in a row
     U searches{};             // full lag searches made after a miss run (4.5.5j: may be capped by the caller)
+    U compared{};             // lags tried in full searches: what the analysis costs
 };
 
 // Host ns at frame `f` of a log of (t, firstFrame, frames) records, the record
@@ -81,9 +82,13 @@ inline Summary analyse(const tr::Pcm& outPcm, const tr::Log& handoff, const tr::
     if (!captured) return s;
     const auto search = [&](U at) {
         const U samples = std::min<U>(2048, end - at);
+        // Nothing but zeros (a locked output) is like nothing at any lag. The
+        // same answer at once, not after 0.15 s: there are 23 searches in each
+        // second of silence.
+        if (std::all_of(out + at, out + at + samples, [](float x) { return x == 0; })) return -1L;
         double best = 0.8;
         long found = -1;
-        for (long lag = 0; lag < maxLag && at >= U(lag); ++lag) {
+        for (long lag = 0; lag < maxLag && at >= U(lag); ++lag, ++s.compared) {
             const double r = corrAt(out, at, samples, seed, amp, lag);
             if (r > best) { best = r; found = lag; }
         }

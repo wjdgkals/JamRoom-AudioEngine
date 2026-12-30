@@ -75,6 +75,27 @@ int main(int argc, char** argv) {
         std::printf("reanchor far=%u/128 lag=%ld absent=%u\n", ident(fr.src[0]), fr.src[0].lagEnd - 128, ident(fr.src[1]));
         return !(posLost && sigFound && farFound);
     }
+    if (test == "locked") {
+        // The output is locked for 30 s of 40 (p2win: s, t or b, then r a while
+        // later). Every eighth silent block starts a search: it must not try
+        // each lag, or the summary comes minutes after the q. What is found
+        // afterwards is found all the same, at its new lag.
+        constexpr unsigned total = 40 * 48000, from = 48000, off = 5 * 48000, on = 35 * 48000;
+        std::vector<float> x(total);
+        for (unsigned i = 1200; i < total; ++i)
+            if (i < off || i >= on) x[i] = tr::ident(101, i - (i < off ? 1200 : 1500), .05f);
+        tr::Log h, r;
+        h.reserve(1); r.reserve(1);
+        h.add(10000000, 0, total); r.add(0, 0, total);
+        tr::Pcm p;
+        p.reserve(total); p.add(x.data(), total);
+        const auto m = measure::analyse(p, h, r, 101, .05f, from, total);
+        measure::print("locked", m);
+        std::printf("locked searches=%llu lags_tried=%llu\n", (unsigned long long)m.searches, (unsigned long long)m.compared);
+        const measure::U heard = (off - from + total - on) / 256;
+        return m.searches < 600 || m.compared > 3 * 19200 || m.lag0 != 1200 || m.lagMax != 1500 || m.reacquired != 1 ||
+               m.identified + 12 < heard || m.identified > heard;
+    }
     tr::Log hand, ring;
     hand.reserve(1); ring.reserve(1);
     hand.add(10000000, 0, end); ring.add(0, 0, end);

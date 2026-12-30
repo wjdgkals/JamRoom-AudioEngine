@@ -115,7 +115,7 @@ A6(장치 입력): 처음에는 입력 단자에 아무것도 연결하지 않�
 | `P2WIN config` | 요청한 설정 |
 | `P2WIN device_open`, `P2WIN driver` | 실제 협상된 레이트·버퍼, 드라이버 보고 입출력 지연 |
 | `P2WIN status`(마지막 3줄) | 콜백 수, 콜백 크기 범위, 누락, TX/RX 지연, 클록 |
-| `P2WIN e2e a->b` | 엔진 경로 지연(p50/p99/max)과 식별률(`identified_pct`). 처음 `r`을 누르고 1초 뒤부터 센다. 도중에 `s`, `t`, `b`를 누르면 그만큼 낮아진다(A5) |
+| `P2WIN e2e a->b` | 엔진 경로 지연(p50/p99/max)과 식별률(`identified_pct`). 처음 `r`을 누르고 1초 뒤부터 센다. 도중에 `s`, `t`, `b`를 누르면 그만큼 낮아진다(A5). `input=device`(A6)에는 알아볼 신호가 없어 `not measured`로 나오며 정상이다. A6은 `callbacks`와 `status` 줄, 들은 소리로 본다 |
 | `P2WIN callbacks` | 콜백 간격 p50/p99/p999/max, 1.5배 넘게 늦은 콜백 수 |
 | `P2WIN estimate` | 한쪽 방향 추정 = 엔진 경로 + 드라이버 입력 지연 + 드라이버 출력 지연(상대도 같은 장치·버퍼라고 가정, 네트워크 제외) |
 

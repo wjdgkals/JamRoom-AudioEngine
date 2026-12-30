@@ -125,7 +125,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_executable(measure_test tests/engine/measure.cpp)
     target_link_libraries(measure_test PRIVATE jae_engine)
     target_compile_options(measure_test PRIVATE ${jae_warnings})
-    foreach(s clean late shift gap silent truncated joint reanchor)
+    foreach(s clean late shift gap silent truncated joint reanchor locked)
         add_test(NAME measure_${s} COMMAND measure_test ${s})
     endforeach()
     # Audio Core regression (unchanged suites and scenarios).
