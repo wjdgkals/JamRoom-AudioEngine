@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261230-2257 2026-12-30T23:00:05Z same-runner comparison: 0/16 failures for both (APR-013); Linux 52819076208 passed, 52857618959 in progress; next: windows.yml asio once 52809359281 is over
+state=held
+holder=run-20261230-2357
+started=2026-12-30T23:57:48Z
+heartbeat=2026-12-30T23:57:48Z
+note=-
