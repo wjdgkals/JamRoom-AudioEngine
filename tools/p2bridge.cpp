@@ -45,13 +45,14 @@
 // with the summary.
 #include "P2Engine.hpp"
 #include "BodySession.hpp"
+#include "ConsoleSession.hpp"
+#include "EngineHost.hpp"
 #include "Measure.hpp"
 #include "PlayingQuality.hpp"
 #include "SilenceReport.hpp"
 #include "bridge/HostBackend.hpp"
 #include "device/SimDevice.hpp"
 
-#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -224,28 +225,13 @@ struct Side {
 
 // mode=body: what the operator types, and Ctrl+C or the window's close button.
 static std::atomic<char> bodyKey{0};
-static std::atomic<bool> bodyDone{false};
-#ifdef _WIN32
-static BOOL WINAPI onConsole(DWORD what) {
-    bodyKey = 'q';
-    if (what == CTRL_C_EVENT || what == CTRL_BREAK_EVENT) return TRUE;
-    for (int i = 0; i < 400 && !bodyDone; ++i) Sleep(10);  // the window closes when this returns
-    return TRUE;
-}
-#else
-static void onInterrupt(int) { bodyKey = 'q'; }
-#endif
 static int runBody(const body::Options& o, const std::string& file) {
-    static_assert(std::atomic<char>::is_always_lock_free);
+    const ConsoleSession console(bodyKey);  // before the log: until it is written
+    const KeepAwake awake;
     int rc = 2;
     {
         pair::Log log;
         if (!log.open(file)) { std::fprintf(stderr, "log file exists already or cannot be written\n"); return 2; }
-#ifdef _WIN32
-        SetConsoleCtrlHandler(onConsole, TRUE);
-#else
-        if (std::signal(SIGINT, onInterrupt) == SIG_IGN) std::signal(SIGINT, SIG_IGN);  // started in the background
-#endif
         std::thread([] {
             std::string s;
             while (std::getline(std::cin, s)) if (!s.empty()) bodyKey = s[0];
@@ -259,7 +245,6 @@ static int runBody(const body::Options& o, const std::string& file) {
         host.command = [] { return bodyKey.exchange(0); };
         rc = body::run(o, host, log);
     }  // everything is written
-    bodyDone = true;
     return rc;
 }
 

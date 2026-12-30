@@ -5,11 +5,17 @@
 //
 //   pair_session_test held|reopen|silent|stall|self|leave|latency|echo|large DIR
 //   pair_session_test options|own|three|back DIR      (BL-056: more than two)
+//   pair_session_test console DIR                     (a console that takes nothing)
+#include "ConsoleSession.hpp"
 #include "Measure.hpp"
 #include "PairSession.hpp"
 #include "Recording.hpp"
 #ifdef _WIN32
 #include "WinTimer.hpp"
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 
 #include <fstream>
@@ -160,6 +166,53 @@ static void options() {
     expect(!parse("10.0.0.1,10.0.0.2", "", "47800", o, "1") && parse("10.0.0.1", "", "47800", o, "1"), "echo=1 with one peer only");
 }
 
+// A console that takes nothing, as the window's while text is selected in it:
+// a pipe nobody reads. The file must have every line all the same (the window
+// may be closed next), and whoever writes a line must not wait.
+static void console(const std::string& path) {
+#ifdef _WIN32
+    const auto pipe = [](int* p) { return _pipe(p, 4096, _O_BINARY); };
+    const auto dup = _dup, close = _close;
+    const auto dup2 = _dup2;
+    const auto number = _fileno;
+    const auto read = [](int f, void* b, unsigned n) { return int(_read(f, b, n)); };
+#else
+    const auto number = fileno;
+#endif
+    constexpr int lines = 3000;  // more than any pipe holds
+    std::remove(path.c_str());
+    int ends[2];
+    std::fflush(stdout);
+    const int own = dup(number(stdout));
+    if (own < 0 || pipe(ends) != 0) { expect(false, "a pipe"); return; }
+    dup2(ends[1], number(stdout));
+    close(ends[1]);
+    std::size_t inFile = 0, taken = 0;
+    double longestMs = 0;
+    std::thread reader;
+    {
+        pair::Log log;
+        const bool opened = log.open(path);
+        for (int i = 0; opened && i < lines; ++i) {
+            const U t = steadyUs(nullptr);
+            log.line("line %04d ------------------------------------------------------------\n", i);
+            longestMs = std::max(longestMs, double(steadyUs(nullptr) - t) / 1e3);
+        }
+        const auto count = [&] { std::ifstream f(path); std::string x; std::size_t n = 0; while (std::getline(f, x)) ++n; return n; };
+        for (int i = 0; i < 500 && (inFile = count()) < std::size_t(lines); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        // The selection ends: the console takes everything after all.
+        reader = std::thread([&] { char b[4096]; for (int n; (n = int(read(ends[0], b, sizeof b))) > 0;) taken += std::size_t(std::count(b, b + n, '\n')); });
+    }
+    dup2(own, number(stdout));  // the pipe's last writer: its reader ends
+    close(own);
+    reader.join();
+    close(ends[0]);
+    std::printf("     in the file while the console took nothing: %zu of %d; on the console afterwards: %zu; longest line() %.1f ms\n", inFile, lines, taken, longestMs);
+    expect(inFile == std::size_t(lines), "a console that takes nothing does not hold up the log file");
+    expect(taken == std::size_t(lines), "and gets every line once it takes them again");
+    expect(longestMs < 100, "nor does it hold up who writes a line");
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) return 2;
 #ifdef _WIN32
@@ -178,6 +231,14 @@ int main(int argc, char** argv) {
     };
     if (s == "options") {
         options();
+    } else if (s == "console") {
+        console(dir + ".log");
+#ifndef _WIN32
+        static std::atomic<char> key{0};
+        const ConsoleSession session(key);
+        std::raise(SIGINT);
+        expect(key == 'q', "Ctrl+C is the key q: the session ends with its summary");
+#endif
     } else if (s == "own") {
         a.more = {{"peer", "10.0.0.1,10.0.0.2"}, {"peer_port", std::to_string(port + 5) + "," + std::to_string(port)}};
         a.run(port, port, 10, dir + "-a.log", 1001, true);

@@ -96,6 +96,19 @@ engine.setThreadInit(EngineHost::threadInit); // start() 전에
 - DAW 브릿지의 `HostBackend`도 자기 스레드가 있다. 그쪽 옵션의 `threadInit`에서도 `EngineHost::threadInit()`을 부른다.
 - 마지막 줄은 연주 중에 DAW가 앞에 있고 이 앱의 창이 가려지는 경우를 위한 것이다. Windows가 요청을 받는지만 알 수 있고, 실제로 효과가 있는지는 확인하지 않았다(BL-202).
 
+### 합주 중 절전 막기: `KeepAwake` (Windows, 2026-12-31)
+
+Windows는 키보드와 마우스를 쓰지 않으면 몇 분 뒤 컴퓨터를 재울 수 있다. 악기를 연주하는 동안이 바로 그런 상태다. 컴퓨터가 잠들면 합주가 끊기고, 깨어난 뒤에도 Recover가 필요하다.
+
+```cpp
+const KeepAwake awake;   // 세션에 들어갈 때 만들고, 나갈 때 없앤다. awake.ok(): Windows가 요청을 받음
+```
+
+- 합주하지 않을 때는 들고 있지 않는다. 노트북이 잠들지 못한다.
+- 화면은 꺼질 수 있다. 전원 버튼, 덮개 닫기, 배터리 부족은 막지 않는다.
+- 엔진은 이것을 스스로 하지 않는다. 언제 합주 중인지는 앱이 안다.
+- 실제 PC에서 효과를 확인하지 않았다(BL-201). `powercfg /requests`(관리자)로 요청이 보이는지 확인할 수 있다.
+
 ### 소리 패킷의 우선순위: `P2Config::net.priority` (선택, 기본 꺼짐)
 
 켜면 운영체제에 소리 패킷을 먼저 보내 달라고 요청한다. 앱이 더 할 일은 없다. 결과는 `P2Engine::priority()`로 본다. 거부되어도 소리에는 영향이 없다. Windows에서는 엔진 객체를 없앨 때 하던 요청이 끝나기를 기다리므로 오래 걸릴 수 있다(`docs/PRIORITY_BL052.md`).

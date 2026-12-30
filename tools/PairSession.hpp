@@ -29,9 +29,11 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -40,55 +42,69 @@ namespace jamroom::audio::p2::pair {
 namespace eng = jamroom::audio::windows_lab::engine;
 using ull = unsigned long long;
 
-// Lines go to the console and the file on a thread of their own: a console
-// that does not take them (text selected in its window) must not hold up the
-// owner, whose heartbeat the engine needs four times a second.
+// Lines go to the file and the console on threads of their own. A console that
+// does not take them (text selected in its window) holds up neither the owner,
+// whose heartbeat the engine needs four times a second, nor the file, which
+// has every line even if that window is closed next.
 class Log {
 public:
-    Log() : writer_([this] { write(); }) {}
-    ~Log() {
-        { std::lock_guard<std::mutex> g(m_); done_ = true; }
-        more_.notify_one();
-        writer_.join();
-        if (f_) std::fclose(f_);
-    }
+    Log() : console_(stdout) {}
     // Before the first line. An earlier log is never overwritten.
     bool open(const std::string& path) {
         if (path.empty()) return true;
         if (auto* old = std::fopen(path.c_str(), "r")) { std::fclose(old); return false; }
-        return (f_ = std::fopen(path.c_str(), "w")) != nullptr;
+        auto* f = std::fopen(path.c_str(), "w");
+        if (f) file_ = std::make_unique<Writer>(f);
+        return f != nullptr;
     }
-    void quiet() { console_ = false; }
+    void quiet() { quiet_ = true; }
     void line(const char* fmt, ...) {
         char b[2048];
         va_list ap;
         va_start(ap, fmt);
         std::vsnprintf(b, sizeof b, fmt, ap);
         va_end(ap);
-        { std::lock_guard<std::mutex> g(m_); lines_.emplace_back(b); }
-        more_.notify_one();
+        if (file_) file_->add(b);
+        if (!quiet_) console_.add(b);
     }
 private:
-    void write() {
-        std::unique_lock<std::mutex> g(m_);
-        for (;;) {
-            more_.wait(g, [this] { return done_ || !lines_.empty(); });
-            if (lines_.empty()) return;
-            const std::string s = std::move(lines_.front());
-            lines_.pop_front();
-            g.unlock();
-            if (f_) { std::fputs(s.c_str(), f_); std::fflush(f_); }
-            if (console_) { std::fputs(s.c_str(), stdout); std::fflush(stdout); }
-            g.lock();
+    class Writer {
+    public:
+        explicit Writer(std::FILE* to) : to_(to), thread_([this] { write(); }) {}
+        ~Writer() {  // everything is written
+            { std::lock_guard<std::mutex> g(m_); done_ = true; }
+            more_.notify_one();
+            thread_.join();
+            if (to_ != stdout) std::fclose(to_);
         }
-    }
-    std::FILE* f_{};
-    std::atomic<bool> console_{true};
-    std::mutex m_;
-    std::condition_variable more_;
-    std::deque<std::string> lines_;
-    bool done_{};
-    std::thread writer_;
+        void add(const char* s) {
+            { std::lock_guard<std::mutex> g(m_); lines_.emplace_back(s); }
+            more_.notify_one();
+        }
+    private:
+        void write() {
+            std::unique_lock<std::mutex> g(m_);
+            for (;;) {
+                more_.wait(g, [this] { return done_ || !lines_.empty(); });
+                if (lines_.empty()) return;
+                const std::string s = std::move(lines_.front());
+                lines_.pop_front();
+                g.unlock();
+                std::fputs(s.c_str(), to_);
+                std::fflush(to_);
+                g.lock();
+            }
+        }
+        std::FILE* to_;
+        std::mutex m_;
+        std::condition_variable more_;
+        std::deque<std::string> lines_;
+        bool done_{};
+        std::thread thread_;  // last: it uses the others
+    };
+    Writer console_;
+    std::unique_ptr<Writer> file_;  // after the console: finished before it
+    std::atomic<bool> quiet_{false};
 };
 
 struct Options {

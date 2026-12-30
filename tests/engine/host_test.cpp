@@ -72,6 +72,8 @@ static void setUp() {
     std::printf("INFO engine: rx_ticks=%llu rx_wake_late_max_us=%llu workers_set_up=%u\n", (unsigned long long)ticks, (unsigned long long)worst, e.threadInitOk());
 #ifdef _WIN32
     check(e.threadInitOk() == 2, "both workers joined MMCSS");
+    check(KeepAwake().ok(), "Windows takes the request not to put the computer to sleep");
+    check(KeepAwake().ok(), "and again after it was given back");
 #else
     check(e.threadInitOk() == 0, "nothing to set up here");
 #endif

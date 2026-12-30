@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <vector>
 #include <limits>
 
@@ -139,12 +140,15 @@ inline Summary analyse(const tr::Pcm& outPcm, const tr::Log& handoff, const tr::
     return s;
 }
 
-inline void print(const char* what, const Summary& s, std::FILE* to = stdout) {
-    std::fprintf(to, "%s lag0_frames=%ld blocks=%llu identified=%llu identified_pct=%.3f corr_min=%.3f lag_range=%ld..%ld "
+inline std::string text(const char* what, const Summary& s) {
+    char b[1024];
+    std::snprintf(b, sizeof b, "%s lag0_frames=%ld blocks=%llu identified=%llu identified_pct=%.3f corr_min=%.3f lag_range=%ld..%ld "
                 "capture_missing=%llu latency_n=%llu latency_status=%s latency_ms_p50=%.3f p95=%.3f p99=%.3f min=%.3f max=%.3f reacquired=%llu\n",
                 what, s.lag0, (unsigned long long)s.blocks, (unsigned long long)s.identified,
                 s.blocks ? 100.0 * double(s.identified) / double(s.blocks) : 0.0, s.minCorr, s.lagMin, s.lagMax,
                 (unsigned long long)s.missingCapture, (unsigned long long)s.latencyN, s.latencyN ? "ok" : "NA", s.p50, s.p95, s.p99, s.minMs, s.maxMs, (unsigned long long)s.reacquired);
+    return b;
 }
+inline void print(const char* what, const Summary& s) { std::fputs(text(what, s).c_str(), stdout); }
 
 }  // namespace jamroom::audio::p2::measure

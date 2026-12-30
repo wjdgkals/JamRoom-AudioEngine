@@ -70,6 +70,41 @@ struct TimerResolution {
 }  // namespace wintimer
 #endif
 
+// Windows puts a computer to sleep after some minutes without keyboard or
+// mouse, which is how it looks when someone plays. Hold one of these from
+// joining a session to leaving it. The screen may still turn off, and the
+// power button, a closed lid and an empty battery do what they always do.
+// The request is the process's, not the calling thread's, and ends with it.
+class KeepAwake {
+public:
+#ifdef _WIN32
+    KeepAwake() {
+        wchar_t why[] = L"Playing music with others";  // shown by `powercfg /requests`
+        REASON_CONTEXT reason{};
+        reason.Version = POWER_REQUEST_CONTEXT_VERSION;
+        reason.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+        reason.Reason.SimpleReasonString = why;
+        request_ = PowerCreateRequest(&reason);
+        ok_ = request_ != INVALID_HANDLE_VALUE && PowerSetRequest(request_, PowerRequestSystemRequired);
+    }
+    ~KeepAwake() {
+        if (ok_) PowerClearRequest(request_, PowerRequestSystemRequired);
+        if (request_ != INVALID_HANDLE_VALUE) CloseHandle(request_);
+    }
+#else
+    KeepAwake() {}
+#endif
+    KeepAwake(const KeepAwake&) = delete;
+    KeepAwake& operator=(const KeepAwake&) = delete;
+    bool ok() const noexcept { return ok_; }  // Windows took the request; elsewhere false, nothing is asked
+
+private:
+#ifdef _WIN32
+    HANDLE request_{INVALID_HANDLE_VALUE};
+#endif
+    bool ok_{false};
+};
+
 class EngineHost {
 public:
     EngineHost() {

@@ -55,6 +55,7 @@
 #include "device/JuceWasapi.hpp"
 #include "WinTimer.hpp"
 #include "BuildId.hpp"
+#include "ConsoleSession.hpp"
 #include "bridge/PcmBridge.hpp"
 #include "PairSession.hpp"
 
@@ -63,12 +64,10 @@
 
 #include <atomic>
 #include <cmath>
-#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <map>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -82,22 +81,6 @@ using U = std::uint64_t;
 namespace {
 
 // Worker waits and MMCSS: EngineHost, as a program that uses the engine.
-
-struct Log {
-    std::FILE* f{};
-    std::mutex m;
-    void line(const char* fmt, ...) {
-        char buf[2048];
-        va_list ap;
-        va_start(ap, fmt);
-        std::vsnprintf(buf, sizeof buf, fmt, ap);
-        va_end(ap);
-        std::lock_guard<std::mutex> g(m);
-        std::fputs(buf, stdout);
-        std::fflush(stdout);
-        if (f) { std::fputs(buf, f); std::fflush(f); }
-    }
-};
 
 std::unique_ptr<juce::AudioIODeviceType> makeType(const std::string& type) {
     if (type == "wasapi-shared") return wl::makeWasapi(wl::WasapiMode::shared);
@@ -189,6 +172,8 @@ int runPair(int argc, char** argv) {
     if (o.cfg.input == InputSource::device && inputs < 1) { std::fprintf(stderr, "input=device needs inputs=1 (or 2, with stereo=1)\n"); return 1; }
     if (inputs == 2 && o.cfg.sendChannels != 2) { std::fprintf(stderr, "inputs=2 needs stereo=1: else only the first one is sent\n"); return 1; }
     if (kv["rate"] != "48000") { std::fprintf(stderr, "pair runs at rate=48000 only\n"); return 1; }
+    static std::atomic<char> key{0};
+    const ConsoleSession console(key);  // before the log: until it is written
     pair::Log log;
     if (!log.open(o.log)) { std::fprintf(stderr, "log file exists already or cannot be written\n"); return 1; }
     auto type = makeType(kv["type"]);
@@ -196,7 +181,6 @@ int runPair(int argc, char** argv) {
     const EngineHost engineHost;
     if (!engineHost.ok()) { std::fprintf(stderr, "winsock\n"); return 1; }
     wl::JuceBackend dev(std::move(type));
-    static std::atomic<char> key{0};
     std::thread([] {
         std::string s;
         while (std::getline(std::cin, s)) if (!s.empty()) key = s[0];
@@ -213,6 +197,8 @@ int runPair(int argc, char** argv) {
         l.line("PAIR driver type=%s input_latency_frames=%d (%.2f ms) output_latency_frames=%d (%.2f ms) bit_depth=%d\n", kv["type"].c_str(), il, il / 48.0, ol, ol / 48.0, dev.bitDepth());
     };
     const wl::DeviceRequest req{kv["device"], 48000, int(buffer), int(firstOut), int(inputs), int(firstIn), kv["input_device"]};
+    const KeepAwake awake;
+    log.line("PAIR keep_awake=%d (1: Windows does not put this computer to sleep meanwhile)\n", int(awake.ok()));
     const auto v = pair::run(dev, req, o, host, log);
     return v.ran ? 0 : 1;
 }
@@ -248,11 +234,10 @@ int main(int argc, char** argv) {
         if (eq == std::string::npos || !kv.count(a.substr(0, eq))) { std::fprintf(stderr, "unknown argument %s\n", argv[i]); return 1; }
         kv[a.substr(0, eq)] = a.substr(eq + 1);
     }
-    Log log;
-    if (!kv["log"].empty()) {  // an earlier result is never overwritten (as pair::Log)
-        if (auto* old = std::fopen(kv["log"].c_str(), "r")) { std::fclose(old); std::fprintf(stderr, "log file exists already\n"); return 1; }
-        if (!(log.f = std::fopen(kv["log"].c_str(), "w"))) { std::fprintf(stderr, "log file cannot be written\n"); return 1; }
-    }
+    static std::atomic<char> cmd{0};
+    const ConsoleSession console(cmd);  // before the log: until it is written
+    pair::Log log;  // a selection in the window holds up neither the owner below nor the file
+    if (!log.open(kv["log"])) { std::fprintf(stderr, "log file exists already or cannot be written\n"); return 1; }
     const double levelDb = std::clamp(std::atof(kv["level_db"].c_str()), -60.0, -12.0);
     const float amp = float(std::pow(10.0, levelDb / 20.0));
     P2Config cfg{};
@@ -301,7 +286,8 @@ int main(int argc, char** argv) {
     wl::DeviceRequest ra{kv["device"], unsigned(std::atoi(kv["rate"].c_str())), std::atoi(kv["buffer"].c_str()),
                          std::atoi(kv["first_out"].c_str()), inputs, std::atoi(kv["first_in"].c_str()), kv["input_device"]};
     const wl::DeviceRequest rb{"virtual", 48000, 0, 0, 1, 0, ""};
-    log.line("P2WIN build commit=%s\n", JAE_BUILD_COMMIT);
+    const KeepAwake awake;
+    log.line("P2WIN build commit=%s keep_awake=%d\n", JAE_BUILD_COMMIT, int(awake.ok()));
     log.line("P2WIN config type=%s rate=%u buffer=%d inputs=%d input=%s level_db=%.1f lead=%u block=%u aoo_ms=%d seconds=%.0f\n",
              kv["type"].c_str(), ra.rate, ra.buffer, inputs, in.c_str(), levelDb, cfg.lead, cfg.block, cfg.aooBufferMs, seconds);
     if (jamroom::bridge::bridgePluginActive()) {
@@ -337,11 +323,10 @@ int main(int argc, char** argv) {
     // into its in-memory trace; A's real output waits for the operator.
     bool bRequested = false, aRequested = false;
     U aId = 0;
-    std::atomic<char> cmd{0};
-    std::atomic<bool> quit{false};
+    static std::atomic<bool> quit{false};  // the thread below may outlive this function
     // What A sends is silence until the operator's first r: judged from 1 s after it.
     U judgeFrom = 0;
-    std::thread input([&] {
+    std::thread input([] {
         std::string s;
         while (!quit && std::getline(std::cin, s))
             if (!s.empty()) cmd = s[0];
@@ -438,8 +423,7 @@ int main(int argc, char** argv) {
     measure::Summary m{};
     if (judgeFrom && judgeFrom < judgeTo) {
         m = measure::analyse(trB.output, trB.log[trace::handoff], trA.log[trace::ring], 1001, amp, judgeFrom, judgeTo);
-        measure::print("P2WIN e2e a->b", m);
-        if (log.f) measure::print("P2WIN e2e a->b", m, log.f);
+        log.line("%s", measure::text("P2WIN e2e a->b", m).c_str());
     } else log.line("P2WIN e2e a->b not measured: the output was never opened with r\n");
     log.line("P2WIN trace_lost a=%llu b=%llu\n", (unsigned long long)trA.lost(), (unsigned long long)trB.lost());
     // 4.5.5i: A's callback timeline (one core record per callback: host time, frames).
@@ -468,6 +452,5 @@ int main(int argc, char** argv) {
         log.line("P2WIN estimate one_way_ms_p50=%.2f = engine a->b %.2f + driver input %.2f + driver output %.2f "
                  "(peer assumed on the same driver and buffer; network delay not included)\n", m.p50 + il + ol, m.p50, il, ol);
     }
-    if (log.f) std::fclose(log.f);
     return 0;
 }
