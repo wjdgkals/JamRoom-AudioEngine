@@ -32,6 +32,7 @@
 다중 참가자 연속 실행(`multi.yml`, Stage 4.5.5d): 4명 10회, 2·3·6명 각 3회(20 s), 4명 짧은 실행 10회가 모두 통과하면 4명 120 s 1회. Windows에서는 작업자가 MMCSS "Pro Audio"에 들어간다(`p2win`과 같은 구성, `mmcss=0`으로 끔). 기본 브랜치에 없는 워크플로는 API로 직접 실행할 수 없어서, 연구 브랜치에서는 `linux.yml`·`windows.yml`의 입력 `multi`로 재사용 워크플로를 호출한다. 모든 실행을 기록하고 세며, 실패를 재실행으로 덮지 않는다.
 
 Stage 4.5.5i:
+- `windows.yml`의 입력 `ab`가 `ab.yml`을 호출한다(BL-024, APR-013). 기준선 `b640865`와 현재 커밋의 `p2multi`를 한 실행기에서 빌드해 6명 20초 8쌍, 4명 교체 24초 8쌍을 번갈아(먼저 도는 쪽도 번갈아) 돌린다. `ABSUM` 줄이 실패 수, `cost` 줄이 평균 처리 시간이다. 시험 실패로 작업이 F가 되지 않으므로 표를 읽어야 한다. 도구(`p2multi`)도 각 커밋의 것이다.
 - `windows.yml`의 입력 `asio`가 `asio.yml`을 호출한다. 공식 SDK를 받아(해시·GPLv3 고지 확인) 사용자가 쓰는 명령 `tools/windows/build.cmd`로 빌드하고(BL-017), 이어서 나머지 시험까지 빌드해 장치 없는 시험(ctest), `windows-juce` 시험, `p2win list`(ASIO 형식 등록 확인)를 실행한다. 텍스트 로그만 올린다. 드라이버 실행은 판정하지 않는다.
 - `linux.yml`의 입력 `blocks`가 `blocks.yml`을 호출한다. Linux·Windows에서 장치 콜백/네트워크 블록 후보(`dev:block:lead:aoo_ms`)를 `p2multi`로 실행한다: 후보마다 2명 3회, 3회 모두 통과하면 4명 3회, 지정 후보는 4명 짧은 실행이 모두 통과할 때만 120 s, 그다음 600 s. 실패 실행도 모두 세고 실패 분류(슬롯 카운터 합, 가상 장치 콜백 진입 지연 최대)를 작업 로그에 남긴다. 입력 `blocks_candidates`, `blocks_long`, `blocks_extra`로 목록과 추가 키를 바꾼다.
 

@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       ab:
-        description: Stage 4.5.5f.2 same-runner comparison of 588a0d4 and this commit (ab.yml)
+        description: Same-runner comparison of the verified baseline b640865 and this commit, 6 participants and 4-participant churn (ab.yml, APR-013)
         type: boolean
         default: false
       defaults_ab:
@@ -87,6 +87,13 @@ jobs:
   ab:
     if: ${{ inputs.ab }}
     uses: ./.github/workflows/ab.yml
+    with:
+      old_ref: b640865
+      short_pairs: "0"
+      six_pairs: "8"
+      churn_pairs: "8"
+      very_long_seconds: "0"
+      probe: false
 
   defaults-ab:
     if: ${{ inputs.defaults_ab }}
