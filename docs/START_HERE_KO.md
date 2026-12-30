@@ -168,4 +168,4 @@ p2win pair --allow-network-and-recover peer=<상대 IPv4> type=asio device="<장
 | DAW에서 플러그인으로 | `docs/DAW_TEST_GUIDE_KO.md`. 플러그인은 `out\JamRoomTest\JamRoom Bridge.vst3` |
 | SYNCROOM과 비교 | `docs/SYNCROOM_COMPARE_KO.md` |
 
-**확인한 것:** 두 프로그램의 연결과 로그는 한 컴퓨터의 가상 장치에서만 확인했다. 만드는 명령은 Windows 실행기(CI)에서 확인하는 중이며 **아직 끝까지 성공한 기록이 없다**(결과는 `STATUS.md`). 실제 PC에 설치하는 과정, 실제 드라이버, 두 컴퓨터의 방화벽은 확인하지 못했다.
+**확인한 것:** 두 프로그램의 연결과 로그는 한 컴퓨터의 가상 장치에서만 확인했다. 만드는 명령은 Windows 실행기(CI)에서 끝까지 성공했다(52387257727, 52404411938, ASIO 포함). 실제 PC에 설치하는 과정, 실제 드라이버, 두 컴퓨터의 방화벽은 확인하지 못했다.

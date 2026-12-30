@@ -40,7 +40,7 @@ namespace wl = jamroom::audio::windows_lab;
 
 // A short sleep for non-audio threads (the body's poll, test pacing). On
 // Windows std::this_thread::sleep_for wakes at the system tick (~15.6 ms by
-// default; measured in CI as a 15.6 ms p50 wake), far past a 1.3–5.3 ms DAW
+// default; measured in CI as a 15.6 ms p50 wake), far past a 1.3-5.3 ms DAW
 // block, so it waits on a per-thread high-resolution waitable timer
 // (Windows 10 1803+), falling back to a yield.
 inline void preciseSleepUs(U us) noexcept {

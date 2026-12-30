@@ -34,7 +34,10 @@ elseif(JAE_SANITIZE)
 endif()
 if(MSVC)
     # Static runtime for every target (core, AOO, JUCE tools alike): one runtime per link.
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    # As a subproject: the program's own choice, or its link fails (LNK2038).
+    if(PROJECT_IS_TOP_LEVEL)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
     add_compile_options(/utf-8 /permissive-)
 endif()
 if(WIN32)
@@ -54,6 +57,12 @@ include(cmake/SonoBus.cmake)
 add_library(jamroom_audio_core STATIC
     src/core/audio_core.cpp src/core/engine_control.cpp src/core/control_client.cpp src/core/v1_compat.cpp)
 target_include_directories(jamroom_audio_core PUBLIC include)
+# What the headers need, for every program that links any of the targets: the
+# settings above reach only this directory (tests/consumer).
+target_compile_features(jamroom_audio_core PUBLIC cxx_std_17)
+if(WIN32)
+    target_compile_definitions(jamroom_audio_core PUBLIC NOMINMAX)
+endif()
 
 # ------------------------------- AOO (pinned, PCM only; two one-line changes: cmake/AooPatch.cmake)
 include(cmake/AooPatch.cmake)
@@ -246,6 +255,13 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         add_test(NAME engine_host_${s} COMMAND host_test ${s})
         set_tests_properties(engine_host_${s} PROPERTIES TIMEOUT 60 LABELS realtime)
     endforeach()
+    # BL-023: a separate program that uses the engine as docs/INTEGRATION.md says.
+    if(NOT JAE_SANITIZE)
+        add_test(NAME consumer_build COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR} -DSONOBUS=${JAE_SONOBUS_DIR}
+            -DDIR=${CMAKE_CURRENT_BINARY_DIR}/consumer -DGENERATOR=${CMAKE_GENERATOR} -DPLATFORM=${CMAKE_GENERATOR_PLATFORM}
+            -P ${PROJECT_SOURCE_DIR}/tests/consumer/consumer_test.cmake)
+        set_tests_properties(consumer_build PROPERTIES TIMEOUT 600 LABELS engine)
+    endif()
     # Stage 4.5.5e: per-participant faults, resync and concealment (docs/RECOVERY_455E.md).
     foreach(s gap1 gap2 gap5 gap10 gap50ms gap100ms gap500ms gap3s conceal1 conceal10 conceal500ms conceal-shape loss5
               conceal-loss-256 conceal-loss-256-slow conceal-loss-256-fast conceal-loss-128 conceal-loss-128-slow conceal-loss-128-fast  # BL-014

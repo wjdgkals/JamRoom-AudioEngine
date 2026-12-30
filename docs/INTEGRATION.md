@@ -16,6 +16,10 @@ add_subdirectory(external/JamRoom-AudioEngine jae EXCLUDE_FROM_ALL)
 target_link_libraries(my_target PRIVATE jae_engine)   # 또는 jamroom_audio_core / jae_device
 ```
 
+- **빌드 설정(2026-12-31).** 엔진 헤더에 필요한 C++17과 `NOMINMAX`(Windows)는 타깃을 연결하면 따라온다. MSVC 런타임(`CMAKE_MSVC_RUNTIME_LIBRARY`, `/MT`·`/MD`)은 앱이 정한 것을 엔진도 쓴다. `add_subdirectory` **앞에서** 정한다. 이 저장소를 단독으로 빌드할 때만 정적 런타임(`/MT`)이다.
+- **Release로 빌드한다.** `CMAKE_BUILD_TYPE`을 정하지 않으면(Linux 등) 엔진도 최적화 없이 만들어진다.
+- Windows에서 `JAE_WINDOWS_DEVICE`는 기본으로 켜져 있고 고정된 JUCE를 함께 추가한다. 앱이 JUCE를 이미 추가했다면 타깃 이름이 겹치므로 `OFF`로 둔다. 그러면 장치 어댑터(`JuceWasapi.hpp`)는 앱의 JUCE로 컴파일해야 하며, 이 조합은 시험하지 않았다.
+- 위 방법 그대로 만든 외부 프로젝트가 `tests/consumer`에 있고 시험 `consumer_build`가 매번 빌드하고 실행한다(가상 장치, 소리 없음).
 - 엔진 변경은 이 저장소에서만 한다. 사용하는 쪽은 submodule 커밋만 올리고, 올린 커밋의 CI 결과를 함께 기록한다.
 - 사용하는 쪽에서 엔진 파일을 고치지 않는다. 필요한 변경은 이 저장소에 먼저 반영한다.
 - 공개 범위: 공개 저장소의 커밋을 비공개 저장소가 참조할 수 있다. 반대 방향(공개 저장소가 비공개 코드를 참조)은 하지 않는다.

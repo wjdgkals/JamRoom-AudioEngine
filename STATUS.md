@@ -24,6 +24,11 @@
 ## 현재 작업
 
 ```
+id: BL-023 앱이 엔진을 가져다 쓰는 빌드의 결함(Level 2, 빌드 설정과 시험. 엔진 동작 변경 없음). 함께 대기: BL-024 비교(APR-013)
+done_when: docs/INTEGRATION.md대로 만든 외부 프로젝트가 Linux와 Windows CI에서 빌드·실행됨(consumer_build)
+checkpoint: 재현(C++14 기본 프로젝트에서 컴파일 실패)과 수정, 시험 추가. 로컬 consumer_build 통과
+next_command: Windows CI는 52809359281이 끝난 뒤에만 시작(먼저 시작하면 그 실행이 취소됨)
+--- 대기 중 ---
 id: BL-024 기준선과 후보의 같은 Windows 실행기 비교(APR-013) (Level 2, CI와 문서. 엔진 변경 없음)
 done_when: 52809359281의 ABSUM 표를 docs/BASELINE_APR013.md 5.1절에 그대로 적고, 미리 정한 기준(후보의 실패가 합계 5회 이상 많으면 회귀)으로 6절 권장을 확정
 checkpoint: 후보의 multi 결과 반영(Linux 성공, Windows F). 로컬 비용 비교에서 두 엔진의 CPU가 같음. 로컬 결정적 733/733. 비교 워크플로(ab.yml) 준비와 로컬 확인 완료
