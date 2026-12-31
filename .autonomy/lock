@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261230-2357 2026-12-30T23:58:49Z Linux 52857618959 and Windows 52809359281 passed; Windows asio 52866363265 in progress; next: record it, then check the closing conditions (ROADMAP 3.1)
+state=held
+holder=run-20261231-0057
+started=2026-12-31T00:57:38Z
+heartbeat=2026-12-31T00:57:38Z
+note=-
