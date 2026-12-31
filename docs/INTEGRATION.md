@@ -35,7 +35,7 @@ target_link_libraries(my_target PRIVATE jae_engine)   # 또는 jamroom_audio_cor
 4. **주기적으로(100 ms보다 자주).** `heartbeat()`, `service()`, `reap()`, `poll()`(명령 결과), `takeOutage()`(끊김 기록), `summary()`(화면에 보일 상태)를 부른다. `heartbeat()`가 0.25초 늦으면 송신이 꺼지고, 1초 늦으면 출력이 잠기며 장치를 다시 열어야 한다. 화면이 멈출 수 있는 스레드에서 부르지 않는다.
 5. **Recover.** 사용자가 누르면 `submitRecover(증가하는 번호)`를 부른다. `poll()`에서 같은 번호가 `applied`로 돌아온 뒤 `enableSend()`를 부른다. 그때부터 들리고 보낸다. 결과를 읽기 전에 정지, `revoke()`, 다시 열기가 끼어들면 `poll()`은 그 Recover를 `rejected`로 돌려준다(BL-057).
 6. **정지.** 사용자가 누르면 `emergencyStop()`을 부른다. 출력과 송신이 함께 멈춘다. 그 뒤에는 사용자가 다시 Recover해서 `applied`를 읽을 때까지 `enableSend()`가 `false`이고 아무것도 보내지 않는다. 장치를 다시 열어도 같다. 상대가 잃은 소리를 다시 달라고 해도 정지 전의 소리는 보내지 않는다. 정지하는 순간 이미 보내던 블록은 되돌릴 수 없다. 정지와 Recover가 함께 쌓여 있으면 정지만 처리한다.
-7. **끝.** `close()`를 부른다. 장치 설정을 바꿀 때도 `close()` 뒤 새 요청으로 `open()`, `start()`를 부른다. 같은 설정으로 다시 열 때는 `restart()`를 부른다.
+7. **끝.** `close()`를 부른다. 장치 설정을 바꿀 때도 `close()` 뒤 새 요청으로 `open()`, `start()`를 부른다. 같은 설정으로 다시 열 때는 `restart()`를 부른다. 정지, 철회, 소유권 상실 없이 다시 열기만 했으면 엔진은 Recover 전의 `enableSend()`도 받아들인다. 출력은 어느 경우에나 Recover 전까지 잠겨 있다. 장치가 고장으로 닫힌 뒤나 `close()` 뒤에는 지킬 소유권이 없으므로 `heartbeat()`가 없어도 상실이 아니다. 열기, 닫기, 정지, 철회는 엔진의 함수로 부른다. `session()`으로 직접 부르면 이 보호가 적용되지 않는다.
 
 **앱이 스스로 Recover하지 않는다.** 출력을 여는 것은 사용자의 명시적인 동작뿐이다(`ACCEPTANCE.md` S1·S2). 아래의 `action`은 화면에 보일 안내이며 자동으로 실행할 명령이 아니다.
 
@@ -135,7 +135,7 @@ const KeepAwake awake;   // 세션에 들어갈 때 만들고, 나갈 때 없앤
 
 - `wait`: 지금 Recover를 누르면 거부된다(`streamNotReady`).
 - `reopen`: `open()`이나 `restart()`를 먼저 부르고, 그다음 Recover가 필요하다.
-- `ownerLost`: `heartbeat()`가 1초 넘게 없었거나 `revoke()`를 불렀다. 출력과 송신이 모두 멈추고(`sendOff`는 `lease` 또는 `controlLost`) 그 뒤의 명령과 `enableSend()`는 모두 거부되므로 다시 열어야 한다.
+- `ownerLost`: `heartbeat()`가 1초 넘게 없었거나 `revoke()`를 불렀다. 출력과 송신이 모두 멈추고(`sendOff`는 `lease` 또는 `controlLost`) 그 뒤의 명령과 `enableSend()`는 모두 거부되므로 다시 열어야 한다. 다시 연 뒤에도 정지 때와 같이 새 Recover가 `applied`로 읽힐 때까지 `enableSend()`는 `false`다(BL-058).
 - `why`가 `none`인 `locked`는 연 뒤 아직 Recover를 누르지 않았거나, 방금 잠겨 다음 콜백이 이유를 적기 전이다.
 - 멈췄던 드라이버가 돌아온 뒤: `skipStall`이 꺼져 있으면 멈춘 시간만큼 소리가 없으므로(`docs/LIFECYCLE_BL022.md` 6절) 1초 넘게 멈춘 경우 그동안 `reopen`을 안내한다. 켜져 있으면 Recover만으로 된다.
 - `sending`과 `sendOff`: 내 소리를 보내는지, 아니면 왜 안 보내는지. 출력이 열린 채 송신만 꺼질 수 있다(`heartbeat()`가 0.25초 늦었을 때 `lease`). 저절로 다시 켜지지 않으므로 사용자에게 알리고, 사용자가 확인하면 `enableSend()`를 부른다.

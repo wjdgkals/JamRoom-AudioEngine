@@ -467,6 +467,7 @@ struct Paths {
 struct Part {
     std::unique_ptr<ManualDevice> dev;
     std::unique_ptr<Daw> daw;            // BL-022: its device is a DAW's (set before make)
+    double awayFrom{-1}, awayTo{-1};     // BL-057: the host calls nothing meanwhile (s)
     std::unique_ptr<P2Engine> eng;
     P2Config::Recovery rec{};            // 4.5.5e recovery settings of this participant
     std::unique_ptr<FaultPlan> fault;    // 4.5.5e faults at this listener (set before make)
@@ -730,7 +731,7 @@ static void run(Sim& s, std::vector<std::size_t> openNow) {
             const double t = s.now();
             for (auto& q : s.p) {
                 if (q.daw) s.body(q);
-                if (!q.opened) continue;
+                if (!q.opened || (t >= q.awayFrom && t < q.awayTo)) continue;
                 q.own.tick();
                 q.eng->service();
                 q.eng->reap();
@@ -2102,6 +2103,71 @@ int main(int argc, char** argv) {
     tests["send-stop-reopen"] = [sendOff] { sendOff("send-stop-reopen", 3); };
     tests["send-revoke-race"] = [sendOff] { sendOff("send-revoke-race", 4); };
     tests["send-reopen-race"] = [sendOff] { sendOff("send-reopen-race", 5); };
+    // The permission ends, the device is opened again, and the host turns the send
+    // on without a Recover. That is refused after revoke() and when the owner was
+    // away for more than a second, as after a Stop. It is not after a mere
+    // restart (plain) or a pause that only ended the lease (lease).
+    //  fault    the device fails while the owner is away, and service() sees it first
+    //  faulted  revoke() after the fault was seen; closed: when the device is closed
+    for (const char* how : {"revoke", "session", "away", "told", "close", "fault", "faulted", "closed", "plain", "lease"}) tests[std::string("send-again-") + how] = [how = std::string(how)] {
+        const std::string n = "send-again-" + how + ": ";
+        auto s = build(3);  // two others: 1 alone with 0 would lock its output while 0 is closed (S7)
+        make(*s, 2);
+        for (auto& q : s->p) q.dev->gen = [](U) { return 0.f; };
+        s->p[0].dev->gen = [](U k) { return float(0.2 * std::cos(6.283185307179586 * std::fmod(220 * double(k) / 48000, 1.0))); };
+        mesh(*s, 3);
+        s->noRef = true;
+        auto& q = s->p[0];
+        auto& e = *q.eng;
+        const bool gone = how == "away" || how == "told" || how == "close" || how == "fault", may = how == "plain" || how == "lease";
+        if (gone) { q.awayFrom = 12; q.awayTo = how == "told" ? 13.1 : 13.2; }
+        if (how == "lease") { q.awayFrom = 12; q.awayTo = 12.5; }
+        const double opened = gone ? 13.2 : how == "session" ? 12 : 12.5;
+        int k = 0;
+        bool yes = false, failed = false, off = false;
+        s->fine = [&](double t, Sim&) {
+            if (t >= 12.45 && !off) { off = true; expect(!e.summary().sending || how == "plain", n + "the send is off by itself"); }
+            if (how == "fault" && !failed && t >= 12.05) { failed = true; q.dev->fail(); }  // before the lease ends
+            if (k == 0 && t >= 12) {
+                ++k;
+                if (how == "faulted") {
+                    q.dev->fail();
+                    expect(e.service() == DeviceState::faulted && !e.revoke(), n + "revoked after the fault");
+                }
+                if (how == "closed") {
+                    const auto again = e.session().request();
+                    e.close();
+                    expect(!e.revoke() && e.open(again) == OpenError::none, n + "revoked while closed, and opened");
+                }
+                if (how == "revoke") expect(e.revoke(), n + "revoked");
+                if (how == "session") expect(e.session().revoke(e.authority()), n + "revoked, past the engine");
+            }
+            if (k == 1 && t >= opened) {  // the first thing the host does, but for told
+                ++k;
+                expect(e.session().owned() == (may || how == "closed"), n + "the owner is gone, or not");
+                if (how == "fault") expect(e.service() == DeviceState::faulted && e.summary().sendOff == SendOff::deviceFault, n + "the fault is told as the reason");
+                if (how == "close") {
+                    const auto again = e.session().request();
+                    e.close();
+                    expect(e.open(again) == OpenError::none, n + "closed and opened");
+                } else if (how != "lease" && how != "closed") {
+                    expect(e.restart() == OpenError::none, n + "opened again");
+                }
+            }
+            if (k == 2 && t >= 13.5) { ++k; yes = e.enableSend(); }
+            if (k == 3 && t >= 16) { ++k; q.own.recover(); }
+        };
+        run(*s, {0, 1, 2});
+        const auto level = [&](double from, double to) {
+            double sum = 0;
+            for (U f = sec(from); f < sec(to); ++f) sum += double(s->p[1].dev->left[f]) * s->p[1].dev->left[f];
+            return std::sqrt(sum / double(sec(to) - sec(from)));
+        };
+        const double before = level(9, 11.5), then = level(14.5, 16), after = level(17, 18);
+        std::printf("INFO %senableSend() %s; heard by the other: %.4f before, %.4f then, %.4f after a new Recover\n", n.c_str(), yes ? "taken" : "refused", before, then, after);
+        expect(before > 0.13 && yes == may && (may ? then > 0.13 : then == 0), n + (may ? "the send may be turned on again without a Recover" : "nothing is sent before a new Recover"));
+        expect(q.own.applied && after > 0.13, n + "after a new Recover it is heard");
+    };
     // The last blocks before a Stop are lost on the way, and the peer asks for
     // them after it: it does not get them. The peer's settings decide whether it asks.
     for (const char* how : {"on", "stop", "revoke", "mute"}) tests[std::string("send-resend-") + how] = [how = std::string(how)] {

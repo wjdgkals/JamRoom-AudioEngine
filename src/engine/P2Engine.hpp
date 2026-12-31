@@ -1736,6 +1736,7 @@ public:
     }
     void close() {
         stopWorkers();
+        noteOwner();
         session_.close();
         endOutages();
         freeAoo();
@@ -1744,22 +1745,27 @@ public:
     OpenError restart() {
         const bool was = running_;
         stopWorkers();
+        noteOwner();
         session_.close();
         const auto e = open(request_);
         if (e == OpenError::none && was) start();
         return e;
     }
     // Owner, periodically: faults become a closed device (no reopen).
-    DeviceState service() noexcept { return session_.service(); }
+    DeviceState service() noexcept {
+        noteOwner();
+        return session_.service();
+    }
 
     // ---- owner control (Audio Core and send permission)
     Authority authority() const noexcept { return session_.authority(); }
     // False: closed, or the owner is gone for good (revoked, or too late). Then
-    // nothing is sent either, however it was lost (BL-057).
+    // nothing is sent either, however it was lost, until open() or restart()
+    // and an applied Recover after it (BL-057).
     bool heartbeat() noexcept {
         input_.renew(clock_.now(clock_.data));
         const bool held = session_.heartbeat(session_.authority());
-        if (!held && session_.state() == DeviceState::open && input_.enabled()) input_.disable(SendOff::controlLost);
+        noteOwner();
         return held;
     }
     Result submitRecover(U id) noexcept {
@@ -1801,18 +1807,20 @@ public:
         return true;
     }
     // False: no input, the owner is gone, or no Recover was applied (and read
-    // with poll()) since the last Stop. Opening the device again does not undo a Stop.
+    // with poll()) since the last Stop or loss of the owner. Opening the device
+    // again undoes neither (BL-057).
     bool enableSend() noexcept { return !stopped_ && session_.owned() && input_.enable(); }
     // Emergency Stop: send off, output stopped. Never resumes by itself.
     bool emergencyStop() noexcept {
         input_.disable(SendOff::emergencyStop);
-        stopped_ = true;
-        stoppedAt_ = session_.revision();  // every Recover asked for until now has this one at most
+        lockSend();
         return session_.stop(session_.authority());
     }
-    // The owner gives up control: send off and output stopped until open() or restart().
+    // The owner gives up control: send off and output stopped until open() or
+    // restart(), and then a Recover, as after a Stop.
     bool revoke() noexcept {
         input_.disable(SendOff::controlLost);
+        lockSend();
         return session_.revoke(session_.authority());
     }
 
@@ -4647,7 +4655,21 @@ private:
     DeviceTimeline timeline_;
     DeviceTimeline skipped_;  // BL-022, skipStall: see axis()
     DeviceSession session_;
-    bool stopped_{};  // owner thread, BL-057: a Stop, and no Recover applied since
+    // BL-057, owner thread. enableSend() is refused until a later Recover was applied.
+    void lockSend() noexcept {
+        stopped_ = true;
+        stoppedAt_ = session_.revision();  // every Recover asked for until now has this one at most
+    }
+    // An owner that is gone (revoked past revoke(), or no heartbeat() for a
+    // second) is as a Stop. Looked for wherever the host comes back, also when
+    // the first thing it does is to close or open the device again. Not seen: a
+    // device closed, opened or stopped past the engine, through session().
+    void noteOwner() noexcept {
+        if (stopped_ || session_.state() != DeviceState::open || session_.owned()) return;
+        if (input_.enabled() && session_.fault() == DeviceFault::none) input_.disable(SendOff::controlLost);  // else the fault is what is told
+        lockSend();
+    }
+    bool stopped_{};  // a Stop, revoke() or a lost owner, and no Recover applied since
     U stoppedAt_{};   // the output's revision just before it
     // Participant slots: allocated once with the engine (never on the device
     // thread), stable addresses for AOO endpoints.

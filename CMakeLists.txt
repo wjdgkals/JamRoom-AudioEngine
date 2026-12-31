@@ -216,7 +216,9 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     endif()
     foreach(s n2 n3 n4 n6 n8 mix leave burst allgone reuse stop restart variable ceiling tx-cadence
               send-stop-race send-revoke send-revoke-session send-stop-reopen send-revoke-race send-reopen-race
-              send-resend-stop send-resend-revoke send-resend-mute send-resend-on send-fault)  # BL-057
+              send-resend-stop send-resend-revoke send-resend-mute send-resend-on send-fault
+              send-again-revoke send-again-session send-again-away send-again-told send-again-close send-again-fault send-again-faulted send-again-closed
+              send-again-plain send-again-lease)  # BL-057
         add_test(NAME engine_multi_${s} COMMAND mdev ${s})
         set_tests_properties(engine_multi_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()
