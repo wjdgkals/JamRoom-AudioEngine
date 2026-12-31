@@ -1,5 +1,5 @@
-state=held
-holder=run-20261231-0157
-started=2026-12-31T01:57:53Z
-heartbeat=2026-12-31T01:58:37Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261231-0157 2026-12-31T01:58:42Z Linux 52877415066 passed; Windows 52878354533 running
