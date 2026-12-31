@@ -1754,9 +1754,13 @@ public:
 
     // ---- owner control (Audio Core and send permission)
     Authority authority() const noexcept { return session_.authority(); }
+    // False: closed, or the owner is gone for good (revoked, or too late). Then
+    // nothing is sent either, however it was lost (BL-057).
     bool heartbeat() noexcept {
         input_.renew(clock_.now(clock_.data));
-        return session_.heartbeat(session_.authority());
+        const bool held = session_.heartbeat(session_.authority());
+        if (!held && session_.state() == DeviceState::open && input_.enabled()) input_.disable(SendOff::controlLost);
+        return held;
     }
     Result submitRecover(U id) noexcept {
         Command c{};
@@ -1778,14 +1782,39 @@ public:
         const U largest = biggest_.load(std::memory_order_relaxed);
         return cfg_.autoLead && largest && session_.state() == DeviceState::open && !leadHere(largest, callbackGcd_.load(std::memory_order_relaxed), rate_);
     }
-    bool poll(Result& r) noexcept { return session_.poll(r); }
-    bool enableSend() noexcept { return input_.enable(); }
+    // A Recover that was applied, but that a Stop, revoke() or another open()
+    // overtook before the host reads it here, opened nothing that is still open:
+    // it is reported as rejected, like one the Stop overtook in the queue (BL-057).
+    bool poll(Result& r) noexcept {
+        if (!session_.poll(r)) return false;
+        if (r.command.kind == CommandKind::recover && r.outcome == Outcome::applied) {
+            if (r.command.authority.owner != session_.authority().owner || !session_.owned()) {
+                r.outcome = Outcome::rejected;
+                r.reason = Reason::staleAuthority;
+            } else if (stopped_ && r.command.safetyRevision <= stoppedAt_) {
+                r.outcome = Outcome::rejected;
+                r.reason = Reason::unsafeRevision;
+            } else {
+                stopped_ = false;
+            }
+        }
+        return true;
+    }
+    // False: no input, the owner is gone, or no Recover was applied (and read
+    // with poll()) since the last Stop. Opening the device again does not undo a Stop.
+    bool enableSend() noexcept { return !stopped_ && session_.owned() && input_.enable(); }
     // Emergency Stop: send off, output stopped. Never resumes by itself.
     bool emergencyStop() noexcept {
         input_.disable(SendOff::emergencyStop);
+        stopped_ = true;
+        stoppedAt_ = session_.revision();  // every Recover asked for until now has this one at most
         return session_.stop(session_.authority());
     }
-    bool revoke() noexcept { return session_.revoke(session_.authority()); }
+    // The owner gives up control: send off and output stopped until open() or restart().
+    bool revoke() noexcept {
+        input_.disable(SendOff::controlLost);
+        return session_.revoke(session_.authority());
+    }
 
     DeviceSession& session() noexcept { return session_; }
     const DeviceSession& session() const noexcept { return session_; }
@@ -2015,7 +2044,16 @@ public:
                 copyToken_ = token;
                 copyAt_ = now;
                 copying_ = cfg_.repeatAfter && on;
+                // BL-057: AOO keeps blocks to send again when a peer asks. Those of a
+                // permission that has ended (Stop, mute, owner gone) are not.
+                bool mine = !kept_ || input_.sendAllowed(kept_, clock_.now(clock_.data));
+                if (!mine) (void)jamroom_aoo_forget(true);
                 for (int j = 0; j < 64 && aoo_source_send(src_); ++j) {}
+                if (!mine && !jamroom_aoo_forget(false)) {
+                    mine = true;
+                    kept_ = 0;
+                }
+                if (on && mine) kept_ = token;
                 copying_ = false;
                 if (cfg_.repeatAfter) repeat(s, now);
                 ++txSent_;
@@ -4609,6 +4647,8 @@ private:
     DeviceTimeline timeline_;
     DeviceTimeline skipped_;  // BL-022, skipStall: see axis()
     DeviceSession session_;
+    bool stopped_{};  // owner thread, BL-057: a Stop, and no Recover applied since
+    U stoppedAt_{};   // the output's revision just before it
     // Participant slots: allocated once with the engine (never on the device
     // thread), stable addresses for AOO endpoints.
     std::unique_ptr<std::array<Slot, maxPeers>> slots_;
@@ -4663,6 +4703,7 @@ private:
     FrameQueue::Shape shape_{};
     std::atomic<unsigned> resyncNeed_{1};  // this and aooCapacity_: set at every open, read by any thread
     int32_t resendLimit_{};
+    U kept_{};  // BL-057, TX worker: the permission of the sound AOO keeps to send again, 0: none
     U copyBlock_{}, copyToken_{}, copyAt_{};  // BL-050, TX worker: what is being sent
     bool copying_{};
     U refusedAt_{};                           // BL-051: since when nothing sent may be heard (0: it may)

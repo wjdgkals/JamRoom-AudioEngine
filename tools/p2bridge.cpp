@@ -224,7 +224,7 @@ struct Side {
 };
 
 // mode=body: what the operator types, and Ctrl+C or the window's close button.
-static std::atomic<char> bodyKey{0};
+static OperatorKeys bodyKey;
 static int runBody(const body::Options& o, const std::string& file) {
     const ConsoleSession console(bodyKey);  // before the log: until it is written
     const KeepAwake awake;
@@ -234,7 +234,7 @@ static int runBody(const body::Options& o, const std::string& file) {
         if (!log.open(file)) { std::fprintf(stderr, "log file exists already or cannot be written\n"); return 2; }
         std::thread([] {
             std::string s;
-            while (std::getline(std::cin, s)) if (!s.empty()) bodyKey = s[0];
+            while (std::getline(std::cin, s)) if (!s.empty()) bodyKey.put(s[0]);
         }).detach();
         body::Host host;
         host.sleepUs = napThunk;
@@ -242,7 +242,7 @@ static int runBody(const body::Options& o, const std::string& file) {
 #ifdef _WIN32
         host.sleeper = {nullptr, wintimer::winSleep};
 #endif
-        host.command = [] { return bodyKey.exchange(0); };
+        host.command = [] { return bodyKey.take(); };
         rc = body::run(o, host, log);
     }  // everything is written
     return rc;

@@ -5,6 +5,7 @@
 //
 //   pair_session_test held|reopen|silent|stall|self|leave|latency|echo|large DIR
 //   pair_session_test options|own|three|back DIR      (BL-056: more than two)
+//   pair_session_test keys DIR                        (BL-057: what the operator types)
 //   pair_session_test console DIR                     (a console that takes nothing)
 #include "ConsoleSession.hpp"
 #include "Measure.hpp"
@@ -213,6 +214,45 @@ static void console(const std::string& path) {
     expect(longestMs < 100, "nor does it hold up who writes a line");
 }
 
+// BL-057: a Stop is never lost, and is done before what was typed around it.
+static void keys() {
+    const auto all = [](std::initializer_list<char> typed) {
+        OperatorKeys k;
+        for (const char c : typed) k.put(c);
+        std::string t;
+        while (const char c = k.take()) t += c;
+        return t;
+    };
+    expect(all({}).empty() && all({'r'}) == "r", "one key is that key, once");
+    expect(all({'s', 'i'}) == "si", "a key typed right after a Stop does not replace it");
+    expect(all({'r', 's'}) == "s", "a Recover typed before a Stop is not done after it");
+    expect(all({'s', 'r'}) == "sr", "a Recover typed after a Stop is done after it");
+    expect(all({'q', 'i'}) == "qi" && all({'s', 'q'}) == "sq", "nor is the end of the session lost");
+    expect(all({'i', 'b'}) == "b", "of the others the latest counts");
+    // From another thread, as the console's: no Stop is missed.
+    OperatorKeys k;
+    std::atomic<bool> done{false};
+    std::atomic<int> stops{0};
+    constexpr int rounds = 2000;
+    std::thread typist([&] {
+        for (int i = 0; i < rounds; ++i) {
+            const int seen = stops;
+            k.put('r');
+            k.put('s');
+            k.put('i');
+            while (stops == seen) std::this_thread::yield();
+        }
+        done = true;
+    });
+    while (!done) {
+        const char c = k.take();
+        if (!c) { std::this_thread::yield(); continue; }
+        if (c == 's') ++stops;
+    }
+    typist.join();
+    expect(stops == rounds, "every one of 2000 Stops from another thread arrives");
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) return 2;
 #ifdef _WIN32
@@ -231,13 +271,15 @@ int main(int argc, char** argv) {
     };
     if (s == "options") {
         options();
+    } else if (s == "keys") {
+        keys();
     } else if (s == "console") {
         console(dir + ".log");
 #ifndef _WIN32
-        static std::atomic<char> key{0};
+        static OperatorKeys key;
         const ConsoleSession session(key);
         std::raise(SIGINT);
-        expect(key == 'q', "Ctrl+C is the key q: the session ends with its summary");
+        expect(key.take() == 'q', "Ctrl+C is the key q: the session ends with its summary");
 #endif
     } else if (s == "own") {
         a.more = {{"peer", "10.0.0.1,10.0.0.2"}, {"peer_port", std::to_string(port + 5) + "," + std::to_string(port)}};

@@ -214,7 +214,9 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         target_compile_options(mdev PRIVATE /Zi)
         target_link_options(mdev PRIVATE /DEBUG)
     endif()
-    foreach(s n2 n3 n4 n6 n8 mix leave burst allgone reuse stop restart variable ceiling tx-cadence)
+    foreach(s n2 n3 n4 n6 n8 mix leave burst allgone reuse stop restart variable ceiling tx-cadence
+              send-stop-race send-revoke send-revoke-session send-stop-reopen send-revoke-race send-reopen-race
+              send-resend-stop send-resend-revoke send-resend-mute send-resend-on send-fault)  # BL-057
         add_test(NAME engine_multi_${s} COMMAND mdev ${s})
         set_tests_properties(engine_multi_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()
@@ -466,6 +468,8 @@ if(JAE_BUILD_TOOLS)
             target_link_libraries(pair_session_test PRIVATE ws2_32 winmm)
         endif()
         add_test(NAME pair_options COMMAND pair_session_test options ${CMAKE_CURRENT_BINARY_DIR})  # BL-056
+        add_test(NAME pair_keys COMMAND pair_session_test keys ${CMAKE_CURRENT_BINARY_DIR})  # BL-057
+        set_tests_properties(pair_keys PROPERTIES TIMEOUT 60)
         add_test(NAME pair_console COMMAND pair_session_test console ${CMAKE_CURRENT_BINARY_DIR})  # BL-017
         set_tests_properties(pair_console PROPERTIES TIMEOUT 60)
         foreach(s held reopen silent stall self leave latency echo large own three back)

@@ -34,6 +34,9 @@
 //   fq_wait    RX tick -> the render callback that reads the frame (FrameQueue lead)
 //   out_buf    render callback entry -> the frame is played (device output buffer)
 // and total = played - sampled (their sum; also computed directly as a check).
+// lat_* is this total, with both device buffers in it. engine_p50 is from the
+// callback that took the frame in to the one that hands it out, as every other
+// tool measures (docs/TESTING.md 1a): smaller by the two device buffers.
 // Output: one `pair` line per direction, one `stage` line per direction, one
 // `result` line (verdict pass: every block identified, no lost/missing/late,
 // no gap after Recover). Exit 1 on fail, 2 on a setup error.
@@ -382,7 +385,7 @@ int main(int argc, char** argv) {
     }
     const char* stageName[]{"in_buf", "blk_fill", "tx_wake", "net", "rx_wait", "fq_wait", "out_buf"};
     bool pass = true;
-    std::vector<double> allTotal;
+    std::vector<double> allTotal, allEngine;
     U blocksAll = 0, identAll = 0;
     double worstP99 = 0, worstEnd = 0;
     for (unsigned l = 0; l < n; ++l) {
@@ -458,6 +461,7 @@ int main(int argc, char** argv) {
             blocksAll += r.checked;
             identAll += r.checked - r.failed;
             allTotal.insert(allTotal.end(), tot[qi].begin(), tot[qi].end());
+            allEngine.insert(allEngine.end(), engine[qi].begin(), engine[qi].end());
             worstP99 = std::max(worstP99, pct(tot[qi], 0.99));
             worstEnd = std::max(worstEnd, endMs);
             std::printf("pair %u->%u blocks=%llu ident=%llu lat_p50=%.3f p95=%.3f p99=%.3f max=%.3f lat_end=%.3f engine_p50=%.3f "
@@ -487,11 +491,11 @@ int main(int argc, char** argv) {
     pass &= txLate == 0 && rxLate == 0 && over == 0;
     for (auto& q : P) q.eng->close();
     std::printf("result n=%u dev=%s block=%u lead=%u aoo_ms=%d net_ms=%s jitter_ms=%s loss=%s blocks=%llu ident=%llu lat_p50=%.3f "
-                "p95=%.3f p99=%.3f max=%.3f worst_pair_p99=%.3f worst_lat_end=%.3f tx_late=%llu rx_late=%llu over=%llu verdict=%s\n",
+                "p95=%.3f p99=%.3f max=%.3f worst_pair_p99=%.3f worst_lat_end=%.3f engine_p50=%.3f tx_late=%llu rx_late=%llu over=%llu verdict=%s\n",
                 n, kv["dev"].c_str(), cfg.block, cfg.lead, cfg.aooBufferMs, kv["net_ms"].c_str(), kv["jitter_ms"].c_str(),
                 kv["loss"].c_str(), (unsigned long long)blocksAll, (unsigned long long)identAll, pct(allTotal, 0.5),
                 pct(allTotal, 0.95), pct(allTotal, 0.99), allTotal.empty() ? NAN : *std::max_element(allTotal.begin(), allTotal.end()),
-                worstP99, worstEnd, (unsigned long long)txLate, (unsigned long long)rxLate, (unsigned long long)over,
+                worstP99, worstEnd, pct(allEngine, 0.5), (unsigned long long)txLate, (unsigned long long)rxLate, (unsigned long long)over,
                 pass ? "pass" : "fail");
     (void)notReady; (void)tickMax; (void)tickMean; (void)verbose;
 #ifdef _WIN32

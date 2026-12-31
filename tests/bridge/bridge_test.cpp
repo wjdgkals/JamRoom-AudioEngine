@@ -806,6 +806,19 @@ static void safetyStop() {
                 (unsigned long long)remote, (unsigned long long)pr.body.get()->stopRequests.load(),
                 (unsigned long long)pr.body.get()->recoverRequests.load(), (unsigned long long)back);
     CHECK(pr.body.get()->recoverRequests.load() == 1 && back > 0);
+    // BL-057: what the body is told to do. Both pressed before it looks: the Stop alone.
+    unsigned stops = 0, recovers = 0;
+    h.takeRequests(stops, recovers);  // the first look: what was pressed before does nothing
+    const auto told = [&](unsigned a, unsigned b) { h.takeRequests(stops, recovers); return stops == a && recovers == b; };
+    CHECK(told(0, 0));
+    c.requestRecover();
+    CHECK(told(0, 1));
+    c.requestRecover();
+    c.requestStop();
+    CHECK(told(1, 0));
+    CHECK(told(0, 0));  // the Recover before the Stop does not come later either
+    c.requestRecover();
+    CHECK(told(0, 1));
 }
 
 // Bypass: output = input exactly, no remote; zero records keep the body's time running.

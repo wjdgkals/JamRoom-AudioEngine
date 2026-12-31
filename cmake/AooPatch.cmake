@@ -119,6 +119,10 @@
 # sent at once, ahead of the next block for everybody. The caller may say how many
 # more parts it answers on its thread (jamroom_aoo_requests, none by default: all).
 #
+# BL-057, source.cpp: what was sent is kept to be sent again on request, also once
+# the permission to send it has ended. The caller may have it dropped
+# (jamroom_aoo_forget). An empty place of that store was found as block -1.
+#
 # BL-032, sink.cpp: the format of a stream was asked for once. With that question or
 # its answer lost, the sender was never heard. Now it is asked for until it is there.
 # And a format that came again emptied the buffers of the stream that was playing:
@@ -155,7 +159,11 @@ function(jae_aoo_patched_source aoo_dir out_var)
     string(REPLACE "${bad}" "${good}" text "${text}")
     jae_aoo_replace("            if (datarequestqueue_.write_available()){"
                     "            if (jamroomRequests && --*jamroomRequests < 0) break; // JamRoom BL-032\n            if (datarequestqueue_.write_available()){")
-    set(text "#include \"JamroomAoo.hpp\"\nstatic thread_local int* jamroomRequests = nullptr;\nvoid jamroom_aoo_requests(int* left) noexcept { jamroomRequests = left; }\n${text}")
+    jae_aoo_replace("    if (send_format()){\n        didsomething = true;"
+                    "    if (jamroomForget){ // JamRoom BL-057\n        shared_lock lock(update_mutex_);\n        history_.clear();\n        jamroomForget = false;\n    }\n\n    if (send_format()){\n        didsomething = true;")
+    jae_aoo_replace("        auto block = history_.find(request.sequence);\n"
+                    "        if (request.sequence < 0) continue; // JamRoom BL-057: an emptied place, not a block\n        auto block = history_.find(request.sequence);\n")
+    set(text "#include \"JamroomAoo.hpp\"\nstatic thread_local bool jamroomForget = false;\nbool jamroom_aoo_forget(bool on) noexcept { const bool was = jamroomForget; jamroomForget = on; return was; }\nstatic thread_local int* jamroomRequests = nullptr;\nvoid jamroom_aoo_requests(int* left) noexcept { jamroomRequests = left; }\n${text}")
     set(dir "${CMAKE_BINARY_DIR}/aoo_patched")
     file(MAKE_DIRECTORY "${dir}")
     file(WRITE "${dir}/source.cpp.new" "${text}")

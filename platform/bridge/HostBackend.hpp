@@ -451,6 +451,7 @@ public:
         if (requestsSeen_) {
             stops = unsigned(s - stopSeen_);
             recovers = unsigned(r - recoverSeen_);
+            if (stops) recovers = 0;  // BL-057: which came first is not known, so the Stop wins
         }
         requestsSeen_ = true;
         stopSeen_ = s;

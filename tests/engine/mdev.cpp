@@ -2041,6 +2041,116 @@ int main(int argc, char** argv) {
         expect(clean(after.src[0]), "stop: listener 0's send resumes after its Recover");
     };
 
+    // BL-057: once the send is off by a Stop or because the owner is gone, only
+    // an explicit Recover after it turns it on again, whatever the host does.
+    // Participant 0 alone makes sound, so what 1 hears is what 0 sends.
+    const auto sendOff = [](const std::string& name, int how) {
+        auto s = build(3);
+        make(*s, 2);
+        for (auto& q : s->p) q.dev->gen = [](U) { return 0.f; };
+        s->p[0].dev->gen = [](U k) { return float(0.2 * std::cos(6.283185307179586 * std::fmod(220 * double(k) / 48000, 1.0))); };
+        mesh(*s, 3);
+        s->noRef = true;
+        auto& e = *s->p[0].eng;
+        auto& own = s->p[0].own;
+        const std::string n = name + ": ";
+        U asked = 0;
+        int k = 0;
+        bool tried = false, sent = false;  // sent: enableSend() said yes when it must not
+        // Seen right after the device's callback, before the host polls.
+        s->fine = [&](double t, Sim& m) {
+            const bool race = how == 0 || how == 4 || how == 5;
+            if (race) {  // a Stop (4: revoke(), 5: another open()) overtakes the result of a Recover that was applied
+                if (k == 0 && t >= 11) { ++k; expect(e.emergencyStop(), n + "Stop"); }
+                if (k == 1 && t >= 11.5) { ++k; own.recover(); asked = own.recoverId; }
+                if (k == 2 && e.session().outputOpen()) {
+                    ++k;
+                    expect(!own.applied && !own.find(asked, Outcome::applied), n + "the Recover opened the output, and the host has not read it");
+                    expect(how == 0 ? e.emergencyStop() : how == 4 ? e.revoke() : e.restart() == OpenError::none, n + "overtaken");
+                }
+            }
+            if (how == 1 && !k && t >= 12) { ++k; expect(e.revoke(), n + "revoked"); }
+            if (how == 2 && !k && t >= 12) { ++k; expect(e.session().revoke(e.authority()), n + "revoked, past the engine"); }
+            if (how == 3 && !k && t >= 12) { ++k; expect(e.emergencyStop() && e.restart() == OpenError::none, n + "stopped, and the device opened again"); }
+            // A host that turns the send on without asking whether it may.
+            // Once: each call is a new permission, and that alone is a moment of silence.
+            if (!tried && t >= 13) { tried = true; sent = e.enableSend(); }
+            if (how == 4 && k == 3 && t >= 14) { ++k; expect(e.restart() == OpenError::none, n + "the device opened again"); }
+            if (how != 1 && how != 2 && k < 9 && t >= 14.5) { k = 9; m.p[0].own.recover(); }
+            if ((how == 1 || how == 2) && k == 1 && t >= 14) { k = 8; expect(e.restart() == OpenError::none, n + "the device opened again"); }
+            if ((how == 1 || how == 2) && k == 8 && t >= 14.5) { k = 9; m.p[0].own.recover(); }
+        };
+        SendOff why{};
+        s->event = [&](double t, Sim&) { if (t < 13) why = e.input().offReason(); };
+        run(*s, {0, 1, 2});
+        const auto level = [&](double from, double to) {
+            double sum = 0;
+            for (U f = sec(from); f < sec(to); ++f) sum += double(s->p[1].dev->left[f]) * s->p[1].dev->left[f];
+            return std::sqrt(sum / double(sec(to) - sec(from)));
+        };
+        const double before = level(9, 10.5), off = level(12.3, 14.5), after = level(16, 17.5);
+        std::printf("INFO %sheard by the other: %.4f before, %.4f while off, %.4f after a new Recover; reason %s\n", n.c_str(), before, off, after, sendOffName(why));
+        expect(before > 0.13 && off == 0, n + "nothing is sent any more");
+        expect(!sent, n + "enableSend() is refused");
+        expect(why == (how == 1 || how == 2 || how == 4 ? SendOff::controlLost : how == 3 || how == 5 ? SendOff::deviceGeneration : SendOff::emergencyStop), n + "the reason is told");
+        if (how == 0 || how >= 4) expect(own.find(asked, Outcome::rejected) && own.find(asked, Outcome::rejected)->reason == (how == 0 ? Reason::unsafeRevision : Reason::staleAuthority), n + "the overtaken Recover is reported as rejected");
+        expect(own.applied && after > 0.13, n + "an explicit Recover after it is heard and sent again");
+    };
+    tests["send-stop-race"] = [sendOff] { sendOff("send-stop-race", 0); };
+    tests["send-revoke"] = [sendOff] { sendOff("send-revoke", 1); };
+    tests["send-revoke-session"] = [sendOff] { sendOff("send-revoke-session", 2); };
+    tests["send-stop-reopen"] = [sendOff] { sendOff("send-stop-reopen", 3); };
+    tests["send-revoke-race"] = [sendOff] { sendOff("send-revoke-race", 4); };
+    tests["send-reopen-race"] = [sendOff] { sendOff("send-reopen-race", 5); };
+    // The last blocks before a Stop are lost on the way, and the peer asks for
+    // them after it: it does not get them. The peer's settings decide whether it asks.
+    for (const char* how : {"on", "stop", "revoke", "mute"}) tests[std::string("send-resend-") + how] = [how = std::string(how)] {
+        const std::string n = "send-resend-" + how + ": ";
+        auto s = build(2);
+        s->aooMs = 80;
+        s->p[1].fault = std::make_unique<FaultPlan>();
+        s->p[1].fault->delayUs = 20000;
+        s->p[1].fault->rules = {{0, 11.985, 11.999, 1, 0}};
+        make(*s, 1);
+        mesh(*s, 2);
+        auto& e = *s->p[0].eng;
+        const auto& heard = s->p[1].eng->peerStats(0);
+        bool done = false;
+        U asked = 0, came = 0;
+        s->fine = [&](double t, Sim&) {
+            if (done || t < 12) return;
+            done = true;
+            asked = heard.resendAsked.load();
+            came = heard.resendCame.load();
+            if (how == "stop") (void)e.emergencyStop();
+            if (how == "revoke") (void)e.revoke();
+            if (how == "mute") e.input().setMute(true);
+        };
+        run(*s, {0, 1});
+        asked = heard.resendAsked.load() - asked;
+        came = heard.resendCame.load() - came;
+        std::printf("INFO %sasked for %llu times, came %llu\n", n.c_str(), (unsigned long long)asked, (unsigned long long)came);
+        expect(asked > 0, n + "the peer asks for what was lost");
+        expect(how == "on" ? came > 0 : came == 0, n + (how == "on" ? "and gets it while the sender sends" : "and does not get what was played before"));
+    };
+    // The device's fault stays the reason that is told, however long it is closed.
+    tests["send-fault"] = [] {
+        auto s = build(2);
+        make(*s, 1);
+        mesh(*s, 2);
+        bool failed = false;
+        unsigned told = 0, wrong = 0;
+        s->event = [&](double t, Sim& m) {
+            if (!failed && t >= 11) { failed = true; m.p[0].dev->fail(); return; }
+            if (t < 11.1) return;
+            const auto r = m.p[0].eng->summary();
+            ++told;
+            wrong += r.sending || r.sendOff != SendOff::deviceFault;
+        };
+        run(*s, {0, 1});
+        expect(told > 100 && wrong == 0, "send-fault: a device fault is told as the reason until the device is opened again");
+    };
+
     // Explicit restart of one participant with two peers.
     tests["restart"] = [] {
         auto s = build(3);

@@ -78,6 +78,7 @@
 | 짧은 통신 장애 | A, D | `pair-gap`, `pair-stall`, `hold-return`, `fill-return-*`, `fill-variable`, `fill-rate`, `recover-256/128/64`, `engine_recovery_*` |
 | 장시간 통신 장애 | A, D | `hold-timeout`, `fill-long`, `fill-budget`, `engine_recovery_*`(3 s) |
 | 복구 중 추가 장애 | A, D | `hold-repeat`, `fill-repeat`, `fill-flap`, `fill-fault`, `recover-irregular-*`, `conceal-resync-*` |
+| 정지·소유권 철회 뒤의 송신, 정지와 Recover가 겹침 | A, F, H | `engine_multi_send-*`, `bridge_safety_stop`, `pair_keys`(BL-057) |
 | 복구 중 사용자 Stop | A, D | `hold-stop`, `fill-stop`, `fill-revoke`, `engine_recovery_*`(재동기 중 정지) |
 | 참가자 입장·퇴장, 스트림 교체 | 전체 | `engine_multi_*`, `hold-leave`, `fill-leave`, `fill-restart`, `fill-takeover` |
 | 다른 참가자 장애가 정상 참가자에 미치는 영향 | A, D | `engine_recovery_*`, `slack-other`, `slot-wait`, `slot-limit`, `mixed-other-*` |

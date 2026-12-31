@@ -179,7 +179,7 @@ int runPair(int argc, char** argv) {
     if (o.cfg.input == InputSource::device && inputs < 1) { std::fprintf(stderr, "input=device needs inputs=1 (or 2, with stereo=1)\n"); return 1; }
     if (inputs == 2 && o.cfg.sendChannels != 2) { std::fprintf(stderr, "inputs=2 needs stereo=1: else only the first one is sent\n"); return 1; }
     if (kv["rate"] != "48000") { std::fprintf(stderr, "pair runs at rate=48000 only\n"); return 1; }
-    static std::atomic<char> key{0};
+    static OperatorKeys key;
     const ConsoleSession console(key);  // before the log: until it is written
     pair::Log log;
     if (!log.open(o.log)) { std::fprintf(stderr, "log file exists already or cannot be written\n"); return 1; }
@@ -190,13 +190,13 @@ int runPair(int argc, char** argv) {
     wl::JuceBackend dev(std::move(type));
     std::thread([] {
         std::string s;
-        while (std::getline(std::cin, s)) if (!s.empty()) key = s[0];
+        while (std::getline(std::cin, s)) if (!s.empty()) key.put(s[0]);
     }).detach();
     pair::Host host;
     host.sleeper = EngineHost::sleeper();
     host.threadInit = EngineHost::threadInit;
     host.messages = wl::pumpMessages;
-    host.command = [] { return key.exchange(0); };
+    host.command = [] { return key.take(); };
     host.deviceIsFree = [] { return !jamroom::bridge::bridgePluginActive(); };
     host.latency = [&] { return std::pair{dev.inputLatency(), dev.outputLatency()}; };
     host.opened = [&](pair::Log& l) {
@@ -242,7 +242,7 @@ int main(int argc, char** argv) {
         if (eq == std::string::npos || !kv.count(a.substr(0, eq))) { std::fprintf(stderr, "unknown argument %s\n", argv[i]); return 1; }
         kv[a.substr(0, eq)] = valueOf(a.substr(0, eq), i, argc, argv);
     }
-    static std::atomic<char> cmd{0};
+    static OperatorKeys cmd;
     const ConsoleSession console(cmd);  // before the log: until it is written
     pair::Log log;  // a selection in the window holds up neither the owner below nor the file
     if (!log.open(kv["log"])) { std::fprintf(stderr, "log file exists already or cannot be written\n"); return 1; }
@@ -337,7 +337,7 @@ int main(int argc, char** argv) {
     std::thread input([] {
         std::string s;
         while (!quit && std::getline(std::cin, s))
-            if (!s.empty()) cmd = s[0];
+            if (!s.empty()) cmd.put(s[0]);
     });
     input.detach();
     log.line("P2WIN ready: r=Recover (opens A's output), s=emergency Stop, t=restart device, i=status, q=quit\n");
@@ -367,7 +367,7 @@ int main(int argc, char** argv) {
                 log.line("P2WIN t=%.3f recover not applied outcome=%d reason=%d\n", t, int(r.outcome), int(r.reason));
             }
         }
-        switch (cmd.exchange(0)) {
+        switch (cmd.take()) {
         case 'r':
             aRequested = true;
             ++aId;

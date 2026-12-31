@@ -40,6 +40,10 @@ void jamroom_aoo_resend(const JamroomResend* hooks) noexcept;
 // thread lets a sink ask for again; counted down, the rest is dropped (below 0
 // then). nullptr: any number.
 void jamroom_aoo_requests(int* left) noexcept;
+// BL-057: while on, the next aoo_source_send() on this thread first drops what
+// that source keeps to send again when a sink asks. Returns whether that is
+// still to be done (it had none to drop it from, or it does not play).
+bool jamroom_aoo_forget(bool on) noexcept;
 // BL-014: a block played as zeros because it never came, among those
 // aoo_sink_process() took on this thread: where it begins, in frames from the
 // start of that call's output, and how many frames it lasts there. The sender's

@@ -14,9 +14,30 @@ build/p2multi --allow-loopback-and-recover 4 24 fault=gap fault_ms=100   # 4.5.5
 
 새니타이저(GCC/Clang): `-DJAE_SANITIZE=address,undefined` 또는 `-DJAE_SANITIZE=thread`. UBSan 보고는 종료 코드에 반영되지 않으므로 `UBSAN_OPTIONS=halt_on_error=1`을 주고 출력에서 `runtime error`를 확인한다.
 
+## 1a. 지연을 재는 기준
+
+지연을 적거나 비교할 때 어느 기준인지 함께 적는다. 기준이 다른 값은 서로 비교하지 않는다. 이 저장소의 기본은 **콜백→콜백**이다.
+
+| 기준 | 시작 → 끝 | 도구와 값 |
+|---|---|---|
+| **콜백→콜백**(기본) | 보내는 쪽 입력 콜백 → 듣는 쪽 출력 콜백. 장치 버퍼, 드라이버, 변환기는 뺀다 | `p2multi` `latency_ms_*`, `p2bridge` `e2e`·`quality … latency_ms_*`(`bridge latency_ms`는 브릿지만의 지연이라 다르다), `p2win pair` `heard_ms`·`mean_of_both_ms`, `p2lat` `engine_p50`, `mdev` `lag_ms`(프레임 수) |
+| **녹음→재생**(모델) | 위에 입력과 출력의 장치 버퍼 한 칸씩을 더한 것 | `p2lat` `lat_*`(가상 시간만) |
+| **드라이버가 말하는 값 포함** | 콜백→콜백에 드라이버가 알린 입출력 지연을 더한 것. 잰 값이 아니다 | `p2win pair` `heard_with_drivers_ms` |
+| **실제 전체** | 변환기까지. 케이블로 잰다 | `p2win pair echo=1`, `docs/PAIR_TEST_GUIDE_KO.md` 7a절 |
+
+앞의 두 기준은 같은 소리에서 장치 버퍼 두 칸만큼 다르다. `p2lat seconds=12`(2명, 가상 시간). 256은 기본값, 128은 `dev=128 block=128 lead=3 aoo_ms=5`, 64는 `dev=64 block=64 lead=4 aoo_ms=5`:
+
+| 장치·블록 | 녹음→재생 | 콜백→콜백 | 차이 | 버퍼 두 칸 |
+|---|---|---|---|---|
+| 256 | 42.10 ms | 31.45 ms | 10.65 | 10.67 |
+| 128 | 21.75 ms | 16.35 ms | 5.40 | 5.33 |
+| 64 | 16.78 ms | 14.15 ms | 2.63 | 2.67 |
+
+중앙값끼리의 차이라 조금 어긋난다. 잠겼거나 소리를 찾지 못한 구간은 지연 0이 아니라 값 없음으로 적고, 전달률이나 끊김으로 따로 센다.
+
 ## 2. 시험 목록
 
-2026-12-28 현재 전체 765개(결정적 733, 실시간 26, 장시간 6. Linux, 도구 켬). 표는 묶음별 설명이고, 정확한 목록과 개수는 `ctest --test-dir build -N`(라벨은 `-L`, `-LE`)이 기준이다.
+2026-12-31 현재 전체 780개(결정적 748, 실시간 26, 장시간 6. Linux, 도구 켬). 표는 묶음별 설명이고, 정확한 목록과 개수는 `ctest --test-dir build -N`(라벨은 `-L`, `-LE`)이 기준이다.
 
 | 묶음 | CTest 이름 | 개수 | 장치 | 내용 |
 |---|---|---|---|---|
