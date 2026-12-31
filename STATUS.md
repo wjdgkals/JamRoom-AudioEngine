@@ -43,6 +43,7 @@ baseline: b640865 유지(APR-013 사용자 답 대기)
 
 | 날짜 | 워크플로 | 실행 ID | 커밋 | 입력 | 결과 |
 |---|---|---|---|---|---|
+| 2026-12-31 | Linux | 52905316264(일부) | `0bf2044`(코드 `9ba7c7e`) | sanitizers(8분할) | build-test 2/2(결정적 368개씩 2묶음, 실시간 26/26), ASan/UBSan 8/8, TSan 5/8(4–8번) 성공. 새니타이저 보고 0. `pair_console`은 TSan에서도 성공. TSan 1–3번 진행 중(06:09), 실패 0 |
 | 2026-12-31 | Linux | 52890278478(최종) | `9678f98`(코드 `9ba7c7e`) | sanitizers(5분할), bridge | 실행 전체는 **취소됨**(TSan 4번이 작업 시간 제한 2시간을 넘김). 그 작업은 140/147 통과, 4개 실행 중, 3개 시작 전이었고 실패와 경합 보고는 0. 끝나지 않은 시험: `engine_sinc_headroom-128`, `engine_sinc_rate-far-64`, `engine_clock_clock-ppm25`, `engine_clock_clock-host`, `engine_clock_reanchor-hw-listener`, `engine_quality`, `pair_console`. 나머지 성공: build-test 2/2, bridge, ASan/UBSan 5/5, TSan 4/5. 멈춤이 아니라 오래 걸리는 시험이 한 작업에 몰린 것(시험 시간으로 계산한 예상 117분). 8분할로 고침 |
 | 2026-12-31 | Windows | 52890280663(최종) | 같음 | bridge | **전체 성공**(msvc 결정적 735/735, JUCE 5/5, 실시간 26/26, bridge). 벤치의 관찰은 아래 줄 |
 | 2026-12-31 | Linux | 52890278478(일부) | `9678f98`(코드 `9ba7c7e`) | sanitizers(5분할), bridge | build-test 2/2(결정적 736, 실시간 26/26), bridge, ASan/UBSan 3/5 성공. ASan/UBSan 2개와 TSan 5개 진행 중(03:58), 실패 0. 브릿지 30초 벤치 4/4, 언더런 0. pluginval 단계의 콜백 몰아 부르기에서 언더런과 `stalled` 1회가 기록됐고, 그 뒤의 Recover 단계는 성공 |
