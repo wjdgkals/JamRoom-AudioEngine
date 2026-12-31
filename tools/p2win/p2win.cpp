@@ -56,6 +56,7 @@
 #include "WinTimer.hpp"
 #include "BuildId.hpp"
 #include "ConsoleSession.hpp"
+#include "ConsoleText.hpp"
 #include "bridge/PcmBridge.hpp"
 #include "PairSession.hpp"
 
@@ -87,6 +88,12 @@ std::unique_ptr<juce::AudioIODeviceType> makeType(const std::string& type) {
     if (type == "wasapi-exclusive") return wl::makeWasapi(wl::WasapiMode::exclusive);
     if (type == "asio") return wl::makeAsio();  // null without the official SDK build
     return nullptr;
+}
+
+// The value of argument `i`, key=value. A device name in UTF-8, as JUCE has it.
+std::string valueOf(const std::string& key, int i, int argc, char** argv) {
+    const bool name = key == "device" || key == "input_device";
+    return (name ? utf8Argument(i, argc, argv[i]) : std::string(argv[i])).substr(key.size() + 1);
 }
 
 int list() {
@@ -121,7 +128,7 @@ int probeDevice(int argc, char** argv) {
         const std::string a = argv[i];
         const auto eq = a.find('=');
         if (eq == std::string::npos || !kv.count(a.substr(0, eq))) { std::fprintf(stderr, "unknown argument %s\n", argv[i]); return 1; }
-        kv[a.substr(0, eq)] = a.substr(eq + 1);
+        kv[a.substr(0, eq)] = valueOf(a.substr(0, eq), i, argc, argv);
     }
     auto type = makeType(kv["type"]);
     if (!type) { std::printf("P2WIN probe error=type %s not available in this build\n", kv["type"].c_str()); return 1; }
@@ -159,7 +166,7 @@ int runPair(int argc, char** argv) {
         const auto eq = a.find('=');
         const auto k = a.substr(0, eq);
         if (eq == std::string::npos || (!kv.count(k) && !pair::Options::keys().count(k))) { std::fprintf(stderr, "unknown argument %s\n", argv[i]); return 1; }
-        kv[k] = a.substr(eq + 1);
+        kv[k] = valueOf(k, i, argc, argv);
     }
     pair::Options o;
     if (!o.parse(kv)) { std::fprintf(stderr, "bad argument: %s\n", o.error.c_str()); return 1; }
@@ -215,6 +222,7 @@ const char* stateName(wl::DeviceState s) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    const Utf8Console text;  // device names (list, probe)
     juce::ScopedJuceInitialiser_GUI juceInit;
     if (argc >= 2 && std::string(argv[1]) == "list") return list();
     if (argc >= 2 && std::string(argv[1]) == "probe") return probeDevice(argc, argv);
@@ -232,7 +240,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         const auto eq = a.find('=');
         if (eq == std::string::npos || !kv.count(a.substr(0, eq))) { std::fprintf(stderr, "unknown argument %s\n", argv[i]); return 1; }
-        kv[a.substr(0, eq)] = a.substr(eq + 1);
+        kv[a.substr(0, eq)] = valueOf(a.substr(0, eq), i, argc, argv);
     }
     static std::atomic<char> cmd{0};
     const ConsoleSession console(cmd);  // before the log: until it is written

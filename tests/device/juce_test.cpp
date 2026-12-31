@@ -4,6 +4,9 @@
 // it never creates, opens or starts a device. "messages": what a driver tells
 // JUCE reaches the session only through the owner's pumpMessages().
 #include "JuceWasapi.hpp"
+#ifdef _WIN32
+#include "ConsoleText.hpp"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -279,6 +282,46 @@ int messages() {
     return 0;
 }
 
+#ifdef _WIN32
+// A device with a Korean name, typed on the command line: this program again,
+// started as a console starts one. "names" is the parent, "name" the child.
+int names() {
+    wchar_t self[MAX_PATH]{};
+    REQUIRE(GetModuleFileNameW(nullptr, self, MAX_PATH) > 0);
+    std::wstring line = L"\"" + std::wstring(self) + L"\" name device=\"\uC2A4\uD53C\uCEE4(USB 2.0)\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    REQUIRE(CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi));
+    DWORD rc = 1;
+    REQUIRE(WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &rc));
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    REQUIRE(rc == 0);
+    std::printf("juce_names=ok\n");
+    return 0;
+}
+int name(int argc, char** argv) {
+    using namespace jamroom::audio::p2;
+    const auto value = [](const std::string& a) { return a.substr(a.find('=') + 1); };
+    Rig rig;
+    rig.script.names.add(juce::String(L"\uC2A4\uD53C\uCEE4(USB 2.0)"));
+    const auto typed = value(utf8Argument(2, argc, argv[2]));
+    REQUIRE(rig.session.list().back() == typed);
+    // Without it: the name in the code page is no device of the list.
+    if (GetACP() != CP_UTF8) REQUIRE(rig.session.open({value(argv[2]), 48000, 128}) == OpenError::notListed);
+    REQUIRE(rig.session.open({typed, 48000, 128}) == OpenError::none);
+    const UINT before = GetConsoleOutputCP();
+    {
+        const Utf8Console text;
+        REQUIRE(GetConsoleOutputCP() == (before ? UINT(CP_UTF8) : 0));
+    }
+    REQUIRE(GetConsoleOutputCP() == before);
+    std::printf("juce_names acp=%u console=%u\n", GetACP(), before);
+    return 0;
+}
+#endif
+
 // Optional ASIO: with an SDK build, scan registry names only and never create
 // a device (that would load a vendor driver). Without it, the type is absent
 // and an ASIO request fails without falling back to WASAPI or anything else.
@@ -320,12 +363,18 @@ int wasapiList() {
 
 int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI init;
+#ifdef _WIN32
+    if (argc == 3 && std::string_view(argv[1]) == "name") return name(argc, argv);
+#endif
     if (argc != 2) return 2;
-    const std::string_view name(argv[1]);
-    if (name == "glue") glue();
-    else if (name == "wasapi_list") return wasapiList();
-    else if (name == "messages") return messages();
-    else if (name == "asio") return asio();
+    const std::string_view test(argv[1]);
+    if (test == "glue") glue();
+    else if (test == "wasapi_list") return wasapiList();
+    else if (test == "messages") return messages();
+    else if (test == "asio") return asio();
+#ifdef _WIN32
+    else if (test == "names") return names();
+#endif
     else return 2;
     return 0;
 }
