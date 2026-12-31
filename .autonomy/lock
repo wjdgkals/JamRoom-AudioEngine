@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261231-0357 2026-12-31T03:58:39Z Linux 52890278478 and Windows 52890280663 still running, no failure so far; APR-014 waits for the user
+state=held
+holder=run-20261231-0457
+started=2026-12-31T04:57:43Z
+heartbeat=2026-12-31T04:57:43Z
+note=-
