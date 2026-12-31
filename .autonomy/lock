@@ -1,5 +1,5 @@
-state=held
-holder=run-20261231-0457
-started=2026-12-31T04:57:43Z
-heartbeat=2026-12-31T05:10:07Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261231-0457 2026-12-31T05:10:10Z Linux 52905316264 (sanitizers, 8 parts) running; next run records it
