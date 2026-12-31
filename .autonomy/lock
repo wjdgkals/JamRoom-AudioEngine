@@ -1,5 +1,5 @@
-state=held
-holder=run-20261231-0627
-started=2026-12-31T06:27:58Z
-heartbeat=2026-12-31T06:27:58Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261231-0627 2026-12-31T06:28:19Z cloud stage ended (APR-014); paused, real-device tests next
