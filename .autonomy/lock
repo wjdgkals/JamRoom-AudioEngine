@@ -1,5 +1,5 @@
-state=held
-holder=run-20261231-0057
-started=2026-12-31T00:57:38Z
-heartbeat=2026-12-31T01:24:37Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261231-0057 2026-12-31T01:25:07Z D-117, D-118 fixed; Windows 52878354533 and Linux 52877415066 running
