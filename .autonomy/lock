@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261231-0557 2026-12-31T06:25:51Z Linux 52905316264 passed; no open work, waiting for APR-012/013/014
+state=held
+holder=run-20261231-0627
+started=2026-12-31T06:27:58Z
+heartbeat=2026-12-31T06:27:58Z
+note=-
