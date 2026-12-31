@@ -1,5 +1,5 @@
-state=held
-holder=run-20261231-0257
-started=2026-12-31T02:57:47Z
-heartbeat=2026-12-31T02:58:30Z
-note=-
+state=free
+holder=-
+started=-
+heartbeat=-
+note=last=run-20261231-0257 2026-12-31T02:59:28Z Windows 52878354533 passed; Linux 52890278478 and Windows 52890280663 running; APR-014 waits for the user
