@@ -16,7 +16,7 @@
 | 마지막 완료 단계 | 4.5.5j.1 Bridge Stabilization(2026-12-24 승인) |
 | 개발 전략 | **최종 통합과 실측 준비(2026-12-28, D-105)**: 새 연구 옵션 중단, 미해결 항목을 A/B/C/D로 분류하고 A만 진행, 공식 최대 6명, 종료 조건 8개. 순서와 조건은 `ROADMAP.md` 3.1절. 앞선 전략(D-029, D-040, D-041)의 구조와 원칙은 유지 |
 | 진행 단계 | **Final-B 통합 엔진 검증(BL-023).** 6인 검증(BL-054)은 가상 시험과 CI까지 완료. Phase A–E, H의 자율 구현은 대부분 끝났고 F·G는 실제 장치를 기다린다. 128·64 브릿지 언더런(BL-002)은 미해결 |
-| 현재 작업 | 실제 장치 연결과 시험 도구의 결함(BL-023·BL-017, D-113–116)의 CI 확인. 수정은 끝났고 Windows CI가 남음 |
+| 현재 작업 | 실제 장치 연결과 시험 도구의 결함(BL-023·BL-017, D-113–117)의 CI 확인. 수정은 끝났고 Windows CI가 남음 |
 | 다음 작업 | Windows CI(`asio` 입력) 시작과 결과 반영 → `ROADMAP.md` 3.1절 종료 조건 점검과 종료 제안. 승격(APR-013)은 사용자 승인 뒤 |
 | 제품 기본값 | 256/256/리드 2/AOO 10 ms, 브릿지 body 축·poll 기상(변경 없음). 개발 브랜치 기본 동작(D-032·D-037·D-046, 최종 제품 설정 아님): `leadSlack` 켬, 점유 보정 **모드 5**(APR-008, D-074. 되돌리기 `occ=3`), `txLateBlocks`=리드, `steadyRefill` 켬, `aooResendLimit=-2`, **`autoLead` 켬**(APR-010, D-093. 되돌리기 `autolead=0`). `supplyHoldMs` 0, `trimStart`·`slackPerPeer` 꺼짐 |
 | 미해결 문제 | 두 컴퓨터의 시계 차이로 인한 끊김(BL-004)은 기본값에서 해결(가상, 실제 두 컴퓨터 확인 전), **실제 데이터 부족 한 번이 Recover까지의 무음이 되는 문제**(2명 128에서 불규칙 지각 최대 16 ms면 8/8 잠김. BL-013, BL-010), 공유 실행기에서 콜백이 마감을 넘기면 잠김(BL-028, 분류 완료·회귀 근거 없음, 선점 원인은 실제 장치에서 확인), 128·64 브릿지 언더런(BL-002, 보류·미해결), 128 장시간 지연 변화(BL-004), 실제 ASIO·DAW·인터넷 미검증(BL-201–203) |
@@ -26,8 +26,8 @@
 ```
 id: BL-023 앱과 시험 도구가 실제 장치를 다루는 부분(Level 2, 장치 어댑터의 도우미 함수, 도구, 빌드 설정, 시험, 문서. 엔진과 안전 계약 변경 없음)
 done_when: consumer_build(Windows에서는 실제 장치 어댑터 포함)와 juce_messages가 Windows CI에서 성공하고, Linux 결정적 회귀 성공
-checkpoint: f1cb37a. 시험이 끝난 뒤의 분석이 몇 분씩 걸리던 결함 수정(D-116). 앞 커밋 3178591: 화면이 막히거나 창을 닫을 때의 시험 도구 결함과 절전 방지(D-115). 앞 커밋 21fccfc: p2win이 드라이버의 변경·분리 알림을 받지 못하던 결함 수정(D-114), 앱용 타깃 jae_juce_device, 문서 빈칸 보완. 로컬 결과는 실행 이력 run-20261230-2157
-next_command: ① Windows 52866363265의 결과를 적음(juce_messages, consumer_build의 ASIO 구성, pair_console, measure_locked, engine_host_engine의 절전 요청, build_cmd_rc). 진행 중이면 windows.yml을 새로 시작하지 않음 ② 성공이면 ROADMAP 3.1절 종료 조건을 점검하고 종료 제안(APR). 새 일을 만들지 않음 ③ 실패면 원인을 분류하고 고침
+checkpoint: 357d898. 이름이 한글인 장치를 열지 못하던 결함 수정(D-117, 시험 juce_names). 앞 커밋 f1cb37a: 시험이 끝난 뒤의 분석이 몇 분씩 걸리던 결함 수정(D-116). 앞 커밋 3178591: 화면이 막히거나 창을 닫을 때의 시험 도구 결함과 절전 방지(D-115). 앞 커밋 21fccfc: p2win이 드라이버의 변경·분리 알림을 받지 못하던 결함 수정(D-114), 앱용 타깃 jae_juce_device, 문서 빈칸 보완. 로컬 결과는 실행 이력 run-20261230-2157
+next_command: ⓪ 357d898은 52866363265에 들어 있지 않다. 그 실행이 끝난 뒤 windows.yml을 asio=true로 시작해 juce_names를 확인 ① Windows 52866363265의 결과를 적음(juce_messages, consumer_build의 ASIO 구성, pair_console, measure_locked, engine_host_engine의 절전 요청, build_cmd_rc). 진행 중이면 windows.yml을 새로 시작하지 않음 ② 성공이면 ROADMAP 3.1절 종료 조건을 점검하고 종료 제안(APR). 새 일을 만들지 않음 ③ 실패면 원인을 분류하고 고침
 open: Windows 확인은 mingw와 Wine까지만 함(MSVC, 실제 Windows, 실제 드라이버 미확인)
 baseline: b640865 유지(APR-013 사용자 답 대기)
 미해결 그대로: BL-002, BL-028, BL-038 ②③④. APR-009·APR-011 보류. APR-012·APR-013 사용자 답 대기
