@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261231-0950 2026-12-31T11:38:08Z BL-057 done, CI passed; paused, real-device tests next
+state=held
+holder=run-20261231-1209
+started=2026-12-31T12:09:12Z
+heartbeat=2026-12-31T12:09:12Z
+note=-
