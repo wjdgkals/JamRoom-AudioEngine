@@ -40,7 +40,8 @@ public:
 
 private:
     SincTable() noexcept {
-        constexpr double pi = 3.14159265358979323846, band = 2 * edge;
+        // static: MSVC without /permissive- (an app's default) reads no other one in a lambda.
+        static constexpr double pi = 3.14159265358979323846, band = 2 * edge;
         const auto sinc = [](double x) { return std::fabs(x) < 1e-12 ? 1.0 : std::sin(pi * x) / (pi * x); };
         const auto fit = [&](double x) { return band * sinc(band * x) + sinc(2 * low * x); };
         // The error over the band is least where R h = r (Cholesky, R = L L').
