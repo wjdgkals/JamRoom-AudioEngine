@@ -78,7 +78,7 @@
 | 짧은 통신 장애 | A, D | `pair-gap`, `pair-stall`, `hold-return`, `fill-return-*`, `fill-variable`, `fill-rate`, `recover-256/128/64`, `engine_recovery_*` |
 | 장시간 통신 장애 | A, D | `hold-timeout`, `fill-long`, `fill-budget`, `engine_recovery_*`(3 s) |
 | 복구 중 추가 장애 | A, D | `hold-repeat`, `fill-repeat`, `fill-flap`, `fill-fault`, `recover-irregular-*`, `conceal-resync-*` |
-| 정지·소유권 철회·상실 뒤의 송신(장치를 다시 연 뒤 포함), 정지와 Recover가 겹침 | A, F, H | `engine_multi_send-*`, `bridge_safety_stop`, `pair_keys`(BL-057, BL-058) |
+| 정지·소유권 철회·상실 뒤의 송신(장치를 다시 연 뒤 포함), 정지와 Recover가 겹침 | A, F, H | `engine_multi_send-*`(`send-orders`, `send-orders-at-once`: 소유자 호출 15가지의 모든 세 단계 순서 뒤의 송신 요청. 작업 스레드, 동시 호출, `removePeer`는 들어 있지 않음), `engine_multi_open-busy`, `consumer_build`(앱이 내부로 우회할 수 없음), `bridge_safety_stop`, `pair_keys`(BL-057–059) |
 | 복구 중 사용자 Stop | A, D | `hold-stop`, `fill-stop`, `fill-revoke`, `engine_recovery_*`(재동기 중 정지) |
 | 참가자 입장·퇴장, 스트림 교체 | 전체 | `engine_multi_*`, `hold-leave`, `fill-leave`, `fill-restart`, `fill-takeover` |
 | 다른 참가자 장애가 정상 참가자에 미치는 영향 | A, D | `engine_recovery_*`, `slack-other`, `slot-wait`, `slot-limit`, `mixed-other-*` |

@@ -12,9 +12,24 @@
 #include <chrono>
 #include <cstdio>
 #include <thread>
+#include <type_traits>
+#include <utility>
 
 using namespace jamroom::audio;
 using namespace jamroom::audio::p2;
+
+// BL-059: an app cannot turn the send on, open, stop or recover past the engine.
+// Each of these compiled before, and then a Stop or revoke() could be undone.
+template <class T, class = void> struct CanEnable : std::false_type {};
+template <class T> struct CanEnable<T, std::void_t<decltype(std::declval<T&>().enable())>> : std::true_type {};
+template <class T, class = void> struct CanOpenInput : std::false_type {};
+template <class T> struct CanOpenInput<T, std::void_t<decltype(std::declval<T&>().setInputOpen(true))>> : std::true_type {};
+template <class T, class = void> struct CanRenew : std::false_type {};
+template <class T> struct CanRenew<T, std::void_t<decltype(std::declval<T&>().setLeaseLimit(0))>> : std::true_type {};
+using Input = std::remove_reference_t<decltype(std::declval<P2Engine&>().input())>;
+static_assert(!CanEnable<Input>::value && !CanOpenInput<Input>::value && !CanRenew<Input>::value, "input() gives the send away");
+static_assert(CanEnable<windows_lab::InputPath>::value && CanOpenInput<windows_lab::InputPath>::value && CanRenew<windows_lab::InputPath>::value, "the check itself");
+static_assert(std::is_const_v<std::remove_reference_t<decltype(std::declval<P2Engine&>().session())>>, "session() gives the device away");
 
 int main() {
     const EngineHost host;
@@ -35,6 +50,8 @@ int main() {
     if (!engine.portsOpen()) { std::puts("FAIL ports"); return 1; }
     if (engine.open({"virtual", 48000, 0, 0, 1, 0, ""}) != OpenError::none) { std::puts("FAIL open"); return 1; }
     engine.start();
+    (void)engine.input().setGain(1.f);  // what an app may do with its input
+    engine.input().setMute(false);
     for (int i = 0; i < 10; ++i) {
         engine.heartbeat();
         engine.service();

@@ -39,6 +39,16 @@ using namespace jamroom::audio;
 using namespace jamroom::audio::p2;
 using U = std::uint64_t;
 
+// BL-059: past the engine. An app cannot (tests/consumer/main.cpp).
+namespace jamroom::audio::p2 {
+struct P2EngineTestAccess {
+    static DeviceSession& session(P2Engine& e) { return e.session_; }
+    static InputPath& input(P2Engine& e) { return e.input_; }
+};
+}
+static DeviceSession& sessionOf(P2Engine& e) { return P2EngineTestAccess::session(e); }
+static InputPath& inputOf(P2Engine& e) { return P2EngineTestAccess::input(e); }
+
 static U vnow = 1000000000;  // virtual microseconds
 static U g_t0 = 0;           // test origin (global frame 0)
 static void vsleep(void*, U, Wake) {}
@@ -1988,7 +1998,7 @@ int main(int argc, char** argv) {
                 cmd.id = idOld;
                 cmd.source = oldH;  // participant 3's source
                 cmd.value = 0.1f;
-                (void)e.session().submit(cmd);
+                (void)sessionOf(e).submit(cmd);
             }
         };
         run(*s, {0, 1, 2, 3, 4});
@@ -2071,7 +2081,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (how == 1 && !k && t >= 12) { ++k; expect(e.revoke(), n + "revoked"); }
-            if (how == 2 && !k && t >= 12) { ++k; expect(e.session().revoke(e.authority()), n + "revoked, past the engine"); }
+            if (how == 2 && !k && t >= 12) { ++k; expect(sessionOf(e).revoke(e.authority()), n + "revoked, past the engine"); }
             if (how == 3 && !k && t >= 12) { ++k; expect(e.emergencyStop() && e.restart() == OpenError::none, n + "stopped, and the device opened again"); }
             // A host that turns the send on without asking whether it may.
             // Once: each call is a new permission, and that alone is a moment of silence.
@@ -2140,7 +2150,7 @@ int main(int argc, char** argv) {
                     expect(!e.revoke() && e.open(again) == OpenError::none, n + "revoked while closed, and opened");
                 }
                 if (how == "revoke") expect(e.revoke(), n + "revoked");
-                if (how == "session") expect(e.session().revoke(e.authority()), n + "revoked, past the engine");
+                if (how == "session") expect(sessionOf(e).revoke(e.authority()), n + "revoked, past the engine");
             }
             if (k == 1 && t >= opened) {  // the first thing the host does, but for told
                 ++k;
@@ -2167,6 +2177,187 @@ int main(int argc, char** argv) {
         std::printf("INFO %senableSend() %s; heard by the other: %.4f before, %.4f then, %.4f after a new Recover\n", n.c_str(), yes ? "taken" : "refused", before, then, after);
         expect(before > 0.13 && yes == may && (may ? then > 0.13 : then == 0), n + (may ? "the send may be turned on again without a Recover" : "nothing is sent before a new Recover"));
         expect(q.own.applied && after > 0.13, n + "after a new Recover it is heard");
+    };
+    // BL-059: every order of `depth` owner calls, each begun while it plays and
+    // sends, against the rules of docs/INTEGRATION.md written down again here.
+    // One engine for all of them; another one sends to it all the time.
+    // atOnce: the calls follow each other without a heartbeat or a callback
+    // between them (but for the gaps); else 20 ms of both after each.
+    // Whether a Recover finds something to play is left open: the rules only say
+    // when it must be refused.
+    const auto sendOrders = [](unsigned depth, bool atOnce) {
+        enum Op : unsigned { Recover, Send, Stop, Revoke, Restart, Close, Open, OpenTwice, LeaseGap, OwnerGap, Fault, Mute, RecoverStop, RecoverRestart, Idle, ops };
+        static const char* const names[]{"recover", "send", "stop", "revoke", "restart", "close", "open", "open-twice", "lease-gap", "owner-gap", "fault", "mute", "recover-stop", "recover-restart", "idle"};
+        vnow = g_t0 = 1000000000;
+        P2Config c{};
+        c.block = 64;
+        c.peers = 1;
+        c.input = InputSource::device;
+        ManualDevice dev[2];
+        std::unique_ptr<P2Engine> eng[2];
+        for (int i = 0; i < 2; ++i) {
+            dev[i].sizes = {64};
+            dev[i].gen = [](U) { return 0.1f; };
+            eng[i] = std::make_unique<P2Engine>(dev[i], c, MonotonicClock{nullptr, hclock}, Sleeper{nullptr, vsleep});
+        }
+        if (eng[0]->addPeer(*eng[1], 2) < 0 || eng[1]->addPeer(*eng[0], 1) < 0) { expect(false, "send-orders: setup"); return; }
+        auto &e = *eng[0], &other = *eng[1];
+        const DeviceRequest request{"manual", 48000, 0, 0, 1, 0, ""};
+        if (e.open(request) != OpenError::none || other.open(request) != OpenError::none) { expect(false, "send-orders: opened"); return; }
+        // The rules.
+        enum { closed, opened, faulted } state = opened;
+        bool owned = true, locked = false, sending = false, muted = false, mayHear = false;
+        U beat = vnow, born = vnow;  // the last heartbeat, and open()
+        U unsafe = 0, missing = 0, sentFor = 0, heardFor = 0, refused = 0, id = 0;
+        std::string first;
+        std::vector<unsigned> order(depth + 1, unsigned(Send));  // the last: whatever came before, may it?
+        const auto wrong = [&](U& n, std::size_t at, const char* what) {
+            if (!n++) {
+                first += std::string("\n  ") + what + " after playing,";
+                for (std::size_t i = 0; i <= at && i < order.size(); ++i) first += std::string(" ") + names[order[i]];
+            }
+        };
+        const auto byTime = [&] {
+            if (vnow - beat > 250000) sending = false;
+            if (state == opened && vnow - std::max(beat, born) > 1000000) { owned = false; locked = true; sending = mayHear = false; }
+        };
+        U ownerAt = vnow;
+        const auto pass = [&](U us, bool host) {
+            for (const U end = vnow + us; vnow < end; vnow += 250) {
+                for (int i = 0; i < 2; ++i) {
+                    while (dev[i].next() <= vnow) dev[i].tick();
+                    const unsigned sent = eng[i]->txPort().sent;
+                    eng[i]->txStep();
+                    if (eng[i]->txPort().sent != sent) (void)eng[1 - i]->rxPort().wait(50);  // the system hands it over in its own time
+                    while (eng[i]->rxStep() == 0) {}
+                }
+                if (vnow < ownerAt) continue;
+                ownerAt = vnow + 10000;
+                other.heartbeat();
+                other.service();
+                if (!host) continue;
+                byTime();
+                e.heartbeat();
+                e.service();
+                beat = vnow;
+            }
+            byTime();
+        };
+        const auto read = [&](std::size_t at, bool mayBe) {  // what became of the Recovers
+            bool yes = false;
+            for (Result r{}; e.poll(r);) yes |= r.command.kind == CommandKind::recover && r.outcome == Outcome::applied;
+            if (!yes) return false;
+            if (!mayBe || state != opened || !owned) wrong(unsafe, at, "a Recover was taken");
+            locked = false;
+            mayHear = true;
+            return true;
+        };
+        const auto openedNow = [&] { state = opened; owned = true; born = vnow; sending = mayHear = false; };
+        const auto close = [&] { e.close(); state = closed; sending = mayHear = false; };
+        const auto call = [&](std::size_t at, Op op) {
+            switch (op) {
+                case Recover: case RecoverStop: case RecoverRestart:
+                    (void)e.submitRecover(++id);
+                    pass(2000, false);  // the next callback answers
+                    if (op == RecoverStop) { e.emergencyStop(); locked = true; sending = mayHear = false; }
+                    if (op == RecoverRestart) { if (e.restart() != OpenError::none) wrong(missing, at, "restart() failed"); openedNow(); }
+                    (void)read(at, op == Recover);
+                    break;
+                case Send: {
+                    const bool may = state == opened && owned && !locked, is = e.enableSend();
+                    if (is != may) wrong(is ? unsafe : missing, at, is ? "enableSend() was taken" : "enableSend() was refused");
+                    refused += !may;
+                    sending = may;
+                    byTime();
+                    break;
+                }
+                case Stop: e.emergencyStop(); locked = true; sending = mayHear = false; break;
+                case Revoke: e.revoke(); locked = true; sending = mayHear = false; if (state == opened) owned = false; break;
+                case Restart: if (e.restart() != OpenError::none) wrong(missing, at, "restart() failed"); openedNow(); break;
+                case Close: close(); break;
+                case Open: case OpenTwice:
+                    for (int i = 0; i < 1 + (op == OpenTwice); ++i) {
+                        const bool should = state == closed;
+                        if ((e.open(request) == OpenError::none) != should) wrong(missing, at, "open() answered wrongly");
+                        if (should) openedNow();
+                    }
+                    break;
+                case LeaseGap: pass(300000, false); break;
+                case OwnerGap: pass(1100000, false); break;
+                case Fault: dev[0].fail(); e.service(); if (state == opened) { state = faulted; sending = mayHear = false; } break;
+                case Mute: muted = !muted; e.input().setMute(muted); break;
+                default: if (atOnce) pass(2000, true); break;
+            }
+        };
+        const auto settle = [&](std::size_t at) {  // what the engine does from here on
+            const auto& probe = e.input().probe;
+            const U sent = probe.sentNonZero, handed = e.session().handedOff();
+            pass(20000, true);
+            const bool is = e.summary().sending;
+            if (is != sending) wrong(is ? unsafe : missing, at, is ? "the send is on" : "the send is off");
+            if (state == opened && e.input().enabled() != is) wrong(missing, at, "summary() and input() differ");
+            const U came = probe.sentNonZero - sent, out = e.session().handedOff() - handed;
+            if (came && (!sending || muted)) wrong(unsafe, at, "sound was sent");
+            if (!came && sending && !muted) wrong(missing, at, "nothing was sent");
+            if (out && !mayHear) wrong(unsafe, at, "the output was open");
+            sentFor += came != 0;
+            heardFor += out != 0;
+            (void)read(at, false);  // all have been answered before
+        };
+        pass(50000, true);
+        expect(other.enableSend(), "send-orders: the other sends");
+        U orders = 1, began = 0;
+        for (unsigned i = 0; i < depth; ++i) orders *= ops;
+        for (U k = 0; k < orders; ++k) {
+            for (U i = 0, rest = k; i < depth; ++i, rest /= ops) order[i] = unsigned(rest % ops);
+            // Playing and sending.
+            close();
+            if (e.open(request) == OpenError::none) openedNow();
+            if (muted) { muted = false; e.input().setMute(false); }
+            for (int tries = 0; tries < 100 && !mayHear; ++tries) {
+                pass(20000, true);
+                (void)e.submitRecover(++id);
+                pass(2000, true);
+                (void)read(0, true);
+            }
+            sending = e.enableSend();
+            began += sending && mayHear;
+            settle(0);
+            for (std::size_t at = 0; at < order.size(); ++at) {
+                call(at, Op(order[at]));
+                if (!atOnce || at + 1 == order.size()) settle(at);
+            }
+            for (auto& d : dev) if (d.left.size() > 9600) d.trim(d.base + d.left.size() - 4800);  // opened again it begins a little earlier
+        }
+        std::printf("INFO send-orders: every order of %u (%llu), %s; enableSend() refused %llu times, sending after %llu, output open after %llu; unsafe %llu, missing %llu%s\n", depth, (unsigned long long)orders,
+                    atOnce ? "at once" : "20 ms apart", (unsigned long long)refused, (unsigned long long)sentFor, (unsigned long long)heardFor, (unsigned long long)unsafe, (unsigned long long)missing, first.c_str());
+        expect(began == orders, "send-orders: each began playing and sending");
+        expect(unsafe == 0, "send-orders: nothing is sent or heard without the permission");
+        expect(missing == 0, "send-orders: what may be done is done");
+        expect(sentFor > orders && heardFor > orders && refused > orders / 10, "send-orders: all of it happened");
+    };
+    tests["send-orders"] = [sendOrders] { sendOrders(3, false); };
+    tests["send-orders-at-once"] = [sendOrders] { sendOrders(3, true); };
+    tests["send-orders-4"] = [sendOrders] { sendOrders(4, false); };  // research, not in CTest: minutes
+    tests["send-orders-at-once-4"] = [sendOrders] { sendOrders(4, true); };
+    // BL-059: open() while the device is open is refused, and changes nothing.
+    tests["open-busy"] = [] {
+        auto s = build(2);
+        s->p[0].channels = 2;  // as many as its device has: one
+        make(*s, 1);
+        mesh(*s, 2);
+        bool tried = false;
+        auto& e = *s->p[0].eng;
+        s->event = [&](double t, Sim&) {
+            if (tried || t < 12) return;
+            tried = true;
+            expect(e.open({"manual", 48000, 0, 0, 2, 0, ""}) == OpenError::busy && e.input().channels() == 1, "open-busy: refused, the input as it was");
+        };
+        run(*s, {0, 1});
+        for (std::size_t i : {0, 1}) {
+            const auto a = analyse(*s, i, {1 - i}, sec(12.1), sec(17.5), sec(14));
+            expect(clean(a.src[0]) && s->p[i].eng->session().outputOpen(), "open-busy: both go on being heard");
+        }
     };
     // The last blocks before a Stop are lost on the way, and the peer asks for
     // them after it: it does not get them. The peer's settings decide whether it asks.
@@ -5156,7 +5347,7 @@ int main(int argc, char** argv) {
         // read, its PCM copied) and the approval check before sending.
         struct StopAt { P2Engine* e; U at; bool done; } stopAt{s->p[1].eng.get(), 1000000000 + 11001000, false};
         if (stop)
-            s->p[1].eng->input().setTestSeam([](void* c, int point) {
+            inputOf(*s->p[1].eng).setTestSeam([](void* c, int point) {
                 auto& x = *static_cast<StopAt*>(c);
                 if (point == 2 && !x.done && vnow >= x.at) x.done = x.e->emergencyStop();
             }, &stopAt);
@@ -5803,7 +5994,7 @@ int main(int argc, char** argv) {
         h->from = 11000000;
         h->us = U(ms * 1000);
         auto& d = *s->p[1].dev;
-        auto& x = s->p[1].eng->session();
+        auto& x = sessionOf(*s->p[1].eng);
         if (where == Held::before) d.stalls.push_back({11.0, ms});
         if (where == Held::mixing) x.setBoundary(&Hold::inside, h.get());
         if (where == Held::copying) x.setCopySeams(nullptr, &Hold::inside, h.get());
@@ -6413,7 +6604,7 @@ int main(int argc, char** argv) {
                         filledThen = e.session().supplyFilledFrames();
                         if (how == 0) e.emergencyStop();
                         if (how == 1) m.p[0].dev->fail();
-                        if (how == 2) e.session().revoke(e.session().authority());
+                        if (how == 2) sessionOf(e).revoke(e.authority());
                         if (how == 3) e.removePeer(0);
                     }
                     if (how == 0 && !recovered && t >= 12) { recovered = true; m.p[0].own.recover(); }
@@ -7128,7 +7319,7 @@ int main(int argc, char** argv) {
                         since = t;
                         if (how == 0) e.emergencyStop();
                         if (how == 1) m.p[0].dev->fail();
-                        if (how == 2) e.session().revoke(e.session().authority());
+                        if (how == 2) sessionOf(e).revoke(e.authority());
                         if (how == 3) e.removePeer(0);
                     }
                     if (at && how == 0 && !recovered && t >= since + 0.5) { recovered = true; m.p[0].own.recover(); }
@@ -8915,7 +9106,7 @@ int main(int argc, char** argv) {
                     at = m.p[0].dev->left.size();
                     if (how == 0) e.emergencyStop();
                     if (how == 1) m.p[0].dev->fail();
-                    if (how == 2) e.session().revoke(e.session().authority());
+                    if (how == 2) sessionOf(e).revoke(e.authority());
                     if (how == 3) e.removePeer(0);
                     if (how == 4) e.setAdaptivePolicy(Policy::lowLatency);
                 };
@@ -10500,7 +10691,7 @@ int main(int argc, char** argv) {
                 mesh(*s, 2);
                 int k = 0, at = 6;
                 s->event = [&](double t, Sim& m) {
-                    auto& in = m.p[1].eng->input();
+                    auto in = m.p[1].eng->input();
                     if (touch) {
                         if (k == 0 && t >= 6.0) { ++k; in.setGain(2.f); }
                         if (k == 1 && t >= 7.5) { ++k; in.setGain(0.25f); }

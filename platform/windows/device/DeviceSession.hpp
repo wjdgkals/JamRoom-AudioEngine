@@ -164,8 +164,8 @@ public:
     DeviceSession(const DeviceSession&) = delete;
     DeviceSession& operator=(const DeviceSession&) = delete;
 
-    std::vector<std::string> list() { return backend_.outputs(); }
-    std::vector<std::string> listInputs() { return backend_.inputs(); }  // ASIO: the same drivers as list()
+    std::vector<std::string> list() const { return backend_.outputs(); }
+    std::vector<std::string> listInputs() const { return backend_.inputs(); }  // ASIO: the same drivers as list()
 
     OpenError open(const DeviceRequest& request) {
         if (state_ != DeviceState::closed) return OpenError::busy;

@@ -218,7 +218,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
               send-stop-race send-revoke send-revoke-session send-stop-reopen send-revoke-race send-reopen-race
               send-resend-stop send-resend-revoke send-resend-mute send-resend-on send-fault
               send-again-revoke send-again-session send-again-away send-again-told send-again-close send-again-fault send-again-faulted send-again-closed
-              send-again-plain send-again-lease)  # BL-057
+              send-again-plain send-again-lease  # BL-057, BL-058
+              send-orders send-orders-at-once open-busy)  # BL-059
         add_test(NAME engine_multi_${s} COMMAND mdev ${s})
         set_tests_properties(engine_multi_${s} PROPERTIES TIMEOUT ${jae_engine_limit} LABELS engine)
     endforeach()

@@ -1508,9 +1508,34 @@ inline void steadySleep(void*, U us, Wake wake) {
     }
 }
 
+// BL-059: what an app may do with its own input. The permission to send is not
+// here: only P2Engine gives it, and only after what it checks (enableSend()).
+class InputControl {
+public:
+    explicit InputControl(InputPath& path) noexcept : probe(path.probe), path_(path) {}
+    bool setGain(float g) noexcept { return path_.setGain(g); }
+    void setMute(bool m) noexcept { path_.setMute(m); }
+    bool setMonitor(bool on, float level) noexcept { return path_.setMonitor(on, level); }
+    float takePeak(int channel) noexcept { return path_.takePeak(channel); }
+    float gain() const noexcept { return path_.gain(); }
+    bool muted() const noexcept { return path_.muted(); }
+    bool monitoring() const noexcept { return path_.monitoring(); }
+    float monitorLevel() const noexcept { return path_.monitorLevel(); }
+    int channels() const noexcept { return path_.channels(); }
+    bool enabled() const noexcept { return path_.enabled(); }
+    SendOff offReason() const noexcept { return path_.offReason(); }
+    InputPath::Recent recent() const noexcept { return path_.recent(); }
+    const InputProbe& probe;
+
+private:
+    InputPath& path_;
+};
+
 class P2Engine {
 public:
     static constexpr std::size_t maxPeers = packetSources;
+    // The repository's tests alone define it, to reach past the engine.
+    friend struct P2EngineTestAccess;
 
     P2Engine(DeviceBackend& backend, P2Config cfg, MonotonicClock clock = {nullptr, steadyUs},
              Sleeper sleeper = {nullptr, steadySleep})
@@ -1692,7 +1717,8 @@ public:
     // Owner. Opens the device (output locked) and sets up fresh AOO objects.
     // Workers are not started: start() (threads) or the step API (tests).
     OpenError open(const DeviceRequest& request) {
-        if (running_) return OpenError::busy;
+        // Before anything is touched: the callbacks of a device that is open use it (BL-059).
+        if (running_ || session_.state() != DeviceState::closed) return OpenError::busy;
         freeAoo();
         const bool fromDevice = cfg_.input == InputSource::device;
         input_.configure(cfg_.sendChannels == 2 && (!fromDevice || request.inputs == 2) ? 2 : 1);
@@ -1824,9 +1850,10 @@ public:
         return session_.revoke(session_.authority());
     }
 
-    DeviceSession& session() noexcept { return session_; }
+    // BL-059: to read only. What opens, stops or recovers goes through the
+    // engine, or it would not know and could allow what it must refuse.
     const DeviceSession& session() const noexcept { return session_; }
-    InputPath& input() noexcept { return input_; }
+    InputControl input() noexcept { return InputControl{input_}; }
     const P2Stats& stats() const noexcept { return stats_; }
     const P2Config& config() const noexcept { return cfg_; }
     U synthFrames() const noexcept { return synthFrame_; }  // driver thread (BL-017): of the synthetic input so far
@@ -4662,8 +4689,7 @@ private:
     }
     // An owner that is gone (revoked past revoke(), or no heartbeat() for a
     // second) is as a Stop. Looked for wherever the host comes back, also when
-    // the first thing it does is to close or open the device again. Not seen: a
-    // device closed, opened or stopped past the engine, through session().
+    // the first thing it does is to close or open the device again.
     void noteOwner() noexcept {
         if (stopped_ || session_.state() != DeviceState::open || session_.owned()) return;
         if (input_.enabled() && session_.fault() == DeviceFault::none) input_.disable(SendOff::controlLost);  // else the fault is what is told
