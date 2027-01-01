@@ -1,5 +1,5 @@
-state=free
-holder=-
-started=-
-heartbeat=-
-note=last=run-20261231-1209 2026-12-31T14:09:37Z BL-058 완료, CI 2개 성공
+state=held
+holder=run-20270101-0425
+started=2027-01-01T04:25:54Z
+heartbeat=2027-01-01T04:25:54Z
+note=-
