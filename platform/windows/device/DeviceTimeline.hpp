@@ -43,6 +43,10 @@ public:
               count_.load(std::memory_order_relaxed) + 1, nominal_.load(std::memory_order_relaxed));
     }
 
+    // Writer thread: what it published last.
+    std::uint64_t generation() const noexcept { return generation_.load(std::memory_order_relaxed); }
+    std::uint64_t count() const noexcept { return count_.load(std::memory_order_relaxed); }
+
     // Reader: the latest consistent point; false if none yet or the writer
     // kept it busy for every retry.
     bool read(Point& p) const noexcept {

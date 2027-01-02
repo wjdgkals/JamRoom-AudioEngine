@@ -16,7 +16,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <vector>
+#include <limits>
 
 namespace jamroom::audio::p2::measure {
 
@@ -28,9 +30,13 @@ struct Summary {
     U blocks{}, identified{};
     double minCorr{1};
     long lagMin{0}, lagMax{0};
-    double p50{}, p99{}, maxMs{}, minMs{};
+    static constexpr double unavailable = std::numeric_limits<double>::quiet_NaN();
+    double p50{unavailable}, p95{unavailable}, p99{unavailable}, maxMs{unavailable}, minMs{unavailable};
+    U missingCapture{};
     U latencyN{};
     U reacquired{};           // lag searched again after 8 unidentified blocks in a row
+    U searches{};             // full lag searches made after a miss run (4.5.5j: may be capped by the caller)
+    U compared{};             // lags tried in full searches: what the analysis costs
 };
 
 // Host ns at frame `f` of a log of (t, firstFrame, frames) records, the record
@@ -64,31 +70,40 @@ inline double corrAt(const float* out, U f0, std::size_t n, U seed, float amp, l
 // frame, b = frames). Lag search 0..maxLag frames (corr >= 0.8 on 2048), then
 // tracking +-2 frames per 256-frame block (AOO resampling moves it).
 inline Summary analyse(const tr::Pcm& outPcm, const tr::Log& handoff, const tr::Log& ring, U seed, float amp, U from, U to,
-                       double rate = 48000, long maxLag = 19200) {
+                       double rate = 48000, long maxLag = 19200, U maxSearches = ~U(0)) {
     Summary s{};
     const float* out = outPcm.data();
-    to = std::min<U>(to, outPcm.count());
-    if (to < from + 4096) return s;
+    if (to <= from) return s;
+    const U end = std::min<U>(to, outPcm.count());
+    const U planned = (to - from) / 256;
+    const U captured = end > from ? (end - from) / 256 : 0;
+    s.missingCapture = planned - captured;
+    s.blocks = s.missingCapture;
+    if (!captured) return s;
     const auto search = [&](U at) {
+        const U samples = std::min<U>(2048, end - at);
+        // Nothing but zeros (a locked output) is like nothing at any lag. The
+        // same answer at once, not after 0.15 s: there are 23 searches in each
+        // second of silence.
+        if (std::all_of(out + at, out + at + samples, [](float x) { return x == 0; })) return -1L;
         double best = 0.8;
         long found = -1;
-        for (long lag = 0; lag < maxLag && at > U(lag); ++lag) {
-            const double r = corrAt(out, at, 2048, seed, amp, lag);
+        for (long lag = 0; lag < maxLag && at >= U(lag); ++lag, ++s.compared) {
+            const double r = corrAt(out, at, samples, seed, amp, lag);
             if (r > best) { best = r; found = lag; }
         }
         return found;
     };
     s.lag0 = search(from);
-    if (s.lag0 < 0) return s;
     long lag = s.lag0;
     unsigned miss = 0;
     s.lagMin = s.lagMax = lag;
     std::vector<double> lat;
-    lat.reserve(std::size_t((to - from) / 256 + 1));
-    for (U f0 = from; f0 + 256 <= to; f0 += 256) {
-        double bc = -2;
+    lat.reserve(std::size_t(captured));
+    for (U f0 = from; f0 + 256 <= end; f0 += 256) {
+        double bc = 0;
         long bl = lag;
-        for (long d = -2; d <= 2; ++d) {
+        for (long d = -2; lag >= 0 && d <= 2; ++d) {
             if (lag + d < 0 || f0 < U(lag + d)) continue;
             const double c = corrAt(out, f0, 256, seed, amp, lag + d);
             if (c > bc) { bc = c; bl = lag + d; }
@@ -97,9 +112,13 @@ inline Summary analyse(const tr::Pcm& outPcm, const tr::Log& handoff, const tr::
         s.minCorr = std::min(s.minCorr, bc);
         if (bc < 0.8) {
             // A device schedule slip moves the frame lag at once: search again.
-            if (++miss >= 8 && f0 + 256 + 2048 <= to) {
+            if (++miss >= 8 && f0 + 512 <= end && s.searches < maxSearches) {
+                ++s.searches;
                 const long again = search(f0 + 256);
-                if (again >= 0) { lag = again; ++s.reacquired; }
+                if (again >= 0) {
+                    if (s.lag0 < 0) s.lag0 = s.lagMin = s.lagMax = again;
+                    lag = again; ++s.reacquired;
+                }
                 miss = 0;
             }
             continue;
@@ -118,6 +137,7 @@ inline Summary analyse(const tr::Pcm& outPcm, const tr::Log& handoff, const tr::
         std::sort(lat.begin(), lat.end());
         s.latencyN = lat.size();
         s.p50 = lat[lat.size() / 2];
+        s.p95 = lat[std::min(lat.size() - 1, lat.size() * 95 / 100)];
         s.p99 = lat[std::min(lat.size() - 1, lat.size() * 99 / 100)];
         s.maxMs = lat.back();
         s.minMs = lat.front();
@@ -125,12 +145,15 @@ inline Summary analyse(const tr::Pcm& outPcm, const tr::Log& handoff, const tr::
     return s;
 }
 
-inline void print(const char* what, const Summary& s, std::FILE* to = stdout) {
-    std::fprintf(to, "%s lag0_frames=%ld blocks=%llu identified=%llu identified_pct=%.3f corr_min=%.3f lag_range=%ld..%ld "
-                "latency_n=%llu latency_ms_p50=%.3f p99=%.3f min=%.3f max=%.3f reacquired=%llu\n",
+inline std::string text(const char* what, const Summary& s) {
+    char b[1024];
+    std::snprintf(b, sizeof b, "%s lag0_frames=%ld blocks=%llu identified=%llu identified_pct=%.3f corr_min=%.3f lag_range=%ld..%ld "
+                "capture_missing=%llu latency_n=%llu latency_status=%s latency_ms_p50=%.3f p95=%.3f p99=%.3f min=%.3f max=%.3f reacquired=%llu\n",
                 what, s.lag0, (unsigned long long)s.blocks, (unsigned long long)s.identified,
                 s.blocks ? 100.0 * double(s.identified) / double(s.blocks) : 0.0, s.minCorr, s.lagMin, s.lagMax,
-                (unsigned long long)s.latencyN, s.p50, s.p99, s.minMs, s.maxMs, (unsigned long long)s.reacquired);
+                (unsigned long long)s.missingCapture, (unsigned long long)s.latencyN, s.latencyN ? "ok" : "NA", s.p50, s.p95, s.p99, s.minMs, s.maxMs, (unsigned long long)s.reacquired);
+    return b;
 }
+inline void print(const char* what, const Summary& s) { std::fputs(text(what, s).c_str(), stdout); }
 
 }  // namespace jamroom::audio::p2::measure

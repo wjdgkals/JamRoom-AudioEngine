@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stage 4.5.5i CP1: Windows build with JUCE ASIO enabled (JAE_ASIO=ON).
+# Called from windows.yml (input asio): a workflow that is not on the default
+# branch cannot be dispatched by itself.
+#
+# The official Steinberg ASIO SDK is downloaded from steinberg.net into the
+# runner's temporary folder for this job only, under its GPLv3 option (this
+# repository is GPL-3.0-or-later). It is never committed, cached or uploaded;
+# the patched JUCE copy and the executables are not uploaded either (text logs
+# only). The package must be the reviewed one (SHA-256 pinned in
+# tools/asio/asio_compat.py); a different package stops the job before any
+# build. A successful build is not a test of a vendor ASIO driver: the runner
+# has none, and nothing here opens or loads a driver.
+name: ASIO build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  asio:
+    runs-on: windows-2022
+    timeout-minutes: 150  # the deterministic tests alone take over an hour (windows.yml)
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Official ASIO SDK (steinberg.net; runner temp only; checksum and GPLv3 text checked)
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'asiosdk.zip'
+          $pkg = Join-Path $env:RUNNER_TEMP 'asiosdk-package'
+          Invoke-WebRequest -Uri 'https://www.steinberg.net/asiosdk' -OutFile $zip -MaximumRedirection 10 -UseBasicParsing -TimeoutSec 120
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          "sdk_zip_sha256=$hash bytes=$((Get-Item $zip).Length)" | Tee-Object -FilePath sdk.log
+          Expand-Archive -Path $zip -DestinationPath $pkg -Force
+          $header = Get-ChildItem $pkg -Recurse -Filter iasiodrv.h | Where-Object { $_.Directory.Name -eq 'common' } | Select-Object -First 1
+          if (-not $header) { "::error::common/iasiodrv.h missing in the SDK package"; exit 1 }
+          $root = $header.Directory.Parent.FullName
+          # License texts in the package (names relative to the package root; no content is logged).
+          $gpl = Get-ChildItem $root -Recurse -File | Where-Object { $_.Length -lt 2MB } |
+                 Where-Object { Select-String -Path $_.FullName -SimpleMatch -Quiet 'GNU GENERAL PUBLIC LICENSE' }
+          if (-not $gpl) { "::error::no GPLv3 license text in the SDK package: not built"; exit 1 }
+          $gpl | ForEach-Object { "gpl_text=$($_.FullName.Substring($root.Length + 1))" } | Tee-Object -FilePath sdk.log -Append
+          $readme = Get-ChildItem $root -File -Filter 'README*' | Select-Object -First 1
+          if ($readme) { "readme_first_line=$((Get-Content $readme.FullName -TotalCount 1))" | Tee-Object -FilePath sdk.log -Append }
+          "ASIOZIP=$zip" >> $env:GITHUB_ENV
+      - name: The command a person uses (tools/windows/build.cmd, Windows PowerShell 5.1; docs/START_HERE_KO.md)
+        run: |
+          cmd /c "tools\windows\build.cmd -AsioSdkZip $env:ASIOZIP"
+          $rc = $LASTEXITCODE
+          "build_cmd_rc=$rc" | Tee-Object -FilePath sdk.log -Append
+          # 3: a wall-clock check on a shared runner (engine_pair_realtime, also in the msvc job). Told, not hidden.
+          if ($rc -eq 3) { "::warning::build.cmd: the real-time check of this runner did not pass" }
+          elseif ($rc -ne 0) { exit 1 }
+          foreach ($f in 'p2win.exe', 'p2pair.exe', 'p2bridge.exe', 'p2rec.exe', 'JamRoom Bridge.vst3\Contents\x86_64-win\JamRoom Bridge.vst3') {
+            if (-not (Test-Path "out\JamRoomTest\$f")) { "::error::$f missing in out/JamRoomTest"; exit 1 }
+          }
+          exit 0
+      - name: Build everything with JUCE_ASIO=1 (device_juce, p2win, engine, tests)
+        run: |
+          cmake --build build-asio --config Release --parallel 2 2>&1 | Tee-Object build.log
+          $rc = $LASTEXITCODE
+          $w = @(Select-String -Path build.log, build-asio/jamroom-build.log -Pattern 'juce_ASIO_windows.*warning|p2win.*warning|JuceWasapi.*warning')
+          "asio_related_warnings=$($w.Count)" | Tee-Object -FilePath sdk.log -Append
+          $w | Select-Object -First 20 | ForEach-Object { "::warning::$($_.Line)" }
+          exit $rc
+      - name: Deterministic tests (same set as the ASIO-off build)
+        run: ctest --test-dir build-asio -C Release -LE "realtime|windows-juce|long" --output-on-failure --parallel 4 --timeout 600 2>&1 | Tee-Object ctest.log; exit $LASTEXITCODE
+      - name: JUCE adapter tests with ASIO compiled in (no driver is loaded)
+        run: ctest --test-dir build-asio -C Release -L windows-juce -V --timeout 60 2>&1 | Tee-Object juce.log; exit $LASTEXITCODE
+      - name: p2win list (registry names only; the runner has no ASIO driver)
+        run: |
+          $out = & .\out\JamRoomTest\p2win.exe list 2>&1
+          $rc = $LASTEXITCODE
+          $out | Set-Content p2win-list.log
+          $out
+          "p2win_list_rc=$rc"
+          if ($rc -ne 0) { exit 1 }
+          if (-not ($out -match '^type=asio available')) { "::error::ASIO type missing from the ASIO build"; exit 1 }
+      - name: Keep text logs only (no SDK, no patched source, no executable)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: asio-build-logs
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            sdk.log
+            build-asio/jamroom-build.log
+            build.log
+            ctest.log
+            juce.log
+            p2win-list.log

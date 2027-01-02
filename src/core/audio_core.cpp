@@ -60,11 +60,20 @@ bool safeOutput(StereoOutputView out, SourceBlockView sources,
         AddressRange samples;
         if (!makeRange(input.mono, input.frames, sizeof(float), samples)
             || touchesOutput(samples) || overlaps(samples, scratch) || overlaps(samples, state)) return false;
+        if (!input.right) continue; // BL-015
+        if (!makeRange(input.right, input.frames, sizeof(float), samples)
+            || touchesOutput(samples) || overlaps(samples, scratch) || overlaps(samples, state)) return false;
     }
     return true;
 }
 
 } // namespace
+
+void OutputLimiter::prepare(unsigned rate) noexcept {
+    hold_ = static_cast<std::uint32_t>(holdSec * rate);
+    step_ = 1.0 - std::exp(-1.0 / (releaseSec * rate));
+    reset();
+}
 
 bool AudioCore::prepare(Format actual, Limits limits, Workspace& workspace, Context generation) noexcept {
     shutdown();
@@ -75,6 +84,7 @@ bool AudioCore::prepare(Format actual, Limits limits, Workspace& workspace, Cont
     context_ = generation;
     limits_ = limits;
     workspace_ = &workspace;
+    limiter_.prepare(actual.sampleRate);
     return true;
 }
 
@@ -217,14 +227,15 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
     auto& right = workspace_->right_;
     std::fill_n(left.begin(), stamp.frames, 0.0);
     std::fill_n(right.begin(), stamp.frames, 0.0);
-    std::size_t ready = 0;
+    std::size_t ready = 0, filled = 0;
     for (std::size_t i = 0; i < limits_.sources; ++i) {
         auto& slot = slots_[i];
         if (!slot.incarnation) continue;
         auto& meter = report.meters[i];
         meter.source = {i, slot.incarnation};
         const auto* source = bySlot[i];
-        if (!source || !source->streamReady || !source->mono || source->frames != stamp.frames) {
+        const bool fill = source && !source->streamReady && source->filled;
+        if (!source || !(source->streamReady || fill) || !source->mono || source->frames != stamp.frames) {
             slot.previousLeft = slot.previousRight = 0.0f;
             ++report.missingSources;
             continue;
@@ -232,7 +243,8 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         double energy = 0.0;
         const auto& mix = slot.target;
         const float gain = mix.muted ? 0.0f : mix.gain;
-        const float law = slot.centerPanLaw + std::abs(mix.pan) * (1.0f - slot.centerPanLaw);
+        const bool stereo = source->right != nullptr;
+        const float law = stereo ? 1.0f : slot.centerPanLaw + std::abs(mix.pan) * (1.0f - slot.centerPanLaw);
         const float targetLeft = gain * law * (1.0f - std::max(0.0f, mix.pan));
         const float targetRight = gain * law * (1.0f + std::min(0.0f, mix.pan));
         const float frames = static_cast<float>(stamp.frames);
@@ -243,18 +255,24 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
             std::fill_n(tapRight.begin(), stamp.frames, 0.0f);
         }
         for (std::size_t sample = 0; sample < stamp.frames; ++sample) {
-            const float input = source->mono[sample];
-            if (!std::isfinite(input)) {
-                ++meter.nonFiniteSamples;
-                continue;
+            float inputLeft = source->mono[sample], inputRight = stereo ? source->right[sample] : inputLeft;
+            const bool leftOk = std::isfinite(inputLeft), rightOk = stereo ? std::isfinite(inputRight) : leftOk;
+            meter.nonFiniteSamples += std::size_t(!leftOk) + std::size_t(stereo && !rightOk);
+            if (!leftOk && !rightOk) continue;
+            if (!leftOk) inputLeft = 0.0f;
+            if (!rightOk) inputRight = 0.0f;
+            if (limit_) {
+                inputLeft = std::clamp(inputLeft, -OutputLimiter::most, OutputLimiter::most);
+                inputRight = std::clamp(inputRight, -OutputLimiter::most, OutputLimiter::most);
             }
-            energy += double(input) * input;
-            meter.peak = std::max(meter.peak, std::abs(input));
+            energy += double(inputLeft) * inputLeft;
+            if (stereo) energy += double(inputRight) * inputRight;
+            meter.peak = std::max({meter.peak, std::abs(inputLeft), std::abs(inputRight)});
             const float ratio = static_cast<float>(sample + 1) / frames;
             const float leftGain = std::clamp(slot.previousLeft + (targetLeft - slot.previousLeft) * ratio, 0.0f, 1.0f);
             const float rightGain = std::clamp(slot.previousRight + (targetRight - slot.previousRight) * ratio, 0.0f, 1.0f);
-            const float l = input * leftGain;
-            const float r = input * rightGain;
+            const float l = inputLeft * leftGain;
+            const float r = inputRight * rightGain;
             if (hooks.tap.read) {
                 tapLeft[sample] = l;
                 tapRight[sample] = r;
@@ -265,18 +283,80 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         }
         if (hooks.tap.read)
             hooks.tap.read(hooks.tap.data, meter.source, tapLeft.data(), tapRight.data(), stamp.frames);
-        meter.rms = static_cast<float>(std::sqrt(energy / stamp.frames));
-        if (meter.nonFiniteSamples == stamp.frames) {
+        const std::size_t samples = stamp.frames * (stereo ? 2 : 1);
+        meter.rms = static_cast<float>(std::sqrt(energy / double(samples)));
+        if (meter.nonFiniteSamples == samples) {
             slot.previousLeft = slot.previousRight = 0.0f;
             ++report.missingSources;
             continue;
         }
-        meter.ready = true;
-        ++ready;
+        if (fill) {
+            filled = std::max(filled, std::min(source->filled, stamp.frames));
+            ++report.missingSources;
+        } else {
+            meter.ready = true;
+            ++ready;
+        }
         slot.previousLeft = targetLeft;
         slot.previousRight = targetRight;
     }
 
+    const auto writeSample = [&](double value) noexcept {
+        if (std::abs(value) > outputCeiling) ++report.clampedSamples;
+        const auto result = static_cast<float>(std::clamp(value, -double(outputCeiling), double(outputCeiling)));
+        report.outputPeak = std::max(report.outputPeak, std::abs(result));
+        return result;
+    };
+    const auto writeFrame = [&](std::size_t sample, double l, double r, bool still) noexcept {
+        const double peak = std::max(std::abs(l), std::abs(r));
+        report.mixPeak = std::max(report.mixPeak, static_cast<float>(std::min(peak, double(std::numeric_limits<float>::max()))));
+        report.overFrames += peak > outputCeiling;
+        if (limit_) {
+            const double gain = limiter_.next(peak, still);
+            if (gain < 1.0) {
+                l *= gain;
+                r *= gain;
+                ++report.reducedFrames;
+            }
+        }
+        out.left[sample] = writeSample(l);
+        out.right[sample] = writeSample(r);
+    };
+    const auto nothingPlayed = [&]() noexcept {
+        report.outputPeak = report.mixPeak = 0.0f;
+        report.clampedSamples = report.overFrames = report.reducedFrames = 0;
+    };
+    if (control.permitted && ready == 0 && control.supplyOut && hold_.maxFrames && hold_.refill && !control.recoverRevision) {
+        // Only an output that was open at this very revision: any Stop, lock,
+        // deadline or fault since moved the revision on and is never undone.
+        const auto revision = safetyRevision();
+        const std::uint64_t before = heldFor_ ? heldFor_ : control.outBefore;
+        const auto used = holdUsed_ + std::uint64_t(stamp.frames) * hold_.refill;
+        if (openRevision_ == revision && revision == initialRevision && revision != 0
+            && used <= std::uint64_t(hold_.maxFrames) * hold_.refill
+            && (!hooks.gate || hooks.gate(hooks.data, false)) && safetyRevision() == revision) {
+            // APR-006: the outage's first fillFrames may carry concealment.
+            const auto sounding = before < hold_.fillFrames ? std::min<std::uint64_t>(filled, hold_.fillFrames - before) : 0;
+            // BL-049: not louder than the original was: the limiter does not come up meanwhile.
+            for (std::size_t sample = 0; sample < sounding; ++sample) writeFrame(sample, left[sample], right[sample], true);
+            if (sounding && ((hooks.gate && !hooks.gate(hooks.data, false)) || safetyRevision() != revision)) {
+                // Stopped, locked or no longer permitted meanwhile: silent at once, and not a hold any more.
+                silence();
+                openRevision_ = 0;
+                resetRamps();
+                nothingPlayed();
+                report.status = BlockStatus::locked;
+                report.safetyRevision = safetyRevision();
+                return report;
+            }
+            holdUsed_ = used;
+            heldFor_ = before + stamp.frames;
+            if (!sounding) resetRamps();  // sources return from silence
+            report.filledFrames = std::size_t(sounding);
+            report.status = BlockStatus::held;
+            return report;
+        }
+    }
     if (!control.permitted || ready == 0) {
         fail(control.permitted ? BlockStatus::noReadySources : BlockStatus::notPermitted);
         return report;
@@ -299,12 +379,6 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         return report;
     }
 
-    const auto writeSample = [&](double value) noexcept {
-        if (std::abs(value) > outputCeiling) ++report.clampedSamples;
-        const auto result = static_cast<float>(std::clamp(value, -double(outputCeiling), double(outputCeiling)));
-        report.outputPeak = std::max(report.outputPeak, std::abs(result));
-        return result;
-    };
     const auto applyRecovery = [](double value, float fade) noexcept {
         // The legacy monitor applies its recovery envelope to the float mix.
         // Narrow at this boundary while keeping the unbounded accumulation in double.
@@ -312,14 +386,13 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         const auto mixed = static_cast<float>(std::clamp(value, -floatLimit, floatLimit));
         return mixed * fade;
     };
+    if (recovery) limiter_.reset();
     for (std::size_t sample = 0; sample < stamp.frames; ++sample) {
         if (recovery) {
             const auto fade = static_cast<float>(sample + 1) / static_cast<float>(stamp.frames);
-            out.left[sample] = writeSample(applyRecovery(left[sample], fade));
-            out.right[sample] = writeSample(applyRecovery(right[sample], fade));
+            writeFrame(sample, applyRecovery(left[sample], fade), applyRecovery(right[sample], fade), false);
         } else {
-            out.left[sample] = writeSample(left[sample]);
-            out.right[sample] = writeSample(right[sample]);
+            writeFrame(sample, left[sample], right[sample], filled > 0);  // nor beside others
         }
     }
 
@@ -329,12 +402,15 @@ BlockReport AudioCore::processWithHooks(BlockStamp stamp, SourceBlockView source
         silence();
         openRevision_ = 0;
         resetRamps();
-        report.outputPeak = 0.0f;
-        report.clampedSamples = 0;
+        nothingPlayed();
         report.status = BlockStatus::locked;
         return report;
     }
     openRevision_ = revision;
+    heldFor_ = 0;
+    const std::uint64_t out_ = std::min<std::uint64_t>(control.out, stamp.frames), played = stamp.frames - std::min<std::uint64_t>(stamp.frames, out_ + control.lost);
+    holdUsed_ = recovery ? 0 : holdUsed_ - std::min(holdUsed_, played);
+    holdUsed_ = std::min(holdUsed_ + out_ * hold_.refill, std::uint64_t(hold_.maxFrames) * hold_.refill);
     report.status = BlockStatus::rendered;
     return report;
 }

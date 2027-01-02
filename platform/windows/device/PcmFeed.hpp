@@ -287,12 +287,11 @@ public:
 private:
     static void fill(void* self, Packet& p, std::size_t n) noexcept {
         auto& f = *static_cast<PcmFeed*>(self);
-        f.last_[0] = f.ring_[0].take(p.a.data(), n, f.config_);
-        f.last_[1] = f.ring_[1].take(p.b.data(), n, f.config_);
-        p.readyA = f.last_[0] == Take::ready;
-        p.readyB = f.last_[1] == Take::ready;
-        p.whoA = p.readyA ? f.ring_[0].lastWho() : 0;
-        p.whoB = p.readyB ? f.ring_[1].lastWho() : 0;
+        for (int i = 0; i < 2; ++i) {  // slots 0 and 1 (the SonoBus-era A/B feed)
+            f.last_[i] = f.ring_[i].take(p.planes[i].data(), n, f.config_);
+            p.ready[i] = f.last_[i] == Take::ready;
+            p.who[i] = p.ready[i] ? f.ring_[i].lastWho() : 0;
+        }
     }
     static void reset(void* self) noexcept {
         auto& f = *static_cast<PcmFeed*>(self);

@@ -1,10 +1,40 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Windows (MSVC x64) build of the Audio Core, P2 engine and JUCE WASAPI adapter,
 # with device-free tests. No ASIO SDK, no audio device, no executable uploaded.
+# Input asio (Stage 4.5.5i): a separate job builds with ASIO (asio.yml).
 name: Windows
 
 on:
   workflow_dispatch:
+    inputs:
+      multi:
+        description: Also run the multi-participant real-time series (multi.yml, Stage 4.5.5d; 4.5.5e fault and churn series)
+        type: boolean
+        default: false
+      ab:
+        description: Same-runner comparison of the verified baseline b640865 and this commit, 6 participants and 4-participant churn (ab.yml, APR-013)
+        type: boolean
+        default: false
+      defaults_ab:
+        description: Same-runner comparison of the defaults and the ones before (defaults-ab.yml)
+        type: boolean
+        default: false
+      defaults_ab_key:
+        description: "legacy (APR-003, 4 participants, 256) refill (APR-004, 2-4 participants, 128) or occ (APR-008, 3 against 5)"
+        type: string
+        default: legacy
+      asio:
+        description: Stage 4.5.5i build with JUCE ASIO and the official SDK (GPLv3 option, runner temp only; asio.yml)
+        type: boolean
+        default: false
+      bridge:
+        description: Stage 4.5.5j JamRoom Bridge VST3 plugin, pluginval, two-process bridge and benches (bridge.yml)
+        type: boolean
+        default: false
+      bridge_bench:
+        description: "Stage 4.5.5j.1 bridge bench: SECONDS|DAW blocks|variants (mode[:key=value,...])"
+        type: string
+        default: "30|256 128|direct bridge"
 
 permissions:
   contents: read
@@ -16,7 +46,7 @@ concurrency:
 jobs:
   msvc:
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 120  # the deterministic tests alone took 53 on a slow runner (52046203841)
     defaults:
       run:
         shell: pwsh
@@ -29,7 +59,7 @@ jobs:
       - name: Build (core, AOO, P2 engine, tests, p2dev, WASAPI adapter, p2win)
         run: cmake --build build --config Release --parallel 2 2>&1 | Tee-Object build.log; exit $LASTEXITCODE
       - name: Audio Core, device layer and deterministic P2 tests
-        run: ctest --test-dir build -C Release -LE "realtime|windows-juce" --output-on-failure --timeout 600 2>&1 | Tee-Object ctest.log; exit $LASTEXITCODE
+        run: ctest --test-dir build -C Release -LE "realtime|windows-juce|long" --output-on-failure --parallel 4 --timeout 600 2>&1 | Tee-Object ctest.log; exit $LASTEXITCODE
       - name: JUCE WASAPI adapter tests (scripted backend; endpoint names only, no device opened)
         run: ctest --test-dir build -C Release -L windows-juce -V --timeout 60 2>&1 | Tee-Object juce.log; exit $LASTEXITCODE
       - name: Real-time AOO UDP loopback (synthetic PCM, virtual devices)
@@ -47,3 +77,38 @@ jobs:
             juce.log
             loopback.log
             build/Testing/Temporary/LastTest.log
+
+  multi:
+    if: ${{ inputs.multi }}
+    uses: ./.github/workflows/multi.yml
+    with:
+      os_list: '["windows-2022"]'
+
+  ab:
+    if: ${{ inputs.ab }}
+    uses: ./.github/workflows/ab.yml
+    with:
+      old_ref: b640865
+      short_pairs: "0"
+      six_pairs: "8"
+      churn_pairs: "8"
+      very_long_seconds: "0"
+      probe: false
+
+  defaults-ab:
+    if: ${{ inputs.defaults_ab }}
+    uses: ./.github/workflows/defaults-ab.yml
+    with:
+      key: ${{ inputs.defaults_ab_key }}
+      pairs: ${{ inputs.defaults_ab_key == 'refill' && '5' || '10' }}
+
+  asio:
+    if: ${{ inputs.asio }}
+    uses: ./.github/workflows/asio.yml
+
+  bridge:
+    if: ${{ inputs.bridge }}
+    uses: ./.github/workflows/bridge.yml
+    with:
+      os_list: '["windows-2022"]'
+      bench: ${{ inputs.bridge_bench }}

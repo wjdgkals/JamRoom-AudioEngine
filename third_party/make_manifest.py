@@ -2,6 +2,8 @@
 """Regenerate the external-source manifests from a pinned SonoBus checkout.
 
 Usage: python3 third_party/make_manifest.py <sonobus-35f1062-tree> <out-dir>
+       python3 third_party/make_manifest.py --official <aoo-dc2a5be-tree> <out-dir>
+       (Stage 4.5.5h research: official AOO v2.0-pre4, cmake/AooOfficial.cmake)
 
 Hashes are SHA-256 of the file with every CR byte removed, so a checkout made
 with CRLF conversion (Windows) and an LF checkout give the same value. The
@@ -20,6 +22,19 @@ SETS = {
         "deps/juce/extras/Build", "deps/juce/modules/juce_core", "deps/juce/modules/juce_events",
         "deps/juce/modules/juce_audio_basics", "deps/juce/modules/juce_audio_devices",
     ],
+    # Stage 4.5.5j: the JamRoom Bridge VST3 plugin (JAE_BRIDGE_PLUGIN), with
+    # the VST3 SDK bundled in juce_audio_processors (GPLv3 option).
+    "juce_plugin.sha256": [
+        "deps/juce/modules/juce_audio_processors", "deps/juce/modules/juce_audio_plugin_client",
+        "deps/juce/modules/juce_gui_extra", "deps/juce/modules/juce_gui_basics",
+        "deps/juce/modules/juce_graphics", "deps/juce/modules/juce_data_structures",
+    ],
+}
+
+OFFICIAL = {
+    "aoo_official.sha256": [
+        "LICENSE", "CMakeLists.txt", "cmake", "include", "aoo/CMakeLists.txt", "aoo/src", "common", "deps/oscpack",
+    ],
 }
 
 
@@ -32,8 +47,11 @@ def files(root, entry):
 
 
 def main():
-    root, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-    for name, entries in SETS.items():
+    args, sets = sys.argv[1:], SETS
+    if args and args[0] == "--official":
+        args, sets = args[1:], OFFICIAL
+    root, out = pathlib.Path(args[0]), pathlib.Path(args[1])
+    for name, entries in sets.items():
         lines = []
         for e in entries:
             for f in files(root, e):

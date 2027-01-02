@@ -1,5 +1,7 @@
 # 실제 Windows PC 시험 안내 (p2win)
 
+> Stage 4.5.5i: ASIO 장치(Ampero II, Scarlett Solo) 시험은 `docs/ASIO_TEST_GUIDE_KO.md`를 따른다(probe, 64/128/256, 버퍼 변경, 드라이버 지연 기록).
+
 이 안내의 모든 단계는 아직 **실행된 적이 없다(NOT TESTED)**. 처음 실행하는 사람이 결과를 기록한다.
 
 원칙:
@@ -18,12 +20,16 @@
 | ASIO(선택) | Steinberg 공식 ASIO SDK를 사용자가 직접 받아 로컬에 둔다. 저장소에 넣거나 배포하지 않는다. 장치 드라이버는 제조사 설치 프로그램으로만 설치한다 |
 | 청취 | 헤드폰은 쓰지 않거나 귀에서 떼고, 스피커 볼륨은 최소에서 시작한다. 시험 신호는 −30 dBFS 광대역 잡음이다. Audio Core 천장은 0.5(−6 dBFS)이다 |
 
+**`tools\windows\build.cmd` 하나로 아래를 대신한다**(`docs/START_HERE_KO.md` 1절).
+
 ```bat
-git clone <이 저장소> JamRoom-AudioEngine && cd JamRoom-AudioEngine
+git clone -b research/autonomous-audio <이 저장소> JamRoom-AudioEngine && cd JamRoom-AudioEngine
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_WINDOWS_DEVICE=ON
 cmake --build build --config Release
-ctest --test-dir build -C Release -LE realtime --output-on-failure
+ctest --test-dir build -C Release -R "^(control_|core_|session_|timeline_|bridge_)" -LE realtime --output-on-failure
 ```
+
+전체 결정적 시험은 한 시간이 넘게 걸리고 CI가 이미 한다. 자기 PC에서는 위의 짧은 묶음이면 된다.
 
 ASIO 빌드(선택, 별도 폴더). 고정 JUCE의 ASIO 코드는 공식 SDK 헤더와 형식이 맞지 않아, 로컬 SonoBus 사본에 `tools/asio/asio_compat.py`를 먼저 적용해야 한다(사본만 수정, 배포 금지):
 
@@ -62,7 +68,7 @@ cmake --build build-asio --config Release
 6. **비상 정지:** `s`. 즉시 무음이 되고 저절로 다시 나오지 않아야 한다(10 s 대기).
 7. **재시작:** `t`. 새 `gen` 번호가 나오고 출력은 잠긴다. `r`을 눌렀을 때만 다시 들린다.
 8. **장치 분리(WASAPI 단계에서 한 번):** 출력 중에 USB 장치를 뽑거나 기본 형식을 바꾼다. `state=faulted`와 결함 이름이 나오고 소리가 다시 나지 않아야 한다. 재연결 뒤에는 `t`와 `r`로만 재개한다.
-9. **종료:** `q` 또는 `seconds` 경과. 마지막 `P2WIN e2e a->b` 줄을 기록한다.
+9. **종료:** `q` 또는 `seconds` 경과. 마지막 `P2WIN e2e a->b` 줄을 기록한다. 5단계(`input=device`)는 `not measured`가 정상이다.
 
 ## 2. 판정
 
@@ -90,4 +96,4 @@ cmake --build build-asio --config Release
 
 ## 4. 범위 밖
 
-실제 악기·마이크 입력 송신과 음질, 두 PC 간 LAN·인터넷, 10분 이상 장시간 안정성, 다참가자.
+실제 악기·마이크 입력 송신과 음질, 10분 이상 장시간 안정성, 다참가자. 두 PC 간 LAN·인터넷은 `docs/PAIR_TEST_GUIDE_KO.md`(`p2win pair`)를 따른다.

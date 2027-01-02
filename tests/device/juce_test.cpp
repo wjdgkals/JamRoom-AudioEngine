@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Stage 4.4.1 JUCE glue without hardware. "glue" drives JuceBackend through a
 // fake juce::AudioIODeviceType. "wasapi_list" only scans WASAPI endpoint names;
-// it never creates, opens or starts a device.
+// it never creates, opens or starts a device. "messages": what a driver tells
+// JUCE reaches the session only through the owner's pumpMessages().
 #include "JuceWasapi.hpp"
+#ifdef _WIN32
+#include "ConsoleText.hpp"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
+#include <thread>
 
 using namespace jamroom::audio;
 using namespace jamroom::audio::windows_lab;
@@ -15,7 +20,7 @@ namespace {
 #define REQUIRE(x) do { if (!(x)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #x); std::abort(); } } while (false)
 
 struct Script {
-    juce::StringArray names{"Speakers", "Interface II"};
+    juce::StringArray names{"Speakers", "Interface II"}, ins{"Microphone", "Interface II"};
     double defaultRate{48000}, forceRate{};
     int defaultBuffer{128}, forceBuffer{}, channels{2};
     bool separate{true};
@@ -103,7 +108,7 @@ struct Fake final : juce::AudioIODevice {
 struct FakeType final : juce::AudioIODeviceType {
     explicit FakeType(Script& s) : AudioIODeviceType("Fake"), script(s) {}
     void scanForDevices() override {}
-    juce::StringArray getDeviceNames(bool input) const override { return input ? juce::StringArray{} : script.names; }
+    juce::StringArray getDeviceNames(bool input) const override { return input ? script.ins : script.names; }
     int getDefaultDeviceIndex(bool) const override { return 0; }
     int getIndexOfDevice(juce::AudioIODevice* d, bool) const override { return d ? script.names.indexOf(d->getName()) : -1; }
     bool hasSeparateInputsAndOutputs() const override { return script.separate; }
@@ -120,8 +125,8 @@ struct Rig {
     std::uint64_t us{100}, id{};
     static std::uint64_t now(void* p) noexcept { return *static_cast<std::uint64_t*>(p); }
     static void feed(void*, Packet& p, std::size_t n) noexcept {
-        for (std::size_t i = 0; i < n; ++i) { p.a[i] = .125f; p.b[i] = .25f; }
-        p.readyA = p.readyB = true;
+        for (std::size_t i = 0; i < n; ++i) { p.planes[0][i] = .125f; p.planes[1][i] = .25f; }
+        p.ready[0] = p.ready[1] = true;
     }
     Script script;
     FakeType* type{new FakeType(script)};
@@ -145,6 +150,7 @@ void glue() {
     {
         Rig rig;
         REQUIRE((rig.session.list() == std::vector<std::string>{"Speakers", "Interface II"}));
+        REQUIRE((rig.session.listInputs() == std::vector<std::string>{"Microphone", "Interface II"}) && rig.script.creates == 0);
         REQUIRE(rig.session.open({"Missing", 48000, 128}) == OpenError::notListed && rig.script.creates == 0);
         REQUIRE(rig.session.open({"Interface II", 48000, 128}) == OpenError::none);
         // Output channels 0-1 only, no input endpoint or channel.
@@ -223,6 +229,99 @@ void glue() {
     std::printf("juce_glue=ok wasapi_shared_order=aboutToStart,callback,stopped\n");
 }
 
+// As juce_ASIO_windows.cpp: the driver asks for a reset on a thread of its own
+// (a changed buffer or rate), a timer of JUCE then reopens the device.
+struct AsioReset final : juce::Timer {
+    explicit AsioReset(Fake& f) : device(f) {}
+    ~AsioReset() override { stopTimer(); }
+    void timerCallback() override {
+        stopTimer();
+        auto* cb = device.callback;
+        const auto outs = device.activeOuts;
+        device.close();
+        device.open({}, outs, 48000, 256);
+        if (cb) device.start(cb);
+    }
+    Fake& device;
+};
+// As juce_WASAPI_windows.cpp: the device's thread ends and says so.
+struct WasapiEnd final : juce::AsyncUpdater {
+    explicit WasapiEnd(Fake& f) : device(f) {}
+    ~WasapiEnd() override { cancelPendingUpdate(); }
+    void handleAsyncUpdate() override { device.stop(); }
+    Fake& device;
+};
+
+template <class Event, class Raise>
+void message(const char* name, Raise&& raise) {
+    Rig rig;
+    REQUIRE(rig.session.open({"Interface II", 48000, 128}) == OpenError::none);
+    rig.recover();
+    {
+        Event event(rig.device());
+        std::thread([&] { raise(event); }).join();
+        // An owner that only sleeps between its calls is never told.
+        for (int i = 0; i < 100; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        REQUIRE(rig.session.fault() == DeviceFault::none && rig.session.service() == DeviceState::open);
+        for (int i = 0; i < 5000 && rig.session.fault() == DeviceFault::none; ++i) {
+            pumpMessages();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        REQUIRE(rig.session.fault() == DeviceFault::stopped);
+    }
+    REQUIRE(rig.session.service() == DeviceState::faulted && !rig.script.device);  // locked until a new open and Recover
+    REQUIRE(rig.session.restart() == OpenError::none);
+    REQUIRE(rig.device().pump(128) && rig.device().silent(128));
+    rig.recover();
+    std::printf("juce_messages %s=ok\n", name);
+}
+
+int messages() {
+    message<AsioReset>("asio_reset", [](AsioReset& e) { e.startTimer(20); });
+    message<WasapiEnd>("wasapi_end", [](WasapiEnd& e) { e.triggerAsyncUpdate(); });
+    return 0;
+}
+
+#ifdef _WIN32
+// A device with a Korean name, typed on the command line: this program again,
+// started as a console starts one. "names" is the parent, "name" the child.
+int names() {
+    wchar_t self[MAX_PATH]{};
+    REQUIRE(GetModuleFileNameW(nullptr, self, MAX_PATH) > 0);
+    std::wstring line = L"\"" + std::wstring(self) + L"\" name device=\"\uC2A4\uD53C\uCEE4(USB 2.0)\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    REQUIRE(CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi));
+    DWORD rc = 1;
+    REQUIRE(WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &rc));
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    REQUIRE(rc == 0);
+    std::printf("juce_names=ok\n");
+    return 0;
+}
+int name(int argc, char** argv) {
+    using namespace jamroom::audio::p2;
+    const auto value = [](const std::string& a) { return a.substr(a.find('=') + 1); };
+    Rig rig;
+    rig.script.names.add(juce::String(L"\uC2A4\uD53C\uCEE4(USB 2.0)"));
+    const auto typed = value(utf8Argument(2, argc, argv[2]));
+    REQUIRE(rig.session.list().back() == typed);
+    // Without it: the name in the code page is no device of the list.
+    if (GetACP() != CP_UTF8) REQUIRE(rig.session.open({value(argv[2]), 48000, 128}) == OpenError::notListed);
+    REQUIRE(rig.session.open({typed, 48000, 128}) == OpenError::none);
+    const UINT before = GetConsoleOutputCP();
+    {
+        const Utf8Console text;
+        REQUIRE(GetConsoleOutputCP() == (before ? UINT(CP_UTF8) : 0));
+    }
+    REQUIRE(GetConsoleOutputCP() == before);
+    std::printf("juce_names acp=%u console=%u\n", GetACP(), before);
+    return 0;
+}
+#endif
+
 // Optional ASIO: with an SDK build, scan registry names only and never create
 // a device (that would load a vendor driver). Without it, the type is absent
 // and an ASIO request fails without falling back to WASAPI or anything else.
@@ -264,11 +363,18 @@ int wasapiList() {
 
 int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI init;
+#ifdef _WIN32
+    if (argc == 3 && std::string_view(argv[1]) == "name") return name(argc, argv);
+#endif
     if (argc != 2) return 2;
-    const std::string_view name(argv[1]);
-    if (name == "glue") glue();
-    else if (name == "wasapi_list") return wasapiList();
-    else if (name == "asio") return asio();
+    const std::string_view test(argv[1]);
+    if (test == "glue") glue();
+    else if (test == "wasapi_list") return wasapiList();
+    else if (test == "messages") return messages();
+    else if (test == "asio") return asio();
+#ifdef _WIN32
+    else if (test == "names") return names();
+#endif
     else return 2;
     return 0;
 }

@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stage 4.5.5h research: the legacy (SonoBus) and the official AOO v2.0-pre4
+# side by side in tools/aoobench (deterministic virtual timeline: no socket,
+# no audio device, no wall clock). Linux and Windows (MSVC x64), plus the two
+# bench builds under ASan/UBSan. Text tables only; no executable uploaded.
+# Called from linux.yml (input aoo): a workflow that is not on the default
+# branch cannot be dispatched by itself.
+name: AOO compare
+
+on:
+  workflow_call:
+    inputs:
+      series:
+        description: compare.py series to run (space-separated)
+        type: string
+        default: "sweep-ideal sweep-lan sweep-wan sweep-lan4 stable fault long quality"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, windows-2022 ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Configure (pinned SonoBus and official AOO commits, file checksums)
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DJAE_WINDOWS_DEVICE=OFF -DJAE_AOO_OFFICIAL=ON
+          else
+            cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJAE_AOO_OFFICIAL=ON
+          fi
+      - name: Build both benches
+        shell: bash
+        run: cmake --build build --config Release --parallel 4 --target aoobench_legacy aoobench_official 2>&1 | tee build.log; exit ${PIPESTATUS[0]}
+      - name: Bench smoke tests (both AOOs)
+        shell: bash
+        run: ctest --test-dir build -C Release -L aoo -V --timeout 300 2>&1 | tee ctest.log; exit ${PIPESTATUS[0]}
+      - name: Comparison series
+        shell: bash
+        run: |
+          bin=build; [ "$RUNNER_OS" = Windows ] && bin=build/Release
+          py=python3; command -v python3 >/dev/null 2>&1 || py=python
+          for s in ${{ inputs.series }}; do
+            $py tools/aoobench/compare.py "$bin" "$s" 2>&1 | tee "compare-$s.txt"
+          done
+      - name: Keep text logs only (no executables)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: aoo-compare-${{ matrix.os }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            build.log
+            ctest.log
+            compare-*.txt
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # Not halting: official AOO's ievent::cast() (aoo/src/events.hpp:77)
+      # downcasts every event to a helper type it is not (UBSan vptr check),
+      # a known upstream pattern recorded in docs/AOO_COMPARE_455H.md. Any
+      # other report fails the job. Leak detection off: the only leak seen is
+      # the sanitizer's own demangler buffer while it prints that report.
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=0
+      ASAN_OPTIONS: detect_leaks=0
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DJAE_AOO_OFFICIAL=ON -DJAE_SANITIZE=address,undefined
+      - run: cmake --build build --parallel 4 --target aoobench_legacy aoobench_official
+      - name: Both benches under ASan/UBSan (matched, mismatched, variable, faults, 4 participants)
+        shell: bash
+        run: |
+          set -o pipefail
+          for impl in legacy official; do
+            for a in "dev=128 net=128 buf_ms=4" "dev=64 net=128 buf_ms=4" "dev=128 net=64 buf_ms=6" \
+                     "dev=128 net=128 buf_ms=10 dev_var=1" "dev=128 net=128 buf_ms=10 stall=1:5:300" \
+                     "dev=128 net=128 buf_ms=10 rebuf=1:5:256" "dev=128 net=128 buf_ms=20 loss=0.02" \
+                     "n=4 dev=64 net=64 buf_ms=4 ppm=0,30,-20,10" "dev=128 net=128 buf_ms=10 signal=music ppm=0,100"; do
+              echo "== $impl $a"
+              ./build/aoobench_$impl secs=10 net_ms=1 jitter_ms=1 $a 2>&1 | tee -a san.log | grep -E "^result" || true
+            done
+          done
+      - name: No sanitizer report other than the known events.hpp:77 downcast
+        run: |
+          grep -E 'runtime error|ERROR: AddressSanitizer' san.log | sort | uniq -c || true
+          ! grep -E 'runtime error|ERROR: AddressSanitizer' san.log | grep -v "aoo/src/events.hpp:77:44: runtime error: downcast of address 0x[0-9a-f]* which does not point to an object of type 'cast_event'"

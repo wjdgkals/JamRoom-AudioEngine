@@ -105,6 +105,44 @@ struct Fixture {
     }
 };
 
+// APR-006: Stop, and the owner's lease running out, at every look at the clock
+// while a held block with concealment is made: never sound that may go out.
+void fill() {
+    for (const bool stop : {true, false}) {
+        unsigned silenced = 0;
+        for (unsigned trigger = 1; trigger <= 6; ++trigger) {
+            Fixture f;
+            f.core.setSupplyHold({24000, 10, 480});
+            f.recover();
+            const SourceBlock data{f.source, f.input.data(), f.input.size(), false, f.input.size()};
+            const auto held = [&] {
+                const BlockStamp stamp{f.authority.context, ++f.blocks, f.frames, f.input.size()};
+                f.frames += f.input.size();
+                return f.control.process(stamp, {&data, 1}, {f.left.data(), f.right.data(), f.left.size()}, true, false, {}, {}, {true});
+            };
+            auto block = held();
+            CHECK(block.audio.status == BlockStatus::held && block.audio.filledFrames == 128 && f.left[0] != 0 && f.control.canDeliver(block));
+            f.clock.calls = 0;
+            f.clock.trigger = trigger;
+            f.clock.data = &f.core;
+            f.clock.event = stop ? +[](Clock& clock) noexcept { static_cast<AudioCore*>(clock.data)->stopOutput(); }
+                                 : +[](Clock& clock) noexcept { clock.time += ownerWatchdogUs; };
+            block = held();
+            const bool met = f.clock.calls >= trigger;
+            f.clock.event = nullptr;
+            if (!met) continue;
+            CHECK(!f.control.canDeliver(block));
+            if (block.audio.status == BlockStatus::locked) {  // after the sound was written
+                ++silenced;
+                f.silent();
+                CHECK(block.audio.filledFrames == 0 && block.audio.outputPeak == 0);
+            }
+            CHECK(!f.control.canDeliver(held()));
+        }
+        CHECK(silenced > 0);
+    }
+}
+
 void timing() {
     for (int offset : {-1, 0, 1}) {
         Fixture f;
@@ -381,7 +419,8 @@ void workload(bool benchmark) {
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     const std::string_view name = argv[1];
-    if (name == "timing") timing();
+    if (name == "fill") fill();
+    else if (name == "timing") timing();
     else if (name == "capacity") capacity();
     else if (name == "generations") generations();
     else if (name == "races") races();

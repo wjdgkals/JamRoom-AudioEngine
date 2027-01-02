@@ -121,11 +121,14 @@ struct Side {
     unsigned lead{2};
     bool nominalTags{false};
     int aooMs{10};
+    unsigned resync{2};  // 4.5.5e P2Config::recovery.resyncBlocks (1: play from the first playable tick, as 4.5.5d)
+    bool resetOnResume{true};  // 4.5.5e P2Config::recovery.resetOnResume (false: as 4.5.5d)
 };
 struct Script {
     std::string name;
     Side a, b;
     U offsetUs{2667};  // B's device starts half a 256-frame period later
+    bool autoLead{true};  // P2Config::autoLead
     double seconds{18};
     std::function<void(double t, P2Engine& a, P2Engine& b, ManualDevice& da, ManualDevice& db)> event;
     std::function<void(ManualDevice& da, ManualDevice& db)> post;
@@ -238,6 +241,9 @@ static Run simulate(const Script& sc, bool verbose) {
     P2Config ca{}, cb{};
     ca.input = sc.a.input; ca.seed = 1001; ca.amp = sc.a.amp; ca.lead = sc.a.lead; ca.nominalTags = sc.a.nominalTags; ca.aooBufferMs = sc.a.aooMs;
     cb.input = sc.b.input; cb.seed = 2002; cb.amp = sc.b.amp; cb.lead = sc.b.lead; cb.nominalTags = sc.b.nominalTags; cb.aooBufferMs = sc.b.aooMs;
+    ca.autoLead = cb.autoLead = sc.autoLead;
+    ca.recovery.resyncBlocks = sc.a.resync; cb.recovery.resyncBlocks = sc.b.resync;
+    ca.recovery.resetOnResume = sc.a.resetOnResume; cb.recovery.resetOnResume = sc.b.resetOnResume;
     P2Engine a(da, ca, {nullptr, vclock}, {nullptr, vsleep});
     P2Engine b(db, cb, {nullptr, vclock}, {nullptr, vsleep});
     Run o{};
@@ -366,17 +372,60 @@ int main(int argc, char** argv) {
         auto o = simulate(s, true);
         expect(clean(o.ab) && clean(o.ba), "synthetic: ident generated in fill (inputs=0) reaches the peer");
     };
-    tests["variable"] = [] {
+    // BL-001: B's callbacks 60 ms late every 12th callback, then on schedule.
+    const auto stops = [] {
+        decltype(Side::late) v;
+        for (U k = 12; k < 4000; k += 12) v.push_back({k, 60000, true});
+        return v;
+    };
+    tests["variable"] = [stops] {
         Script s = mk("variable");
         s.a.sizes = {192, 320, 256, 128, 384};  // mean 256, max 384 (8 ms)
         s.b.sizes = {240, 272, 64, 448};        // mean 256, max 448 (9.3 ms burst after 1.3 ms)
         s.a.lead = s.b.lead = 3;                // lead*B - B/4 must exceed the largest callback
+        // The 4.5.5d checks below, with the 4.5.5d rule that a stream plays
+        // from its first playable tick (A's one Recover finds a momentarily
+        // ready B stream). The 4.5.5e default is checked in `variable-resync`.
+        s.a.resync = s.b.resync = 1;
+        s.a.resetOnResume = s.b.resetOnResume = false;
         auto o = simulate(s, true);
         expect(clean(o.ab), "variable: A->B clean (sender callbacks up to 8 ms, AOO sink buffer 10 ms)");
         expect(o.stepsA == 0 && o.stepsB == 0, "variable: no device-clock axis step from size variation");
         expect(o.missA <= 1024 && o.missB <= 1024, "variable: no missing queue frames after start (<= 1 + lead blocks)");
-        expect(!clean(o.ba) && o.rxPlayingA < o.rxTicksA && o.stateA == DeviceState::open && o.handedA < 100,
-               "variable: B->A with 9.3 ms sender bursts underruns the 10 ms AOO sink -> no ready source -> output locked, not reopened (documented supply shortage)");
+        // BL-001: 9.3 ms sender bursts fit the 10 ms AOO sink. Before the
+        // receive queue patch (AooPatch.cmake) AOO underran here with received
+        // blocks still waiting, and A's output locked.
+        expect(clean(o.ba) && o.stateA == DeviceState::open, "variable: B->A clean with 9.3 ms sender bursts inside the 10 ms AOO sink");
+        // A real shortage still locks the output: B's callbacks stop for 60 ms
+        // again and again and then catch up.
+        Script t = s;
+        t.name = "variable-short";
+        t.b.late = stops();
+        auto q = simulate(t, true);
+        expect(!clean(q.ba) && q.rxPlayingA < q.rxTicksA && q.stateA == DeviceState::open && q.handedA < 100,
+               "variable: 60 ms sender stops underrun the AOO sink -> no ready source -> output locked, not reopened (documented supply shortage)");
+    };
+    // 4.5.5e default resync rule. 10 ms sink: the bursty stream plays (BL-001,
+    // as in `variable`). B stopping 60 ms at a time: a real shortage; the stream
+    // flaps and plays at A only in short resynced runs. It is not ready when
+    // A's one Recover is applied, so the Recover is refused (streamNotReady),
+    // A's output never opens and A does not send: locked, not reopened.
+    tests["variable-resync"] = [stops] {
+        Script s = mk("variable-resync2");
+        s.a.sizes = {192, 320, 256, 128, 384};
+        s.b.sizes = {240, 272, 64, 448};
+        s.a.lead = s.b.lead = 3;
+        auto o = simulate(s, true);
+        expect(clean(o.ab) && clean(o.ba) && o.recoveredA, "variable-resync: 10 ms sink, both directions clean with the default resync rule");
+        Script t = s;
+        t.name = "variable-resync-short";
+        t.b.late = stops();
+        auto q = simulate(t, true);
+        std::printf("INFO variable-resync-short: A plays B in %llu of %llu RX ticks, A handed %llu blocks, A recovered %d\n",
+                    (unsigned long long)q.rxPlayingA, (unsigned long long)q.rxTicksA, (unsigned long long)q.handedA, int(q.recoveredA));
+        expect(!clean(q.ba) && q.rxPlayingA < q.rxTicksA / 2 && !q.recoveredA && q.handedA == 0 && q.stateA == DeviceState::open &&
+                   q.overCeiling == 0,
+               "variable-resync: the flapping stream plays only in short resynced runs; A stays locked (Recover refused, nothing handed)");
     };
     tests["variable20"] = [] {
         Script s = mk("variable-aoo20");
@@ -390,8 +439,13 @@ int main(int argc, char** argv) {
     tests["wasapi480"] = [] {
         Script s = mk("wasapi480-lead2");
         s.a.sizes = s.b.sizes = {480};
+        s.autoLead = false;  // APR-010
         auto o = simulate(s, true);
         expect(o.missA > 1024 || o.missB > 1024, "wasapi480: lead 2 (448 frames ahead) cannot cover 480-frame callbacks (missing > 0, documented)");
+        Script u = mk("wasapi480-auto");
+        u.a.sizes = u.b.sizes = {480};
+        const auto q = simulate(u, true);
+        expect(clean(q.ab) && clean(q.ba) && q.missA <= 1024 && q.missB <= 1024, "wasapi480: opened with lead 3 by itself (missing only at start)");
         Script t = mk("wasapi480-lead3");
         t.a.sizes = t.b.sizes = {480};
         t.a.lead = t.b.lead = 3;

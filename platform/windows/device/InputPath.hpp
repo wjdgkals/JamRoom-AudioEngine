@@ -281,19 +281,53 @@ public:
         probe.generations.fetch_add(1, std::memory_order_relaxed);
         peak_[0].store(0.f);
         peak_[1].store(0.f);
+        recentPeak_.store(0.f, std::memory_order_relaxed);
+        recentOut_.store(0.f, std::memory_order_relaxed);
     }
     std::uint64_t generation() const noexcept { return generation_.load(); }
+    // BL-053: the loudest of the last second or two, over all channels used.
+    // Only a measurement. Any thread; zero from reset() on, and when nothing
+    // was captured for that long.
+    struct Recent {
+        float peak{};  // what the converter delivered (before gain and mute)
+        bool full{};   // that was at its very end (fullScale): most likely cut off there
+        float out{};   // after gain (also while muted: as it would be), before it is cut off at 1
+    };
+    static constexpr float fullScale = 0.999f;
+    Recent recent() const noexcept {
+        Recent x;
+        const auto at = recentAt_.load(std::memory_order_relaxed), t = clock_(nullptr);
+        if (t > at && t - at > 2000000) return x;
+        x.peak = recentPeak_.load(std::memory_order_relaxed);
+        x.full = x.peak >= fullScale;
+        x.out = recentOut_.load(std::memory_order_relaxed);
+        return x;
+    }
     // Peak per channel since the last read (pre gain: what the converter delivered).
     float takePeak(int c) noexcept { return peak_[c & 1].exchange(0.f); }
 
-    // ---- driver thread (CaptureFeed)
+    // ---- driver thread (CaptureFeed). Without input (null): this callback has none.
     void capture(const float* const* ins, int channels, std::size_t n) noexcept {
         const int want = channels_.load(std::memory_order_relaxed);
         monFresh_ = false;
+        if (!monitored_) monNow_.jump(0.f);  // BL-053: no output of ours in the last callback: comes up with the rest
+        monitored_ = false;
         if (!ins || n == 0 || n > maxFrames || channels < 1) return;
         // Authorization epoch first (acquire): mute/gain read after it belong to it.
         const auto epoch = auth_.load(std::memory_order_acquire) >> 1;
-        const float g = mute_.load(std::memory_order_relaxed) ? 0.f : gain_.load(std::memory_order_relaxed);
+        const bool muted = mute_.load(std::memory_order_relaxed);
+        const float g = muted ? 0.f : gain_.load(std::memory_order_relaxed);
+        if (const auto gen = generation_.load(std::memory_order_acquire); gen != captureGen_) {
+            captureGen_ = gen;
+            gainNow_.jump(g);
+            monNow_.jump(0.f);
+            now_ = before_ = {};
+            windowAt_ = 0;
+        }
+        // BL-053: a new gain is reached gradually, or everyone hears a tick at
+        // each step. Muting stays immediate: nothing captured after it is sent.
+        if (muted) gainNow_.jump(0.f);
+        else gainNow_.go(g);
         const auto w = w_.load(std::memory_order_relaxed);
         if (epoch != epochSeen_) {  // first callback of a new epoch: its frames start here
             epochSeen_ = epoch;
@@ -303,23 +337,31 @@ public:
         const auto r = r_.load(std::memory_order_acquire);
         const bool room = cap_ - (w - r) >= n;
         std::uint64_t clipIn = 0, clipOut = 0, bad = 0;
+        float loudest = 0.f, loudestOut = 0.f;
+        const Ramp gainFrom = gainNow_;
         for (int c = 0; c < want; ++c) {
             const float* src = ins[std::min(c, channels - 1)];  // stereo asked of a mono device: never (format check)
             float pk = 0.f;
             float* mon = mon_[c];
             float* dst = ring_[std::size_t(c)].data();
+            Ramp ramp = gainFrom;  // every channel the same
+            float most = 0.f;
             for (std::size_t i = 0; i < n; ++i) {
                 const bool ok = std::isfinite(src[i]);
                 bad += !ok;
                 const float x = ok ? src[i] : 0.f;
                 const float a = std::fabs(x);
                 pk = std::max(pk, a);
-                clipIn += a >= 0.999f;
-                float y = x * g;
+                clipIn += a >= fullScale;
+                float y = x * ramp.next();
+                most = std::max(most, std::fabs(y));
                 if (y > 1.f || y < -1.f) { ++clipOut; y = std::clamp(y, -1.f, 1.f); }
                 mon[i] = y;
                 if (room) dst[(w + i) & mask_] = y;
             }
+            loudest = std::max(loudest, pk);
+            loudestOut = std::max(loudestOut, muted ? pk * gain_.load(std::memory_order_relaxed) : most);
+            gainNow_ = ramp;
             if (pk > peak_[c].load(std::memory_order_relaxed)) peak_[c].store(pk, std::memory_order_relaxed);
         }
         monFrames_ = n;
@@ -334,6 +376,7 @@ public:
         }
         // Latest capture position and time (seqlock: the producer's wait measure).
         const auto t = clock_(nullptr);
+        noteLevel(loudest, loudestOut, t);
         const auto s = seq_.load(std::memory_order_relaxed);
         seq_.store(s + 1, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
@@ -350,11 +393,18 @@ public:
         // Only this callback's capture: a callback whose input was skipped adds nothing.
         const bool fresh = monFresh_;
         monFresh_ = false;
-        if (!monitor_.load(std::memory_order_relaxed) || !left || !right) return;
-        if (!fresh || monFrames_ != n) { probe.monitorStale.fetch_add(1, std::memory_order_relaxed); return; }
-        const float lv = monitorLevel_.load(std::memory_order_relaxed);
+        monitored_ = true;
+        const bool on = monitor_.load(std::memory_order_relaxed);
+        if (!fresh || monFrames_ != n) {
+            monNow_.jump(0.f);  // nothing to play: from silence the next time
+            if (on) probe.monitorStale.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        monNow_.go(on ? monitorLevel_.load(std::memory_order_relaxed) : 0.f);  // BL-053: gradually, also off
+        if ((!on && monNow_.silent()) || !left || !right) return;
         const float c = outputCeiling;
         for (std::size_t i = 0; i < n; ++i) {
+            const float lv = monNow_.next();
             const float l = mon_[0][i] * lv, r = (monChannels_ == 2 ? mon_[1][i] : mon_[0][i]) * lv;
             left[i] = std::clamp(left[i] + l, -c, c);
             right[i] = std::clamp(right[i] + r, -c, c);
@@ -440,6 +490,15 @@ public:
                 for (std::size_t i = 0; i < masked; ++i) out[c][i] = 0.f;
                 for (std::size_t i = masked; i < n; ++i) out[c][i] = src[(r + i) & mask_];
             }
+            // BL-053: what a permission lets out first comes up gradually: send
+            // on falls into the middle of a note. Only after silence: a repeated
+            // enable() must not dip what is playing. Mute off: gainNow_ does it.
+            if (masked || silent_) faded_ = 0;
+            rising_ = faded_ < Ramp::frames;
+            for (std::size_t i = masked; i < n && faded_ < Ramp::frames; ++i) {
+                const float up = float(++faded_) / float(Ramp::frames);
+                for (int c = 0; c < ch; ++c) out[c][i] *= up;
+            }
             if (masked) probe.authDropped.fetch_add(masked, std::memory_order_relaxed);
             measureWait(r, now);
             r_.store(r + n, std::memory_order_release);
@@ -457,6 +516,7 @@ public:
         }
         if (why == SendBlock::underrun && on)
             probe.underrunSending.fetch_add(1, std::memory_order_relaxed);
+        silent_ = why == SendBlock::disabled || why == SendBlock::lease || why == SendBlock::authorizing || (silent_ && why != SendBlock::none);
         if (why != SendBlock::none) {
             for (int c = 0; c < ch; ++c) for (std::size_t i = 0; i < n; ++i) out[c][i] = 0.f;
             probe.blocked[unsigned(why)].fetch_add(1, std::memory_order_relaxed);
@@ -472,9 +532,49 @@ public:
         return SendBlock::none;
     }
 
+    // BL-053, producer thread: the block just pulled was sent as zeros after
+    // all. If it was still coming up, it starts again with the next one.
+    void discarded() noexcept {
+        silent_ = silent_ || rising_;
+    }
+
     InputProbe probe;
 
 private:
+    // BL-053: a level on its way to another one, in a straight line. Once there
+    // it is exactly that value, so an unchanged level changes no sample.
+    struct Ramp {
+        static constexpr unsigned frames = 480;  // 10 ms at 48 kHz
+        void jump(float to) noexcept { now_ = to_ = to; left_ = 0; }
+        void go(float to) noexcept {
+            if (to == to_) return;
+            to_ = to;
+            left_ = frames;
+            step_ = (to - now_) / float(frames);
+        }
+        float next() noexcept {
+            if (left_) now_ = --left_ ? now_ + step_ : to_;
+            return now_;
+        }
+        bool silent() const noexcept { return !left_ && now_ == 0.f; }
+
+    private:
+        float now_{}, to_{}, step_{};
+        unsigned left_{};
+    };
+    struct Loudest { float in{}, out{}; };
+    // Driver thread: the loudest of this second and the one before it.
+    void noteLevel(float in, float out, std::uint64_t t) noexcept {
+        if (!windowAt_ || t - windowAt_ >= 1000000) {
+            before_ = windowAt_ && t - windowAt_ < 2000000 ? now_ : Loudest{};
+            now_ = {};
+            windowAt_ = std::max<std::uint64_t>(t, 1);
+        }
+        recentAt_.store(t, std::memory_order_relaxed);
+        now_ = {std::max(now_.in, in), std::max(now_.out, out)};
+        recentPeak_.store(std::max(now_.in, before_.in), std::memory_order_relaxed);
+        recentOut_.store(std::max(now_.out, before_.out), std::memory_order_relaxed);
+    }
     static std::size_t roundUp(std::size_t v) {
         std::size_t c = 1024;
         while (c < v) c <<= 1;
@@ -577,6 +677,8 @@ private:
     std::atomic<std::uint64_t> auth_{0}, boundaryEpoch_{0}, boundaryFrame_{0};
     std::atomic<std::size_t> levelMargin_{0}, levelWindow_{0};
     std::atomic<float> peak_[2]{};
+    std::atomic<float> recentPeak_{}, recentOut_{};  // BL-053
+    std::atomic<std::uint64_t> recentAt_{};
     // Seqlock of the latest capture (driver writes, producer reads).
     std::atomic<std::uint64_t> seq_{}, lastW_{}, lastT_{};
     // Driver thread only: this callback's processed input for the monitor.
@@ -585,12 +687,19 @@ private:
     bool monFresh_{false};
     std::uint64_t epochSeen_{0};
     int monChannels_{1};
+    Ramp gainNow_, monNow_;  // BL-053
+    std::uint64_t captureGen_{}, windowAt_{};
+    Loudest now_, before_;
+    bool monitored_{false};  // addMonitor() ran since the last capture()
     // Producer thread only.
     std::uint64_t gen_{1}, lastPull_{};
     bool primed_{false};
     trace::Log* traceRing_{};
     trace::Log* tracePull_{};
     std::uint64_t lastSentFrame_{};
+    bool silent_{true};  // BL-053: nothing sent since the permission ended; how far it has come up since
+    unsigned faded_{Ramp::frames};
+    bool rising_{false};  // the last block was part of that
     std::uint64_t winPulls_{}, winMin_{~std::uint64_t(0)}, winMax_{}, bandMax_{};
     bool bandKnown_{false};
     Seam seam_{};
